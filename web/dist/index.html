@@ -3,12 +3,112 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>switchgear</title>
+    <meta name="color-scheme" content="dark" />
+    <title>switchgear console</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='3' width='26' height='26' rx='5' fill='%2314191f' stroke='%23d4834a' stroke-width='2'/%3E%3Cpath d='M10 22 L16 10 L22 22' fill='none' stroke='%23d4834a' stroke-width='2.5' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='10' r='2.5' fill='%235fd38d'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="styles.css" />
+    <script type="module" src="app.js"></script>
   </head>
   <body>
-    <main>
-      <h1>switchgear</h1>
-      <p>Embedded management console placeholder.</p>
+    <header class="masthead">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+          <rect x="3" y="3" width="26" height="26" rx="5" />
+          <path d="M10 22 L16 10 L22 22" />
+          <circle cx="16" cy="10" r="2.5" />
+        </svg>
+        <span class="brand-name">switchgear</span>
+        <span class="role-badge" id="role-badge" data-role="unknown">—</span>
+      </div>
+      <div class="masthead-meta">
+        <span class="node-id" id="node-id"></span>
+        <span class="conn" id="conn" data-state="connecting">
+          <span class="lamp" aria-hidden="true"></span>
+          <span class="conn-text">connecting</span>
+        </span>
+        <button class="btn btn-ghost" id="key-button" type="button" aria-haspopup="dialog">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3" /><path d="M8 8h7M12 8v3M14.5 8v2" /></svg>
+          <span id="key-button-text">Key</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="banner" id="banner" hidden></div>
+
+    <main class="console">
+      <section class="panel board" aria-labelledby="board-title">
+        <header class="panel-head">
+          <h2 id="board-title"><span class="plate">01</span>Quota &amp; pacing</h2>
+          <span class="panel-note" id="board-note"></span>
+        </header>
+        <div id="board" class="board-body">
+          <p class="empty">Waiting for accounts…</p>
+        </div>
+      </section>
+
+      <div class="side">
+        <section class="panel" aria-labelledby="route-title">
+          <header class="panel-head">
+            <h2 id="route-title"><span class="plate">02</span>Routing policy</h2>
+          </header>
+          <div class="segmented" id="policy" role="radiogroup" aria-label="Routing policy">
+            <button type="button" role="radio" data-policy="drain-expiring" aria-checked="false">Drain expiring</button>
+            <button type="button" role="radio" data-policy="paced-balance" aria-checked="false">Paced balance</button>
+            <button type="button" role="radio" data-policy="fill-first" aria-checked="false">Fill first</button>
+          </div>
+          <form class="explain-form" id="explain-form" autocomplete="off">
+            <label for="explain-model">Route explain</label>
+            <div class="explain-row">
+              <input id="explain-model" name="model" list="model-options" value="claude-opus-5-5" spellcheck="false" />
+              <datalist id="model-options">
+                <option value="claude-opus-5-5"></option>
+                <option value="claude-sonnet-5-5"></option>
+                <option value="claude-haiku-5-5"></option>
+              </datalist>
+              <button class="btn btn-copper" type="submit">Explain</button>
+            </div>
+          </form>
+          <div id="explain" class="explain"></div>
+        </section>
+
+        <section class="panel" aria-labelledby="cluster-title">
+          <header class="panel-head">
+            <h2 id="cluster-title"><span class="plate">03</span>Cluster</h2>
+            <button class="btn btn-small" id="failback" type="button">Planned failback</button>
+          </header>
+          <div id="cluster" class="cluster">
+            <p class="empty">No cluster data yet.</p>
+          </div>
+        </section>
+      </div>
+
+      <section class="panel feed-panel" aria-labelledby="feed-title">
+        <header class="panel-head">
+          <h2 id="feed-title"><span class="plate">04</span>Routing decisions</h2>
+          <button class="btn btn-small" id="feed-toggle" type="button" aria-pressed="false">
+            <span class="lamp" aria-hidden="true"></span><span class="feed-toggle-text">Live · 5s</span>
+          </button>
+        </header>
+        <ol id="feed" class="feed" aria-live="polite">
+          <li class="empty">No routing decisions yet.</li>
+        </ol>
+      </section>
     </main>
+
+    <dialog id="key-dialog" class="key-dialog">
+      <form method="dialog" id="key-form">
+        <h2>Management key</h2>
+        <p>Kept in this tab only (<code>sessionStorage</code>) and sent as <code>Authorization: Bearer …</code>.</p>
+        <p class="key-reason" id="key-reason" hidden></p>
+        <input type="password" id="key-input" autocomplete="off" spellcheck="false" placeholder="paste management key" />
+        <div class="dialog-actions">
+          <button class="btn btn-ghost" type="button" id="key-clear">Forget key</button>
+          <button class="btn btn-ghost" type="button" id="key-cancel">Cancel</button>
+          <button class="btn btn-copper" type="submit" value="save">Connect</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" hidden></div>
   </body>
 </html>
