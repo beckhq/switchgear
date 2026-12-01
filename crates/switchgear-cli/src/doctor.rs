@@ -1,6 +1,6 @@
 //! `switchgear doctor`: preflight checks. Reads only; never prints secrets.
 
-use crate::client::{healthz, open_existing_store};
+use crate::client::{Api, healthz, local_hub, open_existing_store};
 use crate::daemon::EDGE_KEY_FILE;
 use crate::util::{Result, load_config, local_url, state_dir};
 use serde::Serialize;
@@ -217,6 +217,71 @@ fn account_checks(config: &SwitchgearConfig, out: &mut Vec<Check>) {
     }
 }
 
+async fn live_account_checks(config: &SwitchgearConfig, out: &mut Vec<Check>) {
+    let api = match Api::new(config, None) {
+        Ok(a) => a,
+        Err(e) => {
+            out.push(check("store", Level::Fail, e.to_string()));
+            return;
+        }
+    };
+    let accounts_val = match api.get("/accounts").await {
+        Ok(v) => v,
+        Err(e) => {
+            out.push(check("accounts", Level::Fail, e.to_string()));
+            return;
+        }
+    };
+    let accounts = accounts_val["accounts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let enabled = accounts
+        .iter()
+        .filter(|a| a["config"]["enabled"] == true)
+        .count();
+    let level = if accounts.is_empty() {
+        Level::Warn
+    } else {
+        Level::Ok
+    };
+    let mut detail = format!("{} accounts, {enabled} enabled", accounts.len());
+    if accounts.is_empty() {
+        detail.push_str(if config.cluster.role == ClusterRole::Standby {
+            "; waiting for replication from the primary"
+        } else {
+            "; add one with `switchgear login claude`"
+        });
+    }
+    out.push(check("accounts", level, detail));
+
+    let threshold = config.routing.overage_guard_threshold;
+    let overage: Vec<&str> = accounts
+        .iter()
+        .filter(|a| a["config"]["allow_overage"] == true)
+        .filter_map(|a| a["config"]["id"].as_str())
+        .collect();
+    if threshold > 0.98 || !overage.is_empty() {
+        let mut detail = format!("threshold {:.0}%", threshold * 100.0);
+        if !overage.is_empty() {
+            detail.push_str(&format!(
+                "; paid overage allowed on: {}",
+                overage.join(", ")
+            ));
+        }
+        out.push(check("overage_guard", Level::Warn, detail));
+    } else {
+        out.push(check(
+            "overage_guard",
+            Level::Ok,
+            format!(
+                "on at {:.0}%; no account may spill into paid overage",
+                threshold * 100.0
+            ),
+        ));
+    }
+}
+
 pub async fn run(config_path: &Path) -> Value {
     run_with(config_path, true).await
 }
@@ -254,7 +319,11 @@ pub async fn run_with(config_path: &Path, probe_tailscale: bool) -> Value {
                         },
                     ));
                 } else if dir.exists() {
-                    account_checks(config, &mut checks);
+                    if local_hub(config).await.is_some() {
+                        live_account_checks(config, &mut checks).await;
+                    } else {
+                        account_checks(config, &mut checks);
+                    }
                 }
             }
             Err(e) => checks.push(check("state_dir", Level::Fail, e.to_string())),

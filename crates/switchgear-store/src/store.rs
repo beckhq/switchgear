@@ -299,6 +299,21 @@ impl FileStore {
         self.lock().cluster.node_id.clone()
     }
 
+    /// Reads the local management key from `keys.enc` without taking the exclusive store lock,
+    /// so CLI commands can authenticate to a running local hub daemon.
+    pub fn read_management_key(dir: impl AsRef<Path>) -> Result<SecretString, StoreError> {
+        let dir = dir.as_ref();
+        let master_raw = fs::read_to_string(dir.join(MASTER_KEY_FILE)).map_err(StoreError::Io)?;
+        let master = SecretString::new(master_raw.trim());
+        let local = VaultCrypto::from_psk(&master)?;
+        let raw = fs::read(dir.join(KEYS_FILE)).map_err(StoreError::Io)?;
+        let env = parse_envelope(&raw, KEYS_FILE)?;
+        let plain = Zeroizing::new(local.decrypt(&env, KEYS_AAD)?);
+        let stored: StoredKeyRing =
+            serde_json::from_slice(&plain).map_err(|_| StoreError::SecretPayload(KEYS_FILE))?;
+        Ok(stored.to_local_keys().management_key)
+    }
+
     // ----- accounts -------------------------------------------------------
 
     pub fn list_accounts(&self) -> Vec<AccountRecord> {

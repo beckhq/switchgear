@@ -302,7 +302,7 @@ pub fn keys_management(config_path: &Path) -> Result<()> {
         );
     }
     let config = load_config(config_path)?;
-    let key = open_existing_store(&config)?.key_ring().management_key;
+    let key = FileStore::read_management_key(crate::util::state_dir(&config)?)?;
     println!("{}", key.expose_secret());
     Ok(())
 }

@@ -77,7 +77,16 @@ impl Api {
             Some(k) if !k.expose_secret().trim().is_empty() => {
                 SecretString::new(k.expose_secret().trim())
             }
-            _ => open_existing_store(config)?.key_ring().management_key,
+            _ => {
+                let dir = state_dir(config)?;
+                if !dir.exists() {
+                    return err(format!(
+                        "no state directory at {}; run `switchgear init --role hub` first",
+                        dir.display()
+                    ));
+                }
+                FileStore::read_management_key(&dir)?
+            }
         };
         Ok(Self {
             http: http(&base, Duration::from_secs(60))?,
