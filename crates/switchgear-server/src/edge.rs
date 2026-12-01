@@ -1,7 +1,7 @@
 //! Edge router: a credential-free local endpoint that forwards to the hubs.
 
-use crate::MAX_PROXY_BODY_BYTES;
-use crate::error::{json_error, not_found};
+use crate::error::{ServerError, json_error, not_found};
+use crate::{FORWARD_HEADER_TIMEOUT, MAX_PROXY_BODY_BYTES};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::response::Response;
@@ -11,7 +11,7 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use switchgear_cluster::EdgeForwarder;
-use switchgear_core::SecretString;
+use switchgear_core::{EdgeConfig, SecretString};
 
 /// Path prefixes an edge forwards to the hubs.
 const FORWARDED_PREFIXES: [&str; 3] = ["/v1/", "/v0/", "/api/"];
@@ -20,6 +20,13 @@ struct EdgeState {
     forwarder: Arc<EdgeForwarder>,
     node_id: String,
     client_key: Option<SecretString>,
+}
+
+/// Builds the edge's forwarder from `config`, with [`FORWARD_HEADER_TIMEOUT`] for response
+/// headers: `connect_timeout_ms` still fails a dead hub over quickly, but a slow model call
+/// on a live hub is not abandoned (and duplicated on the next hub) after a few seconds.
+pub fn edge_forwarder(config: EdgeConfig) -> Result<EdgeForwarder, ServerError> {
+    Ok(EdgeForwarder::new(config)?.with_header_timeout(FORWARD_HEADER_TIMEOUT))
 }
 
 /// Edge router without a stored client key: client auth headers pass through unchanged.

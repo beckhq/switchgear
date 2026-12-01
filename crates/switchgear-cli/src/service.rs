@@ -112,18 +112,32 @@ pub fn render_launchd_plist(
     )
 }
 
-/// systemd quoting: wrap in double quotes, escaping `\`, `"`, and `%` (specifier).
-fn systemd_quote(s: &str) -> String {
+/// systemd quoting: wrap in double quotes, escaping `\`, `"`, `%` (specifier) and `$`
+/// (environment expansion), so the argument reaches the process byte for byte.
+///
+/// Control characters (newline, carriage return, NUL, ...) cannot be represented safely
+/// on a unit file line, so they are refused rather than escaped.
+fn systemd_quote(s: &str) -> Result<String> {
+    if s.chars().any(char::is_control) {
+        return err(format!(
+            "path {s:?} contains a control character; a systemd unit cannot hold it safely"
+        ));
+    }
     let escaped = s
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
-        .replace('%', "%%");
-    format!("\"{escaped}\"")
+        .replace('%', "%%")
+        .replace('$', "$$");
+    Ok(format!("\"{escaped}\""))
 }
 
 /// systemd user unit running `exe <role> --config <config>`.
-pub fn render_systemd_unit(role: ServiceRole, exe: &Path, config: &Path) -> String {
-    format!(
+///
+/// Fails if either path contains a control character.
+pub fn render_systemd_unit(role: ServiceRole, exe: &Path, config: &Path) -> Result<String> {
+    let exe = systemd_quote(&exe.display().to_string())?;
+    let config = systemd_quote(&config.display().to_string())?;
+    Ok(format!(
         "[Unit]\n\
          Description=switchgear {role} (LLM account router)\n\
          Wants=network-online.target\n\
@@ -140,9 +154,7 @@ pub fn render_systemd_unit(role: ServiceRole, exe: &Path, config: &Path) -> Stri
          [Install]\n\
          WantedBy=default.target\n",
         role = role.as_str(),
-        exe = systemd_quote(&exe.display().to_string()),
-        config = systemd_quote(&config.display().to_string()),
-    )
+    ))
 }
 
 fn uid() -> Result<String> {
@@ -225,7 +237,7 @@ pub fn install(role: ServiceRole, config: &Path, dry_run: bool) -> Result<()> {
             let logs = home()?.join("Library/Logs/switchgear");
             render_launchd_plist(role, &exe, &config, &logs)
         }
-        Platform::Linux => render_systemd_unit(role, &exe, &config),
+        Platform::Linux => render_systemd_unit(role, &exe, &config)?,
     };
     let commands = install_commands(platform, role, &file);
     if dry_run {
@@ -374,7 +386,8 @@ mod tests {
             ServiceRole::Edge,
             Path::new("/home/test/.local/bin/switchgear"),
             Path::new("/home/test/my config/100%.toml"),
-        );
+        )
+        .unwrap();
         assert!(unit.contains("Description=switchgear edge"));
         assert!(unit.contains(
             "ExecStart=\"/home/test/.local/bin/switchgear\" edge --config \"/home/test/my config/100%%.toml\""
@@ -383,6 +396,49 @@ mod tests {
         assert!(unit.contains("Restart=on-failure"));
         assert!(!unit.contains("User="));
         assert!(!unit.contains("sudo"));
+    }
+
+    #[test]
+    fn systemd_unit_keeps_dollar_literal() {
+        let unit = render_systemd_unit(
+            ServiceRole::Hub,
+            Path::new("/home/test/bin/switchgear"),
+            Path::new("/home/test/${HOME}/$cfg.toml"),
+        )
+        .unwrap();
+        // `$$` is systemd's literal `$`: neither `${HOME}` nor `$cfg` is expanded.
+        assert!(
+            unit.contains("--config \"/home/test/$${HOME}/$$cfg.toml\""),
+            "{unit}"
+        );
+        assert!(!unit.contains("\"/home/test/${HOME}"));
+    }
+
+    #[test]
+    fn systemd_unit_rejects_control_characters() {
+        for bad in [
+            "/home/test/a\nExecStartPre=/bin/false",
+            "/home/test/a\rb",
+            "/home/test/a\0b",
+            "/home/test/a\tb",
+            "/home/test/a\u{7f}b",
+        ] {
+            let e = render_systemd_unit(
+                ServiceRole::Hub,
+                Path::new("/home/test/bin/switchgear"),
+                Path::new(bad),
+            )
+            .unwrap_err();
+            assert!(e.0.contains("control character"), "{bad:?}: {e}");
+            assert!(
+                render_systemd_unit(
+                    ServiceRole::Edge,
+                    Path::new(bad),
+                    Path::new("/home/test/c.toml"),
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

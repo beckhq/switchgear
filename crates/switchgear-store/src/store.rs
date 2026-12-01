@@ -41,12 +41,42 @@ const MANAGEMENT_KEY_PREFIX: &str = "sgm_";
 const CLIENT_KEY_PREFIX: &str = "sgk_";
 
 /// Secret key material held by a hub. `Debug` output is redacted by `SecretString`.
+///
+/// `client_keys` lists only the active entries of the replicated client-key registry
+/// (see [`FileStore::client_key_registry`]); revoked names are left out.
 #[derive(Debug, Clone)]
 pub struct KeyRing {
     pub management_key: SecretString,
     pub client_keys: BTreeMap<String, SecretString>,
     pub cluster_psk: Option<SecretString>,
 }
+
+/// One entry of the replicated client-key registry.
+///
+/// `key` is `Some` for an active key and `None` for a revocation tombstone. Every mint and
+/// revoke stamps the entry with a fresh cluster `version`, and replication only ever
+/// replaces an entry with a strictly newer one, so a rotated or revoked key can never be
+/// brought back by an older hub or a replayed snapshot.
+#[derive(Debug, Clone)]
+pub struct VersionedClientKey {
+    pub version: CredentialVersion,
+    pub key: Option<SecretString>,
+}
+
+impl VersionedClientKey {
+    pub fn is_active(&self) -> bool {
+        self.key.is_some()
+    }
+}
+
+/// Local-only secrets (never replicated): the management key and the cluster PSK.
+#[derive(Clone)]
+struct LocalKeys {
+    management_key: SecretString,
+    cluster_psk: Option<SecretString>,
+}
+
+type ClientKeys = BTreeMap<String, VersionedClientKey>;
 
 /// This node's id and its credential version high-water mark.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +118,9 @@ pub struct ReconcileOutcome {
     /// Accounts whose quota or cooldown took a fresher observation from the snapshot.
     #[serde(default)]
     pub observations_merged: Vec<AccountId>,
+    /// Client-key names whose entry (key or revocation) was replaced by a strictly newer one.
+    #[serde(default)]
+    pub client_keys_updated: Vec<String>,
     /// After merging, this node still holds something the sender lacks: a higher
     /// cluster version, an account or credential it doesn't have or has at a lower
     /// version, or a fresher quota or cooldown observation.
@@ -105,6 +138,7 @@ impl ReconcileOutcome {
         !self.adopted.is_empty()
             || !self.records_updated.is_empty()
             || !self.observations_merged.is_empty()
+            || !self.client_keys_updated.is_empty()
     }
 }
 
@@ -120,16 +154,22 @@ pub fn snapshot_aad(version: CredentialVersion, hub_id: &str) -> String {
 struct State {
     accounts: BTreeMap<AccountId, AccountRecord>,
     vault: Vault,
-    keys: KeyRing,
+    keys: LocalKeys,
+    /// Replicated client-key registry, versioned per name, tombstones included.
+    client_keys: ClientKeys,
     cluster: ClusterState,
     /// Bumped by every committed quota/health observation (local or merged from a peer).
     observation_rev: u64,
+    /// When each account's current cooldown was recorded on this node (in memory only).
+    /// A request that started before it cannot clear it on success.
+    cooldown_set_at: BTreeMap<AccountId, DateTime<Utc>>,
 }
 
 #[derive(Default, Clone, Copy)]
 struct Dirty {
-    /// `state.enc`: accounts, credentials, cluster mark, observation counter.
+    /// `state.enc`: accounts, credentials, client keys, cluster mark, observation counter.
     state: bool,
+    /// `keys.enc`: management key and cluster PSK.
     keys: bool,
 }
 
@@ -187,20 +227,28 @@ impl FileStore {
             try_lock_file(&dir.join(LOCK_FILE))?.ok_or_else(|| StoreError::Locked(dir.clone()))?;
         let local = VaultCrypto::from_psk(&load_or_create_master_key(&dir)?)?;
 
-        let (keys, keys_new) = match read_optional(&dir.join(KEYS_FILE))? {
+        // Before client keys joined the replicated registry they lived in keys.enc; any
+        // found there are moved into state.enc below.
+        let (keys, legacy_client_keys, keys_dirty) = match read_optional(&dir.join(KEYS_FILE))? {
             Some(raw) => {
                 let env = parse_envelope(&raw, KEYS_FILE)?;
                 let plain = Zeroizing::new(local.decrypt(&env, KEYS_AAD)?);
-                let stored: StoredKeyRing = serde_json::from_slice(&plain)
+                let mut stored: StoredKeyRing = serde_json::from_slice(&plain)
                     .map_err(|_| StoreError::SecretPayload(KEYS_FILE))?;
-                (stored.to_key_ring(), false)
+                let legacy: BTreeMap<String, SecretString> =
+                    std::mem::take(&mut stored.client_keys)
+                        .into_iter()
+                        .map(|(name, key)| (name, SecretString::new(key)))
+                        .collect();
+                let migrate = !legacy.is_empty();
+                (stored.to_local_keys(), legacy, migrate)
             }
             None => (
-                KeyRing {
+                LocalKeys {
                     management_key: prefixed_token(MANAGEMENT_KEY_PREFIX),
-                    client_keys: BTreeMap::new(),
                     cluster_psk: None,
                 },
+                BTreeMap::new(),
                 true,
             ),
         };
@@ -221,6 +269,7 @@ impl FileStore {
         let LoadedState {
             accounts,
             vault,
+            mut client_keys,
             cluster,
             observation_rev,
         } = loaded;
@@ -235,6 +284,7 @@ impl FileStore {
             .values()
             .map(|(v, _)| *v)
             .chain(accounts.values().map(|r| r.version))
+            .chain(client_keys.values().map(|k| k.version))
             .max()
             .unwrap_or_default();
         if floor > cluster.version {
@@ -245,6 +295,22 @@ impl FileStore {
             cluster.node_id = node_id.to_string();
             state_dirty = true;
         }
+        // Legacy client keys get a fresh version each, unless state.enc already has an
+        // entry (key or tombstone) for that name, which is authoritative.
+        for (name, key) in legacy_client_keys {
+            if client_keys.contains_key(&name) {
+                continue;
+            }
+            cluster.version = cluster.version.next_seq();
+            client_keys.insert(
+                name,
+                VersionedClientKey {
+                    version: cluster.version,
+                    key: Some(key),
+                },
+            );
+            state_dirty = true;
+        }
 
         let store = Self {
             dir,
@@ -253,15 +319,19 @@ impl FileStore {
                 accounts,
                 vault,
                 keys,
+                client_keys,
                 cluster,
                 observation_rev,
+                cooldown_set_at: BTreeMap::new(),
             }),
             _lock: lock,
         };
         let dirty = Dirty {
-            keys: keys_new,
+            keys: keys_dirty,
             state: state_dirty,
         };
+        // state.enc is written first, so a crash in between leaves the legacy client keys
+        // in keys.enc as well and the next open simply skips them.
         store.persist(&store.lock(), dirty)?;
         if legacy_present {
             // state.enc now holds everything; the old files would only mislead.
@@ -383,7 +453,80 @@ impl FileStore {
             if record.health == health {
                 return Ok(((), Dirty::NONE));
             }
+            if health.cooldown_until.is_some()
+                && health.cooldown_until != record.health.cooldown_until
+            {
+                s.cooldown_set_at.insert(id.clone(), now);
+            }
             record.health = health;
+            record.updated_at = now;
+            s.observation_rev = s.observation_rev.saturating_add(1);
+            Ok(((), Dirty::STATE))
+        })
+    }
+
+    /// Records a successful upstream request that was sent at `started_at`, in one atomic
+    /// read-modify-write: counts the success and resets the failure streak.
+    ///
+    /// A cooldown is cleared only if it was recorded before `started_at`. A cooldown set
+    /// while this request was in flight (e.g. a concurrent request's 429) is newer
+    /// information than this success and is kept.
+    pub fn record_request_success(
+        &self,
+        id: &AccountId,
+        started_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.mutate(|s| {
+            let record = s
+                .accounts
+                .get_mut(id)
+                .ok_or_else(|| StoreError::AccountNotFound(id.clone()))?;
+            let health = &mut record.health;
+            health.consecutive_failures = 0;
+            health.total_success = health.total_success.saturating_add(1);
+            let newer_cooldown = s
+                .cooldown_set_at
+                .get(id)
+                .is_some_and(|set| *set >= started_at);
+            if health.cooldown_until.is_some() && !newer_cooldown {
+                health.cooldown_until = None;
+                health.cooldown_reason = None;
+                s.cooldown_set_at.remove(id);
+            }
+            record.updated_at = now;
+            s.observation_rev = s.observation_rev.saturating_add(1);
+            Ok(((), Dirty::STATE))
+        })
+    }
+
+    /// Records a failed upstream request in one atomic read-modify-write: counts it,
+    /// extends the failure streak, keeps `error` as the last error and, with
+    /// `cooldown_until`, puts the account in cooldown (never shortening a later one).
+    pub fn record_request_failure(
+        &self,
+        id: &AccountId,
+        cooldown_until: Option<DateTime<Utc>>,
+        reason: Option<String>,
+        error: String,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.mutate(|s| {
+            let record = s
+                .accounts
+                .get_mut(id)
+                .ok_or_else(|| StoreError::AccountNotFound(id.clone()))?;
+            let health = &mut record.health;
+            health.consecutive_failures = health.consecutive_failures.saturating_add(1);
+            health.total_failed = health.total_failed.saturating_add(1);
+            if let Some(until) = cooldown_until {
+                if health.cooldown_until.is_none_or(|current| until > current) {
+                    health.cooldown_until = Some(until);
+                    health.cooldown_reason = Some(reason.unwrap_or_else(|| error.clone()));
+                }
+                s.cooldown_set_at.insert(id.clone(), now);
+            }
+            health.last_error = Some(error);
             record.updated_at = now;
             s.observation_rev = s.observation_rev.saturating_add(1);
             Ok(((), Dirty::STATE))
@@ -429,11 +572,39 @@ impl FileStore {
 
     // ----- keys -----------------------------------------------------------
 
+    /// Local secrets plus the currently active client keys.
     pub fn key_ring(&self) -> KeyRing {
-        self.lock().keys.clone()
+        let state = self.lock();
+        KeyRing {
+            management_key: state.keys.management_key.clone(),
+            client_keys: state
+                .client_keys
+                .iter()
+                .filter_map(|(name, entry)| entry.key.clone().map(|k| (name.clone(), k)))
+                .collect(),
+            cluster_psk: state.keys.cluster_psk.clone(),
+        }
+    }
+
+    /// The full replicated client-key registry, revocation tombstones included.
+    pub fn client_key_registry(&self) -> BTreeMap<String, VersionedClientKey> {
+        self.lock().client_keys.clone()
+    }
+
+    /// Names of the active client keys, sorted. Never values.
+    pub fn client_key_names(&self) -> Vec<String> {
+        self.lock()
+            .client_keys
+            .iter()
+            .filter(|(_, entry)| entry.is_active())
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// Creates (or rotates) the client key `name` and returns it. Shown to the caller once.
+    ///
+    /// Stamps the entry with the next cluster `seq` and commits it in `state.enc`, so it
+    /// replicates and outranks every older entry for `name` (a rotated-away key included).
     pub fn mint_client_key(&self, name: &str) -> Result<SecretString, StoreError> {
         if name.trim().is_empty() {
             return Err(StoreError::InvalidInput(
@@ -443,40 +614,53 @@ impl FileStore {
         let key = prefixed_token(CLIENT_KEY_PREFIX);
         let out = key.clone();
         self.mutate(|s| {
-            s.keys.client_keys.insert(name.to_string(), key);
-            Ok((
-                (),
-                Dirty {
-                    keys: true,
-                    ..Dirty::NONE
+            let version = s.cluster.version.next_seq();
+            s.cluster.version = version;
+            s.client_keys.insert(
+                name.to_string(),
+                VersionedClientKey {
+                    version,
+                    key: Some(key),
                 },
-            ))
+            );
+            Ok(((), Dirty::STATE))
         })?;
         Ok(out)
     }
 
-    /// Removes client key `name`. Returns whether it existed.
+    /// Revokes client key `name` by replacing it with a versioned tombstone, so the
+    /// revocation replicates and no older copy of the key can be restored.
+    ///
+    /// Returns whether an active key was revoked. `Ok(true)` only once the tombstone is
+    /// committed on disk; a storage failure is returned as `Err` and changes nothing.
     pub fn revoke_client_key(&self, name: &str) -> Result<bool, StoreError> {
         self.mutate(|s| {
-            let existed = s.keys.client_keys.remove(name).is_some();
-            Ok((
-                existed,
-                Dirty {
-                    keys: existed,
-                    ..Dirty::NONE
-                },
-            ))
+            if !s
+                .client_keys
+                .get(name)
+                .is_some_and(VersionedClientKey::is_active)
+            {
+                return Ok((false, Dirty::NONE));
+            }
+            let version = s.cluster.version.next_seq();
+            s.cluster.version = version;
+            s.client_keys
+                .insert(name.to_string(), VersionedClientKey { version, key: None });
+            Ok((true, Dirty::STATE))
         })
     }
 
-    /// Returns the name of the client key matching `candidate`.
+    /// Returns the name of the active client key matching `candidate`.
     ///
-    /// Compares against every key in constant time per key, without stopping early.
+    /// Compares against every active key in constant time per key, without stopping early.
     pub fn verify_client_key(&self, candidate: &str) -> Option<String> {
         let state = self.lock();
         let mut found = None;
-        for (name, key) in &state.keys.client_keys {
-            if key.ct_eq(candidate) && found.is_none() {
+        for (name, entry) in &state.client_keys {
+            if let Some(key) = &entry.key
+                && key.ct_eq(candidate)
+                && found.is_none()
+            {
                 found = Some(name.clone());
             }
         }
@@ -549,6 +733,7 @@ impl FileStore {
             observation_rev: state.observation_rev,
             accounts: state.accounts.values().cloned().collect(),
             credentials: encode_credentials(&state.vault),
+            client_keys: encode_client_keys(&state.client_keys),
         };
         let plain = to_zeroizing_json(&payload)?;
         let envelope = crypto.encrypt(&plain, snapshot_aad(version, hub_id).as_bytes())?;
@@ -574,6 +759,7 @@ impl FileStore {
     ) -> Result<ReconcileOutcome, StoreError> {
         let payload = open_snapshot(crypto, snapshot)?;
         let incoming_vault = decode_credentials(&payload.credentials);
+        let incoming_keys = decode_client_keys(&payload.client_keys);
         let incoming_records: BTreeMap<AccountId, AccountRecord> = payload
             .accounts
             .iter()
@@ -616,8 +802,12 @@ impl FileStore {
                         out.records_updated.push(id.clone());
                     }
                     Some(local) => {
+                        let cooldown_before = local.health.cooldown_until;
                         if merge_observations(local, record) {
                             out.observations_merged.push(id.clone());
+                        }
+                        if local.health.cooldown_until != cooldown_before {
+                            s.cooldown_set_at.insert(id.clone(), Utc::now());
                         }
                         if record.version < local.version && !out.rejected_stale.contains(id) {
                             out.rejected_stale.push(id.clone());
@@ -626,12 +816,30 @@ impl FileStore {
                 }
             }
 
+            // Client keys: strictly newer entry wins, tombstones included, so neither an
+            // older hub nor a replayed snapshot can revive a rotated or revoked key.
+            for (name, incoming) in &incoming_keys {
+                let newer = s
+                    .client_keys
+                    .get(name)
+                    .is_none_or(|local| incoming.version > local.version);
+                if newer {
+                    s.client_keys.insert(name.clone(), incoming.clone());
+                    out.client_keys_updated.push(name.clone());
+                }
+            }
+
             if snapshot.version > s.cluster.version {
                 s.cluster.version = snapshot.version;
             }
             out.local_version_after = s.cluster.version;
-            out.sender_is_behind =
-                sender_is_behind(s, &payload, &incoming_records, &incoming_vault);
+            out.sender_is_behind = sender_is_behind(
+                s,
+                &payload,
+                &incoming_records,
+                &incoming_vault,
+                &incoming_keys,
+            );
 
             let changed = out.changed_anything();
             if changed {
@@ -673,12 +881,6 @@ impl FileStore {
     /// Accounts, credentials, the cluster mark and the observation counter all live in
     /// `state.enc`, so any one mutation of them is all-or-nothing on disk.
     fn persist(&self, state: &State, dirty: Dirty) -> Result<(), StoreError> {
-        if dirty.keys {
-            let stored = StoredKeyRing::from_key_ring(&state.keys);
-            let plain = to_zeroizing_json(&stored)?;
-            let env = self.local.encrypt(&plain, KEYS_AAD)?;
-            self.commit_file(KEYS_FILE, env.to_json().as_bytes())?;
-        }
         if dirty.state {
             let stored = StoredState {
                 format: STATE_FORMAT,
@@ -686,10 +888,17 @@ impl FileStore {
                 observation_rev: state.observation_rev,
                 accounts: state.accounts.values().cloned().collect(),
                 credentials: encode_credentials(&state.vault),
+                client_keys: encode_client_keys(&state.client_keys),
             };
             let plain = to_zeroizing_json(&stored)?;
             let env = self.local.encrypt(&plain, STATE_AAD)?;
             self.commit_file(STATE_FILE, env.to_json().as_bytes())?;
+        }
+        if dirty.keys {
+            let stored = StoredKeyRing::from_local_keys(&state.keys);
+            let plain = to_zeroizing_json(&stored)?;
+            let env = self.local.encrypt(&plain, KEYS_AAD)?;
+            self.commit_file(KEYS_FILE, env.to_json().as_bytes())?;
         }
         Ok(())
     }
@@ -728,8 +937,17 @@ fn sender_is_behind(
     payload: &SnapshotPayload,
     incoming_records: &BTreeMap<AccountId, AccountRecord>,
     incoming_vault: &Vault,
+    incoming_keys: &ClientKeys,
 ) -> bool {
     if s.cluster.version > payload.version {
+        return true;
+    }
+    let keys_ahead = s.client_keys.iter().any(|(name, local)| {
+        incoming_keys
+            .get(name)
+            .is_none_or(|theirs| local.version > theirs.version)
+    });
+    if keys_ahead {
         return true;
     }
     let records_ahead = s.accounts.iter().any(|(id, local)| {
@@ -784,6 +1002,24 @@ fn open_snapshot(
             "snapshot entry {id} is newer than the snapshot itself"
         )));
     }
+    if let Some((name, _)) = payload
+        .client_keys
+        .iter()
+        .find(|(_, k)| k.version > payload.version)
+    {
+        return Err(StoreError::InvalidInput(format!(
+            "snapshot client key {name} is newer than the snapshot itself"
+        )));
+    }
+    if payload
+        .client_keys
+        .keys()
+        .any(|name| name.trim().is_empty())
+    {
+        return Err(StoreError::InvalidInput(
+            "snapshot lists a client key without a name".into(),
+        ));
+    }
     let mut seen = std::collections::BTreeSet::new();
     if let Some(r) = payload
         .accounts
@@ -803,6 +1039,7 @@ fn open_snapshot(
 struct LoadedState {
     accounts: BTreeMap<AccountId, AccountRecord>,
     vault: Vault,
+    client_keys: ClientKeys,
     cluster: Option<ClusterState>,
     observation_rev: u64,
 }
@@ -820,6 +1057,7 @@ fn decode_state(local: &VaultCrypto, raw: &[u8]) -> Result<LoadedState, StoreErr
     }
     Ok(LoadedState {
         vault: decode_credentials(&stored.credentials),
+        client_keys: decode_client_keys(&stored.client_keys),
         accounts: stored
             .accounts
             .iter()
@@ -859,6 +1097,7 @@ fn load_legacy(dir: &Path, local: &VaultCrypto) -> Result<Option<LoadedState>, S
     Ok(Some(LoadedState {
         accounts,
         vault,
+        client_keys: BTreeMap::new(),
         cluster,
         observation_rev: 0,
     }))
@@ -965,10 +1204,14 @@ struct StoredEntry {
     credentials: StoredCredentials,
 }
 
-/// Serializable mirror of `KeyRing`. Zeroized on drop; internal only.
+/// Contents of `keys.enc`. Zeroized on drop; internal only.
+///
+/// `client_keys` is only read, from files written before client keys moved into the
+/// replicated registry in `state.enc`; it is never written again.
 #[derive(Serialize, Deserialize)]
 struct StoredKeyRing {
     management_key: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     client_keys: BTreeMap<String, String>,
     cluster_psk: Option<String>,
 }
@@ -984,14 +1227,10 @@ impl Drop for StoredKeyRing {
 }
 
 impl StoredKeyRing {
-    fn from_key_ring(keys: &KeyRing) -> Self {
+    fn from_local_keys(keys: &LocalKeys) -> Self {
         Self {
             management_key: keys.management_key.expose_secret().to_string(),
-            client_keys: keys
-                .client_keys
-                .iter()
-                .map(|(k, v)| (k.clone(), v.expose_secret().to_string()))
-                .collect(),
+            client_keys: BTreeMap::new(),
             cluster_psk: keys
                 .cluster_psk
                 .as_ref()
@@ -999,22 +1238,61 @@ impl StoredKeyRing {
         }
     }
 
-    fn to_key_ring(&self) -> KeyRing {
-        KeyRing {
+    fn to_local_keys(&self) -> LocalKeys {
+        LocalKeys {
             management_key: SecretString::new(self.management_key.as_str()),
-            client_keys: self
-                .client_keys
-                .iter()
-                .map(|(k, v)| (k.clone(), SecretString::new(v.as_str())))
-                .collect(),
             cluster_psk: self.cluster_psk.as_deref().map(SecretString::new),
         }
     }
 }
 
+/// Serializable mirror of [`VersionedClientKey`]. Zeroized on drop; internal only.
+#[derive(Serialize, Deserialize)]
+struct StoredClientKey {
+    version: CredentialVersion,
+    /// `None` is a revocation tombstone.
+    key: Option<String>,
+}
+
+impl Drop for StoredClientKey {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+fn encode_client_keys(keys: &ClientKeys) -> BTreeMap<String, StoredClientKey> {
+    keys.iter()
+        .map(|(name, entry)| {
+            (
+                name.clone(),
+                StoredClientKey {
+                    version: entry.version,
+                    key: entry.key.as_ref().map(|k| k.expose_secret().to_string()),
+                },
+            )
+        })
+        .collect()
+}
+
+fn decode_client_keys(stored: &BTreeMap<String, StoredClientKey>) -> ClientKeys {
+    stored
+        .iter()
+        .map(|(name, entry)| {
+            (
+                name.clone(),
+                VersionedClientKey {
+                    version: entry.version,
+                    key: entry.key.as_deref().map(SecretString::new),
+                },
+            )
+        })
+        .collect()
+}
+
 type Vault = BTreeMap<AccountId, (CredentialVersion, AccountCredentials)>;
 
-/// Contents of `state.enc`. Zeroized on drop through `StoredEntry`; internal only.
+/// Contents of `state.enc`. Zeroized on drop through `StoredEntry`/`StoredClientKey`;
+/// internal only.
 #[derive(Serialize, Deserialize)]
 struct StoredState {
     format: u32,
@@ -1022,6 +1300,9 @@ struct StoredState {
     observation_rev: u64,
     accounts: Vec<AccountRecord>,
     credentials: BTreeMap<String, StoredEntry>,
+    /// Absent in files written before client keys joined `state.enc`.
+    #[serde(default)]
+    client_keys: BTreeMap<String, StoredClientKey>,
 }
 
 /// Plaintext inside a [`ReplicatedSnapshot`]'s envelope. The header fields are repeated
@@ -1033,6 +1314,9 @@ struct SnapshotPayload {
     observation_rev: u64,
     accounts: Vec<AccountRecord>,
     credentials: BTreeMap<String, StoredEntry>,
+    /// The versioned client-key registry, tombstones included.
+    #[serde(default)]
+    client_keys: BTreeMap<String, StoredClientKey>,
 }
 
 fn encode_credentials(vault: &Vault) -> BTreeMap<String, StoredEntry> {
@@ -1151,3 +1435,7 @@ fn load_or_create_master_key(dir: &Path) -> Result<SecretString, StoreError> {
 #[cfg(test)]
 #[path = "store_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "store_key_tests.rs"]
+mod key_tests;

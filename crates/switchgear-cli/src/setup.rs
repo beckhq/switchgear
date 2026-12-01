@@ -138,7 +138,7 @@ pub async fn init(config_path: &Path, args: InitArgs) -> Result<()> {
     let config = apply_init(existing, &args)?;
     // Read the secret before writing anything, so a missing PSK leaves no half-setup.
     let psk = if args.psk_stdin {
-        let psk = SecretString::new(read_stdin_secret("cluster PSK")?);
+        let psk = read_stdin_secret("cluster PSK")?;
         VaultCrypto::from_psk(&psk)?;
         Some(psk)
     } else {
@@ -285,7 +285,8 @@ pub fn edge_set_key(config_path: &Path) -> Result<()> {
     let dir = state_dir(&config)?;
     ensure_private_dir(&dir)?;
     let path = dir.join(EDGE_KEY_FILE);
-    atomic_write(&path, format!("{key}\n").as_bytes())?;
+    let line = SecretString::new(format!("{}\n", key.expose_secret()));
+    atomic_write(&path, line.expose_secret().as_bytes())?;
     eprintln!(
         "edge key saved to {} (restart the edge to use it: `switchgear service install --role edge`)",
         path.display()

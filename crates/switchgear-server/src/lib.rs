@@ -17,7 +17,6 @@ mod background;
 mod compat_source;
 mod edge;
 mod error;
-mod keysync;
 mod proxy;
 mod router;
 mod state;
@@ -26,7 +25,7 @@ mod state;
 mod tests;
 
 pub use background::{BackgroundTasks, shutdown_signal, spawn_hub_background_tasks};
-pub use edge::{build_edge_router, build_edge_router_with_key};
+pub use edge::{build_edge_router, build_edge_router_with_key, edge_forwarder};
 pub use error::ServerError;
 pub use router::{build_hub_router, serve};
 pub use state::HubState;
@@ -41,3 +40,10 @@ pub const FORWARDED_HEADER: &str = "x-switchgear-forwarded-by";
 pub const SESSION_HEADER: &str = "x-switchgear-session";
 /// Largest request body accepted on proxy routes (long contexts with images).
 pub const MAX_PROXY_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// How long an edge (or a Standby forwarding to its Primary) waits for a hub's response
+/// headers before trying the next hub.
+///
+/// Connecting stays fast (`connect_timeout_ms`, 1.5s by default) so a dead hub fails over
+/// at once, but a live hub may take a while to answer a non-streaming model call; giving up
+/// on it early would send the same request upstream twice.
+pub const FORWARD_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);

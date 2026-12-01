@@ -1,14 +1,13 @@
 //! Shared hub state handed to every handler.
 
+use crate::FORWARD_HEADER_TIMEOUT;
 use crate::error::ServerError;
-use crate::keysync::KeyMirror;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use switchgear_cluster::{ClusterCoordinator, EdgeForwarder};
-use switchgear_core::{ClusterRole, EdgeConfig, SwitchgearConfig};
+use switchgear_core::{AccountId, ClusterRole, EdgeConfig, SwitchgearConfig};
 use switchgear_providers::anthropic_oauth::PkceChallenge;
 use switchgear_providers::{AnthropicProvider, ProviderRegistry};
 use switchgear_scheduler::Scheduler;
@@ -18,6 +17,9 @@ use switchgear_store::{FileStore, VaultCrypto};
 pub(crate) const LOGIN_TTL_SECS: i64 = 15 * 60;
 /// At most this many logins may be pending at once.
 pub(crate) const MAX_PENDING_LOGINS: usize = 8;
+/// Left behind by releases that mirrored client keys outside the store; the replicated
+/// registry in `state.enc` replaces it.
+const LEGACY_KEY_MIRROR_FILE: &str = "client-keys.mirror.enc";
 
 pub(crate) struct PendingLogin {
     pub(crate) pkce: PkceChallenge,
@@ -31,12 +33,8 @@ pub struct HubState {
     pub scheduler: Arc<Mutex<Scheduler>>,
     pub providers: Arc<ProviderRegistry>,
     pub coordinator: Option<Arc<ClusterCoordinator>>,
-    pub(crate) cluster_crypto: Option<Arc<VaultCrypto>>,
-    pub(crate) key_mirror: KeyMirror,
-    /// Set when local client keys change, so the cluster loop pushes them promptly.
-    pub(crate) keys_dirty: AtomicBool,
-    /// Serializes OAuth refreshes: refresh tokens are single-use.
-    pub(crate) refresh_lock: tokio::sync::Mutex<()>,
+    /// One lock per account serializes its OAuth refreshes: refresh tokens are single-use.
+    refresh_locks: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
     forwarders: Mutex<HashMap<String, Arc<EdgeForwarder>>>,
     pub(crate) logins: Mutex<HashMap<String, PendingLogin>>,
     pub(crate) login_provider: Arc<AnthropicProvider>,
@@ -70,21 +68,22 @@ impl HubState {
                 config.cluster.role
             )));
         }
-        let cluster_crypto = match (&coordinator, store.key_ring().cluster_psk) {
-            (Some(_), Some(psk)) => Some(Arc::new(VaultCrypto::from_psk(&psk)?)),
+        match (&coordinator, store.key_ring().cluster_psk) {
+            // Fail at startup, not on first replication, if the stored PSK is unusable.
+            (Some(_), Some(psk)) => drop(VaultCrypto::from_psk(&psk)?),
             (Some(_), None) => {
                 return Err(ServerError::Config(
                     "cluster mode needs a cluster PSK (run `switchgear peer init` or `init --psk-stdin`)"
                         .into(),
                 ));
             }
-            (None, _) => None,
-        };
-        let key_mirror = KeyMirror::load(
-            store.state_dir(),
-            &config.cluster.node_id,
-            cluster_crypto.as_deref(),
-        );
+            (None, _) => {}
+        }
+        match std::fs::remove_file(store.state_dir().join(LEGACY_KEY_MIRROR_FILE)) {
+            Ok(()) => tracing::info!("removed legacy client key mirror; keys now replicate"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(error = %e, "could not remove legacy client key mirror"),
+        }
         let scheduler = Scheduler::with_event_capacity(
             config.routing.clone(),
             config.observability.routing_event_buffer,
@@ -97,10 +96,7 @@ impl HubState {
             scheduler: Arc::new(Mutex::new(scheduler)),
             providers,
             coordinator,
-            cluster_crypto,
-            key_mirror,
-            keys_dirty: AtomicBool::new(false),
-            refresh_lock: tokio::sync::Mutex::new(()),
+            refresh_locks: Mutex::new(HashMap::new()),
             forwarders: Mutex::new(HashMap::new()),
             logins: Mutex::new(HashMap::new()),
             login_provider: Arc::new(login_provider),
@@ -132,35 +128,41 @@ impl HubState {
             .is_none_or(|c| c.can_refresh_credentials())
     }
 
-    /// Constant-time check against local client keys and the cluster mirror.
+    /// True if this hub is the single writer for replicated state: Standalone, or a
+    /// Primary that is not handing leadership over.
+    pub fn is_active_writer(&self) -> bool {
+        self.coordinator
+            .as_ref()
+            .is_none_or(|c| c.role() == ClusterRole::Primary && !c.is_stepping_down())
+    }
+
+    /// Constant-time check against the store's replicated client-key registry (the single
+    /// authority: rotated and revoked keys replicate as newer versions and tombstones).
     pub fn verify_client_key(&self, candidate: &str) -> bool {
-        let local = self.store.verify_client_key(candidate).is_some();
-        let mirrored = self.key_mirror.verify(candidate);
-        local | mirrored
+        self.store.verify_client_key(candidate).is_some()
     }
 
-    /// Names of every accepted client key (local and mirrored). Never values.
+    /// Names of every active client key. Never values.
     pub fn client_key_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.store.key_ring().client_keys.keys().cloned().collect();
-        names.extend(self.key_mirror.names());
-        names.sort();
-        names.dedup();
-        names
+        self.store.client_key_names()
     }
 
-    pub(crate) fn mark_keys_dirty(&self) {
-        self.keys_dirty.store(true, Ordering::Release);
-    }
-
-    pub(crate) fn take_keys_dirty(&self) -> bool {
-        self.keys_dirty.swap(false, Ordering::AcqRel)
+    /// The lock serializing OAuth refreshes of account `id`.
+    pub(crate) fn refresh_lock(&self, id: &AccountId) -> Arc<tokio::sync::Mutex<()>> {
+        self.refresh_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.clone())
+            .or_default()
+            .clone()
     }
 
     pub(crate) fn scheduler(&self) -> MutexGuard<'_, Scheduler> {
         self.scheduler.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Cached single-hub forwarder for a peer URL (Standby → Primary, key sync).
+    /// Cached single-hub forwarder for a peer URL (Standby → Primary), waiting up to
+    /// [`FORWARD_HEADER_TIMEOUT`] for the Primary's response headers.
     pub(crate) fn forwarder_for(&self, url: &str) -> Option<Arc<EdgeForwarder>> {
         let key = url.trim_end_matches('/').to_string();
         let mut map = self.forwarders.lock().unwrap_or_else(|e| e.into_inner());
@@ -174,7 +176,7 @@ impl HubState {
         })
         .map_err(|e| tracing::warn!(error = %e, "cannot build peer forwarder"))
         .ok()?;
-        let forwarder = Arc::new(forwarder);
+        let forwarder = Arc::new(forwarder.with_header_timeout(FORWARD_HEADER_TIMEOUT));
         map.insert(key, forwarder.clone());
         Some(forwarder)
     }

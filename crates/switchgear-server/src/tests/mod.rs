@@ -3,6 +3,7 @@
 
 mod auth_ui;
 mod cluster_e2e;
+mod hardening;
 mod hub_e2e;
 
 use crate::HubState;
@@ -17,8 +18,8 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use switchgear_cluster::ClusterCoordinator;
 use switchgear_core::{
-    AccountConfig, AccountId, ProviderKind, QuotaSnapshot, SwitchgearConfig, WindowState,
-    WindowStatus,
+    AccountConfig, AccountCredentials, AccountId, OAuthTokens, ProviderKind, QuotaSnapshot,
+    SecretString, SwitchgearConfig, WindowState, WindowStatus,
 };
 use switchgear_providers::{AnthropicConfig, AnthropicProvider, ProviderRegistry};
 use switchgear_store::FileStore;
@@ -97,10 +98,32 @@ impl Drop for Server {
 
 /// What the mock saw: one entry per `/v1/messages` call (the credential it carried) and
 /// per token refresh (the refresh token presented).
+///
+/// The token endpoint behaves like a real rotating OAuth server: refresh tokens are
+/// `ref-<acct>-<n>`, only the newest one per account is valid (`ref-<acct>-1` to start),
+/// each is single-use, and presenting a spent one answers `400 invalid_grant` and is
+/// recorded in `reused`.
 #[derive(Default)]
 pub(crate) struct MockLog {
     pub(crate) messages: Mutex<Vec<String>>,
     pub(crate) refreshes: Mutex<Vec<String>>,
+    /// Refresh tokens presented again after they were spent. Must stay empty.
+    pub(crate) reused: Mutex<Vec<String>>,
+    spent: Mutex<std::collections::HashSet<String>>,
+    /// Newest valid refresh generation per account (absent = 1).
+    live: Mutex<std::collections::HashMap<String, u32>>,
+    /// Delay before the token endpoint answers, to widen race windows.
+    pub(crate) refresh_delay_ms: std::sync::atomic::AtomicU64,
+}
+
+/// Credentials the mock answers with a full SSE stream.
+const SSE_CREDENTIALS: [&str; 3] = ["key-b", "tok-c-new", "tok-c-old"];
+/// Credential the mock answers with one SSE event and then a broken connection.
+pub(crate) const BROKEN_STREAM_CREDENTIAL: &str = "key-broken";
+
+/// The first event of [`SSE_BODY`], all a broken stream delivers.
+pub(crate) fn first_sse_event() -> &'static str {
+    SSE_BODY.split_inclusive("\n\n").next().unwrap()
 }
 
 pub(crate) fn credential_of(headers: &HeaderMap) -> String {
@@ -141,7 +164,26 @@ async fn mock_messages(
                 r#"{"type":"error","error":{"type":"rate_limit_error","message":"limit"}}"#,
             ))
             .unwrap(),
-        "key-b" => {
+        BROKEN_STREAM_CREDENTIAL => {
+            use futures_util::StreamExt;
+            // Headers and the first event go out; only then does the connection break.
+            let first = futures_util::stream::once(async {
+                Ok::<_, std::io::Error>(Bytes::from_static(first_sse_event().as_bytes()))
+            });
+            let broken = futures_util::stream::once(async {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "upstream connection reset mid-stream",
+                ))
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(first.chain(broken)))
+                .unwrap()
+        }
+        c if SSE_CREDENTIALS.contains(&c) => {
             let chunks: Vec<Result<Bytes, std::io::Error>> = SSE_BODY
                 .split_inclusive("\n\n")
                 .map(|c| Ok(Bytes::from(c.to_string())))
@@ -175,21 +217,52 @@ async fn mock_token(State(log): State<Arc<MockLog>>, body: Bytes) -> Response {
         .unwrap_or_default()
         .to_string();
     log.refreshes.lock().unwrap().push(refresh.clone());
-    if req["grant_type"] == "refresh_token" && refresh == "ref-a-1" {
-        axum::Json(json!({
-            "access_token": "tok-a-new",
-            "refresh_token": "ref-a-2",
-            "expires_in": 3600,
-            "token_type": "Bearer",
-        }))
-        .into_response()
-    } else {
+    let delay = log
+        .refresh_delay_ms
+        .load(std::sync::atomic::Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
+    let invalid_grant = || {
         (
             StatusCode::BAD_REQUEST,
             axum::Json(json!({"error": "invalid_grant"})),
         )
             .into_response()
+    };
+    if req["grant_type"] != "refresh_token" {
+        return invalid_grant();
     }
+    // ref-<acct>-<n>
+    let Some((acct, n)) = refresh
+        .strip_prefix("ref-")
+        .and_then(|rest| rest.rsplit_once('-'))
+        .and_then(|(acct, n)| Some((acct.to_string(), n.parse::<u32>().ok()?)))
+    else {
+        return invalid_grant();
+    };
+    // Check and rotate under one lock, so two racing refreshes cannot both succeed.
+    {
+        let mut spent = log.spent.lock().unwrap();
+        if spent.contains(&refresh) {
+            log.reused.lock().unwrap().push(refresh.clone());
+            return invalid_grant();
+        }
+        let mut live = log.live.lock().unwrap();
+        let current = live.entry(acct.clone()).or_insert(1);
+        if n != *current {
+            return invalid_grant();
+        }
+        spent.insert(refresh.clone());
+        *current = n + 1;
+    }
+    axum::Json(json!({
+        "access_token": format!("tok-{acct}-new"),
+        "refresh_token": format!("ref-{acct}-{}", n + 1),
+        "expires_in": 3600,
+        "token_type": "Bearer",
+    }))
+    .into_response()
 }
 
 pub(crate) async fn mock_upstream() -> (Server, Arc<MockLog>) {
@@ -219,6 +292,27 @@ pub(crate) fn account(id: &str, capacity: f64) -> AccountConfig {
         allow_overage: false,
         enabled: true,
         has_session_limit: None,
+    }
+}
+
+/// OAuth credentials whose access token expires `expires_in_secs` from now (negative:
+/// already expired).
+pub(crate) fn oauth(access: &str, refresh: &str, expires_in_secs: i64) -> AccountCredentials {
+    AccountCredentials::OAuth(OAuthTokens {
+        access_token: SecretString::new(access),
+        refresh_token: Some(SecretString::new(refresh)),
+        expires_at: Some(Utc::now() + Duration::seconds(expires_in_secs)),
+        scopes: vec!["user:inference".into()],
+        token_type: "Bearer".into(),
+        last_refresh: None,
+    })
+}
+
+/// The refresh token currently stored for `id`.
+pub(crate) fn stored_refresh(store: &FileStore, id: &str) -> String {
+    match store.get_credentials(&AccountId::new(id)).unwrap() {
+        AccountCredentials::OAuth(t) => t.refresh_token.unwrap().expose_secret().to_string(),
+        AccountCredentials::ApiKey(_) => panic!("expected OAuth credentials for {id}"),
     }
 }
 

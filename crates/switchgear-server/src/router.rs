@@ -1,7 +1,6 @@
 //! Hub router assembly and the serve helper shared by the CLI and tests.
 
 use crate::compat_source::HubCompatSource;
-use crate::keysync::{KEY_SYNC_PATH, handle_key_sync};
 use crate::state::HubState;
 use crate::{MAX_PROXY_BODY_BYTES, api, assets, proxy};
 use axum::extract::{DefaultBodyLimit, State};
@@ -27,7 +26,6 @@ pub fn build_hub_router(state: Arc<HubState>) -> Router {
 
     let mut app = Router::new()
         .route("/healthz", get(healthz))
-        .route(KEY_SYNC_PATH, post(handle_key_sync))
         .with_state(state.clone())
         .merge(proxy_routes)
         .merge(api::router(state.clone()));

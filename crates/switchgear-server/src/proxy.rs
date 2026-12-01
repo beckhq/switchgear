@@ -14,9 +14,9 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use switchgear_core::{
-    AccountCredentials, AccountHealth, AccountId, ClusterRole, ModelInfo, ProviderAdapter,
-    ProviderError, ProviderKind, ProxyBodyStream, ProxyRequest, ProxyResponse, QuotaSnapshot,
-    RoutingRequest, WindowStatus,
+    AccountCredentials, AccountId, ClusterRole, ModelInfo, ProviderAdapter, ProviderError,
+    ProviderKind, ProxyBodyStream, ProxyRequest, ProxyResponse, QuotaSnapshot, RoutingRequest,
+    WindowStatus,
 };
 use switchgear_providers::{FALLBACK_MODELS, tap_usage};
 
@@ -144,7 +144,13 @@ async fn serve_locally(
         };
         let creds = match ensure_fresh(state, &id, creds, adapter.as_ref()).await {
             Ok(creds) => creds,
-            Err(err) => {
+            Err(Unrefreshed::NotWriter) => {
+                // Not the account's fault: no cooldown, no failure count.
+                tracing::info!(account = %id, "token expired and this hub may not refresh it; failing over");
+                exclude.push(id);
+                continue;
+            }
+            Err(Unrefreshed::Provider(err)) => {
                 tracing::warn!(account = %id, error = %err, "OAuth refresh failed; failing over");
                 let cooldown = Some(fallback_cooldown(state, now));
                 record_failure(state, &id, "OAuth refresh failed", cooldown);
@@ -160,15 +166,18 @@ async fn serve_locally(
             body: body.clone(),
             model: (!model.is_empty()).then(|| model.clone()),
         };
+        // Taken before the request goes out: a cooldown recorded after this instant (by a
+        // concurrent request) is newer than this request's outcome and must survive it.
+        let started_at = Utc::now();
         match adapter.proxy_request(&creds, req).await {
             Ok(resp) => {
-                record_success(state, &id, resp.observed_quota.clone());
+                record_success(state, &id, started_at, resp.observed_quota.clone());
                 tracing::info!(account = %id, model = %model, status = %resp.status, "proxied");
                 return into_response(state, id, &model, resp);
             }
             Err(err) if err.is_retryable_failover() => {
                 tracing::warn!(account = %id, error = %err, "pre-stream failure; failing over");
-                handle_retryable(state, &id, err, now);
+                handle_retryable(state, &id, err, Utc::now());
                 exclude.push(id);
             }
             Err(err) => {
@@ -238,18 +247,47 @@ fn fnv1a_hex(bytes: &[u8]) -> String {
     format!("{hash:032x}")
 }
 
+/// Why [`ensure_fresh`] could not hand back usable credentials.
+enum Unrefreshed {
+    /// The access token has expired and this hub is not the writer (Standby, or a Primary
+    /// stepping down), so it must not spend the single-use refresh token.
+    NotWriter,
+    Provider(ProviderError),
+}
+
 /// Refreshes an OAuth token that expires within five minutes, if this hub is the writer.
+///
+/// Fenced against leadership changes: under the account's refresh lock it takes the
+/// coordinator's [`RefreshGuard`](switchgear_cluster::RefreshGuard) and holds it across the
+/// whole refresh, the store write and the snapshot push, so a planned step-down waits for
+/// the rotated token and hands it over. A non-writer never refreshes; it keeps using a
+/// token that has not expired yet, and otherwise fails over.
 async fn ensure_fresh(
     state: &Arc<HubState>,
     id: &AccountId,
     creds: AccountCredentials,
     adapter: &dyn ProviderAdapter,
-) -> Result<AccountCredentials, ProviderError> {
-    if !needs_refresh(&creds, Utc::now()) || !state.can_refresh_credentials() {
+) -> Result<AccountCredentials, Unrefreshed> {
+    if !needs_refresh(&creds, Utc::now()) {
         return Ok(creds);
     }
-    let _guard = state.refresh_lock.lock().await;
-    // Another request may have refreshed while we waited.
+    let lock = state.refresh_lock(id);
+    let _serial = lock.lock().await;
+    let _fence = match &state.coordinator {
+        Some(coordinator) => match coordinator.begin_credential_refresh().await {
+            Some(guard) => Some(guard),
+            None => {
+                let current = state.store.get_credentials(id).unwrap_or(creds);
+                return if is_expired(&current, Utc::now()) {
+                    Err(Unrefreshed::NotWriter)
+                } else {
+                    Ok(current)
+                };
+            }
+        },
+        None => None,
+    };
+    // Another request may have refreshed (or a newer token replicated in) while we waited.
     let current = state.store.get_credentials(id).unwrap_or(creds);
     let AccountCredentials::OAuth(tokens) = &current else {
         return Ok(current);
@@ -257,15 +295,33 @@ async fn ensure_fresh(
     if !needs_refresh(&current, Utc::now()) {
         return Ok(current);
     }
-    let refreshed = adapter.refresh_oauth(tokens).await?;
+    let refreshed = adapter
+        .refresh_oauth(tokens)
+        .await
+        .map_err(Unrefreshed::Provider)?;
     let refreshed = AccountCredentials::OAuth(refreshed);
-    if let Err(e) = state.store.update_credentials(id, refreshed.clone()) {
-        tracing::error!(account = %id, error = %e, "failed to persist refreshed OAuth token");
-    } else {
-        tracing::info!(account = %id, "OAuth token refreshed");
-        state.push_snapshot_soon();
+    match state.store.update_credentials(id, refreshed.clone()) {
+        Ok(_) => {
+            tracing::info!(account = %id, "OAuth token refreshed");
+            // Still fenced: peers get the rotated token before a handover can start.
+            if let Some(coordinator) = &state.coordinator
+                && let Err(e) = coordinator.push_snapshot_to_peers().await
+            {
+                tracing::debug!(error = %e, "snapshot push after refresh skipped");
+            }
+        }
+        Err(e) => {
+            tracing::error!(account = %id, error = %e, "failed to persist refreshed OAuth token");
+        }
     }
     Ok(refreshed)
+}
+
+fn is_expired(creds: &AccountCredentials, now: DateTime<Utc>) -> bool {
+    match creds {
+        AccountCredentials::OAuth(t) => t.expires_at.is_some_and(|exp| exp <= now),
+        AccountCredentials::ApiKey(_) => false,
+    }
 }
 
 fn needs_refresh(creds: &AccountCredentials, now: DateTime<Utc>) -> bool {
@@ -279,46 +335,44 @@ fn needs_refresh(creds: &AccountCredentials, now: DateTime<Utc>) -> bool {
     }
 }
 
-fn update_health(state: &HubState, id: &AccountId, f: impl FnOnce(&mut AccountHealth)) {
-    let Some(record) = state.store.get_account(id) else {
-        return;
-    };
-    let mut health = record.health;
-    f(&mut health);
-    if let Err(e) = state.store.record_health(id, health) {
-        tracing::warn!(account = %id, error = %e, "failed to record account health");
-    }
-}
-
-fn record_success(state: &HubState, id: &AccountId, quota: Option<QuotaSnapshot>) {
+/// Counts a success in one atomic store update. A cooldown recorded after `started_at`
+/// (e.g. a concurrent request's 429) is kept.
+fn record_success(
+    state: &HubState,
+    id: &AccountId,
+    started_at: DateTime<Utc>,
+    quota: Option<QuotaSnapshot>,
+) {
     if let Some(quota) = quota
         && let Err(e) = state.store.update_quota(id, quota)
     {
         tracing::warn!(account = %id, error = %e, "failed to record quota");
     }
-    update_health(state, id, |h| {
-        h.consecutive_failures = 0;
-        h.total_success = h.total_success.saturating_add(1);
-        h.cooldown_until = None;
-        h.cooldown_reason = None;
-    });
+    if let Err(e) = state
+        .store
+        .record_request_success(id, started_at, Utc::now())
+    {
+        tracing::warn!(account = %id, error = %e, "failed to record account health");
+    }
 }
 
+/// Counts a failure (and applies `cooldown_until`) in one atomic store update.
 fn record_failure(
     state: &HubState,
     id: &AccountId,
     message: &str,
     cooldown_until: Option<DateTime<Utc>>,
 ) {
-    update_health(state, id, |h| {
-        h.consecutive_failures = h.consecutive_failures.saturating_add(1);
-        h.total_failed = h.total_failed.saturating_add(1);
-        h.last_error = Some(message.to_string());
-        if let Some(until) = cooldown_until {
-            h.cooldown_until = Some(until);
-            h.cooldown_reason = Some(message.to_string());
-        }
-    });
+    let reason = cooldown_until.map(|_| message.to_string());
+    if let Err(e) = state.store.record_request_failure(
+        id,
+        cooldown_until,
+        reason,
+        message.to_string(),
+        Utc::now(),
+    ) {
+        tracing::warn!(account = %id, error = %e, "failed to record account health");
+    }
 }
 
 fn fallback_cooldown(state: &HubState, now: DateTime<Utc>) -> DateTime<Utc> {

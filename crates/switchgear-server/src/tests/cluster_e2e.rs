@@ -1,4 +1,4 @@
-//! Two hubs (Primary + Standby) behind an edge: replication, key mirroring, Standby →
+//! Two hubs (Primary + Standby) behind an edge: replication (client keys included), Standby →
 //! Primary forwarding, Primary loss, promotion, and edge failover with SSE intact.
 
 use super::*;
@@ -172,6 +172,169 @@ async fn edge_fails_over_to_promoted_standby_with_sse_intact() {
     assert_eq!(health2["role"], "primary");
     let edge_health = call(&edge_app, get("/healthz", None)).await.json();
     assert_eq!(edge_health["hubs"][0]["healthy"], false);
+    server2.stop().await;
+}
+
+/// Mints a client key through `app`'s management API and returns its value.
+async fn mint(app: &Router, mgmt: &str, name: &str) -> String {
+    let r = call(
+        app,
+        send_json("POST", "/api/v1/keys", Some(mgmt), json!({ "name": name })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    r.json()["key"].as_str().unwrap().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rotated_and_revoked_client_keys_stay_dead_after_failover_and_rejoin() {
+    let (upstream, _log) = mock_upstream().await;
+    let psk = VaultCrypto::generate_psk();
+    let crypto = VaultCrypto::from_psk(&psk).unwrap();
+
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url1 = format!("http://{}", l1.local_addr().unwrap());
+    let url2 = format!("http://{}", l2.local_addr().unwrap());
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let store1 = Arc::new(FileStore::open_or_init(dir1.path(), "hub1").unwrap());
+    let store2 = Arc::new(FileStore::open_or_init(dir2.path(), "hub2").unwrap());
+    store1.set_cluster_psk(Some(psk.clone())).unwrap();
+    store2.set_cluster_psk(Some(psk.clone())).unwrap();
+    store1.upsert_account(account("acct-b", 20.0)).unwrap();
+    store1
+        .update_credentials(
+            &AccountId::new("acct-b"),
+            AccountCredentials::ApiKey(SecretString::new("key-b")),
+        )
+        .unwrap();
+    let mgmt1 = store1.key_ring().management_key.expose_secret().to_string();
+    let mgmt2 = store2.key_ring().management_key.expose_secret().to_string();
+
+    let c1 = cluster("hub1", ClusterRole::Primary, &url1, 1, ("hub2", &url2, 10));
+    let c2 = cluster("hub2", ClusterRole::Standby, &url2, 10, ("hub1", &url1, 1));
+    let coord1 = Arc::new(
+        ClusterCoordinator::new(
+            c1.clone(),
+            store1.clone(),
+            VaultCrypto::from_psk(&psk).unwrap(),
+        )
+        .unwrap(),
+    );
+    let coord2 = Arc::new(
+        ClusterCoordinator::new(
+            c2.clone(),
+            store2.clone(),
+            VaultCrypto::from_psk(&psk).unwrap(),
+        )
+        .unwrap(),
+    );
+    let state1 = hub(
+        hub_config(c1.clone()),
+        store1.clone(),
+        &upstream.url,
+        Some(coord1.clone()),
+    );
+    let state2 = hub(
+        hub_config(c2),
+        store2.clone(),
+        &upstream.url,
+        Some(coord2.clone()),
+    );
+    let app1 = build_hub_router(state1.clone());
+    let app2 = build_hub_router(state2.clone());
+    let server1 = Server::start_on(l1, app1.clone());
+    let server2 = Server::start_on(l2, app2.clone());
+    let mut tasks1 = spawn_hub_background_tasks(state1.clone());
+    let _tasks2 = spawn_hub_background_tasks(state2.clone());
+
+    // 1. Keys minted on the Primary replicate to the Standby inside the snapshot.
+    let laptop_v1 = mint(&app1, &mgmt1, "laptop").await;
+    let ci = mint(&app1, &mgmt1, "ci").await;
+    wait_for(10, "client keys on hub2", || {
+        state2.verify_client_key(&laptop_v1) && state2.verify_client_key(&ci)
+    })
+    .await;
+    // The Standby refuses to mint its own.
+    let refused = call(
+        &app2,
+        send_json("POST", "/api/v1/keys", Some(&mgmt2), json!({"name": "x"})),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text());
+
+    // 2. The Primary dies; hub2 promotes, rotates laptop and revokes ci.
+    tasks1.abort();
+    server1.stop().await;
+    wait_for(15, "hub2 promotion", || {
+        coord2.role() == ClusterRole::Primary
+    })
+    .await;
+    let laptop_v2 = mint(&app2, &mgmt2, "laptop").await;
+    assert_ne!(laptop_v2, laptop_v1);
+    let revoked = call(
+        &app2,
+        send_json("DELETE", "/api/v1/keys/ci", Some(&mgmt2), json!({})),
+    )
+    .await;
+    assert_eq!(revoked.json()["revoked"], true);
+
+    // 3. A stale snapshot from the old Primary cannot bring either key back on hub2.
+    let stale = store1.export_replication_snapshot(&crypto, "hub1").unwrap();
+    let outcome = store2.apply_replication_snapshot(&crypto, &stale).unwrap();
+    assert!(outcome.client_keys_updated.is_empty(), "{outcome:?}");
+    assert!(outcome.sender_is_behind);
+    assert!(!state2.verify_client_key(&laptop_v1));
+    assert!(!state2.verify_client_key(&ci));
+
+    // 4. The old Primary restarts with its old config and reconciles with hub2.
+    let coord1b = Arc::new(
+        ClusterCoordinator::new(
+            c1.clone(),
+            store1.clone(),
+            VaultCrypto::from_psk(&psk).unwrap(),
+        )
+        .unwrap(),
+    );
+    let state1b = hub(
+        hub_config(c1),
+        store1.clone(),
+        &upstream.url,
+        Some(coord1b.clone()),
+    );
+    coord1b.reconcile_on_startup().await.unwrap();
+    assert_eq!(coord1b.role(), ClusterRole::Standby, "outranked by hub2");
+    let app1b = build_hub_router(state1b.clone());
+
+    // 5. Both hubs reject the rotated-away and revoked keys at the proxy, and accept the new one.
+    for (name, app) in [("hub1", &app1b), ("hub2", &app2)] {
+        for dead in [&laptop_v1, &ci] {
+            let r = call(
+                app,
+                send_json("POST", "/v1/messages", Some(dead), messages_body()),
+            )
+            .await;
+            assert_eq!(
+                r.status,
+                StatusCode::UNAUTHORIZED,
+                "{name} accepted a dead key"
+            );
+        }
+        let r = call(
+            app,
+            send_json("POST", "/v1/messages", Some(&laptop_v2), messages_body()),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{name}: {}", r.text());
+        assert_eq!(r.header(NODE_HEADER), Some("hub2"), "{name}");
+    }
+    assert_eq!(state1b.client_key_names(), vec!["laptop".to_string()]);
+    assert_eq!(state2.client_key_names(), vec!["laptop".to_string()]);
+    assert!(
+        store1.client_key_registry()["ci"].key.is_none(),
+        "the revocation replicated as a tombstone"
+    );
     server2.stop().await;
 }
 

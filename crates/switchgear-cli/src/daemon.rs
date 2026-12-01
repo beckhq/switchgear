@@ -6,11 +6,11 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
-use switchgear_cluster::{ClusterCoordinator, EdgeForwarder};
+use switchgear_cluster::ClusterCoordinator;
 use switchgear_core::{ClusterRole, SecretString, SwitchgearConfig};
 use switchgear_providers::default_registry;
 use switchgear_server::{
-    HubState, build_edge_router_with_key, build_hub_router, serve, shutdown_signal,
+    HubState, build_edge_router_with_key, build_hub_router, edge_forwarder, serve, shutdown_signal,
     spawn_hub_background_tasks,
 };
 use switchgear_store::{FileStore, VaultCrypto, ensure_private_dir};
@@ -117,7 +117,8 @@ pub fn read_edge_key(config: &SwitchgearConfig) -> Result<Option<SecretString>> 
     let path = state_dir(config)?.join(EDGE_KEY_FILE);
     match std::fs::read_to_string(&path) {
         Ok(raw) => {
-            let key = raw.trim();
+            let raw = SecretString::new(raw);
+            let key = raw.expose_secret().trim();
             Ok((!key.is_empty()).then(|| SecretString::new(key)))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -135,7 +136,7 @@ pub async fn run_edge(config: SwitchgearConfig) -> Result<()> {
     if key.is_none() {
         tracing::warn!("no edge key stored; clients must present their own hub client key");
     }
-    let forwarder = Arc::new(EdgeForwarder::new(config.edge.clone())?);
+    let forwarder = Arc::new(edge_forwarder(config.edge.clone())?);
     let _health = forwarder.spawn_health_checks();
     let listener = bind(&config).await?;
     tracing::info!(

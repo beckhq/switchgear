@@ -63,13 +63,14 @@ async fn proxy_and_management_require_their_keys() {
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.header("cache-control"), Some("no-store"));
 
-    // Cluster and key-sync internals refuse callers without the cluster token.
+    // The old union-based client-key mirror endpoint is gone: client keys replicate only
+    // inside the store's authenticated, versioned snapshots.
     let r = call(
         &app,
         send_json("POST", "/internal/switchgear/client-keys", None, json!({})),
     )
     .await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

@@ -3,7 +3,7 @@
 use std::fmt;
 use std::io::{self, BufRead, IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use switchgear_core::SwitchgearConfig;
+use switchgear_core::{SecretString, SwitchgearConfig};
 use switchgear_store::{atomic_write, ensure_private_dir};
 
 /// CLI error: a message for the user. Never built from secret material.
@@ -128,26 +128,71 @@ pub fn local_url(config: &SwitchgearConfig) -> String {
     format!("http://{host}:{}", config.server.port)
 }
 
-/// Reads all of stdin as one trimmed secret line.
-pub fn read_stdin_secret(what: &str) -> Result<String> {
-    let mut raw = String::new();
-    io::stdin().read_to_string(&mut raw)?;
-    let value = raw.trim().to_string();
-    if value.is_empty() {
-        return err(format!("no {what} on stdin"));
-    }
-    if value.chars().any(char::is_whitespace) || value.len() > 4096 {
-        return err(format!("{what} on stdin must be a single token"));
-    }
-    Ok(value)
+/// Longest secret accepted on stdin.
+const MAX_SECRET_LEN: usize = 4096;
+
+/// Reads all of stdin as one trimmed secret token.
+pub fn read_stdin_secret(what: &str) -> Result<SecretString> {
+    read_secret_from(&mut io::stdin().lock(), what)
 }
 
-/// Prompts on stderr and reads one line from stdin.
-pub fn prompt_line(prompt: &str) -> Result<String> {
+/// [`read_stdin_secret`] over any reader. The raw buffer is wiped once the token is copied
+/// out, and on every error path.
+pub fn read_secret_from(reader: &mut impl Read, what: &str) -> Result<SecretString> {
+    // Pre-sized so the buffer is not reallocated (leaving unwiped copies) for any secret
+    // short enough to be accepted.
+    let mut buf = String::with_capacity(MAX_SECRET_LEN * 2 + 64);
+    let read = reader
+        .take(u64::try_from(MAX_SECRET_LEN * 2).unwrap_or(u64::MAX))
+        .read_to_string(&mut buf);
+    let raw = SecretString::new(buf);
+    read?;
+    secret_token(raw.expose_secret(), what, "on stdin")
+}
+
+/// Prompts on stderr and reads one secret line (e.g. an OAuth code) from stdin.
+pub fn prompt_secret_line(prompt: &str, what: &str) -> Result<SecretString> {
     eprint!("{prompt}");
-    let mut line = String::new();
-    io::stdin().lock().read_line(&mut line)?;
-    Ok(line.trim().to_string())
+    let mut buf = String::with_capacity(MAX_SECRET_LEN * 2 + 64);
+    let read = io::stdin().lock().read_line(&mut buf);
+    let raw = SecretString::new(buf);
+    read?;
+    secret_token(raw.expose_secret(), what, "entered")
+}
+
+fn secret_token(raw: &str, what: &str, source: &str) -> Result<SecretString> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return err(format!("no {what} {source}"));
+    }
+    if value.chars().any(char::is_whitespace) || value.len() > MAX_SECRET_LEN {
+        return err(format!("{what} {source} must be a single token"));
+    }
+    Ok(SecretString::new(value))
+}
+
+/// Wipes a string that held a secret (moving it into a `SecretString` zeroizes it on drop).
+pub fn wipe(value: String) {
+    drop(SecretString::new(value));
+}
+
+/// Wipes every string in a JSON request body after it was sent (e.g. one carrying an API
+/// key or an OAuth code), so the copy `json!` made does not linger in freed memory.
+pub fn wipe_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => wipe(std::mem::take(s)),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(wipe_json),
+        serde_json::Value::Object(map) => map.values_mut().for_each(wipe_json),
+        _ => {}
+    }
+}
+
+/// Moves `value[field]` out of a JSON response as a secret, without copying it.
+pub fn take_secret_field(value: &mut serde_json::Value, field: &str) -> Option<SecretString> {
+    match value.get_mut(field).map(serde_json::Value::take) {
+        Some(serde_json::Value::String(s)) => Some(SecretString::new(s)),
+        _ => None,
+    }
 }
 
 pub fn stdout_is_terminal() -> bool {
@@ -283,6 +328,42 @@ mod tests {
         assert_eq!(host_label("http://10.0.0.5:8317").as_deref(), Some("10"));
         assert!(check_url("hub:8317").is_err());
         assert_eq!(check_url("https://h/").unwrap(), "https://h");
+    }
+
+    #[test]
+    fn stdin_secrets_are_secret_strings_and_validated() {
+        let s = read_secret_from(&mut "  sgk_abc123\n".as_bytes(), "client key").unwrap();
+        assert_eq!(s.expose_secret(), "sgk_abc123");
+        // Redacted when formatted: the reader hands back a SecretString, not a String.
+        assert_eq!(format!("{s:?}"), "SecretString([REDACTED])");
+        for (input, msg) in [
+            ("", "no client key on stdin"),
+            ("   \n", "no client key on stdin"),
+            ("two tokens", "must be a single token"),
+        ] {
+            let e = read_secret_from(&mut input.as_bytes(), "client key").unwrap_err();
+            assert!(e.0.contains(msg), "{input:?}: {e}");
+            assert!(!e.0.contains("tokens"), "error must not echo input");
+        }
+        let long = "x".repeat(MAX_SECRET_LEN + 1);
+        assert!(read_secret_from(&mut long.as_bytes(), "PSK").is_err());
+    }
+
+    #[test]
+    fn json_bodies_are_wiped_and_secret_fields_moved_out() {
+        let mut body = serde_json::json!({
+            "api_key": "sk-test", "nested": { "code": "c0de" }, "list": ["a"], "n": 1
+        });
+        wipe_json(&mut body);
+        assert_eq!(
+            body,
+            serde_json::json!({"api_key": "", "nested": {"code": ""}, "list": [""], "n": 1})
+        );
+        let mut resp = serde_json::json!({ "name": "ci", "key": "sgk_value" });
+        let key = take_secret_field(&mut resp, "key").unwrap();
+        assert_eq!(key.expose_secret(), "sgk_value");
+        assert_eq!(resp["key"], serde_json::Value::Null);
+        assert!(take_secret_field(&mut resp, "missing").is_none());
     }
 
     #[test]

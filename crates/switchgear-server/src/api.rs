@@ -74,6 +74,41 @@ async fn require_management(
     resp
 }
 
+/// Mutations of replicated state (accounts, credentials, client keys) are accepted only
+/// by the active writer. A Standby, or a Primary handing over, answers `409` and names the
+/// Primary to send the request to, instead of creating state that would be fenced off (or
+/// would fork the registry) when the Primary replicates.
+fn require_active_writer(state: &HubState) -> Result<(), Box<Response>> {
+    if state.is_active_writer() {
+        return Ok(());
+    }
+    let active_primary_url = state
+        .coordinator
+        .as_ref()
+        .and_then(|c| c.active_primary_url())
+        .filter(|url| {
+            state
+                .config
+                .cluster
+                .advertise_url
+                .as_deref()
+                .is_none_or(|own| own.trim_end_matches('/') != url.trim_end_matches('/'))
+        });
+    let message = "standby node is read-only; send mutations to the active primary";
+    Err(Box::new(
+        (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": message,
+                "message": message,
+                "role": state.role(),
+                "active_primary_url": active_primary_url,
+            })),
+        )
+            .into_response(),
+    ))
+}
+
 // ----- status & accounts -----------------------------------------------------
 
 async fn status(State(state): State<Arc<HubState>>) -> Json<Value> {
@@ -143,6 +178,9 @@ async fn toggle_account(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
+    if let Err(r) = require_active_writer(&state) {
+        return *r;
+    }
     let body: ToggleBody = match parse_json(&body) {
         Ok(b) => b,
         Err(r) => return *r,
@@ -181,6 +219,9 @@ fn default_provider() -> ProviderKind {
 
 /// `POST /api/v1/accounts`: adds an API-key account. The key is stored only in the vault.
 async fn create_account(State(state): State<Arc<HubState>>, body: Bytes) -> Response {
+    if let Err(r) = require_active_writer(&state) {
+        return *r;
+    }
     let body: CreateAccountBody = match parse_json(&body) {
         Ok(b) => b,
         Err(r) => return *r,
@@ -423,7 +464,7 @@ async fn failback(State(state): State<Arc<HubState>>) -> Response {
     };
     match coordinator.request_failback().await {
         Ok(version) => {
-            crate::keysync::push_client_keys(&state).await;
+            state.push_snapshot_soon();
             Json(json!({
                 "message": format!("{} is now primary", state.node_id()),
                 "role": coordinator.role(),
@@ -479,6 +520,9 @@ struct MintBody {
 /// `POST /api/v1/keys`: mints (or rotates) a client key. The only response that ever
 /// carries a key value, returned once to the management-key holder.
 async fn mint_key(State(state): State<Arc<HubState>>, body: Bytes) -> Response {
+    if let Err(r) = require_active_writer(&state) {
+        return *r;
+    }
     let body: MintBody = match parse_json(&body) {
         Ok(b) => b,
         Err(r) => return *r,
@@ -489,7 +533,7 @@ async fn mint_key(State(state): State<Arc<HubState>>, body: Bytes) -> Response {
     }
     match state.store.mint_client_key(name) {
         Ok(key) => {
-            state.mark_keys_dirty();
+            state.push_snapshot_soon();
             tracing::info!(name, "client key minted");
             (
                 StatusCode::CREATED,
@@ -501,22 +545,30 @@ async fn mint_key(State(state): State<Arc<HubState>>, body: Bytes) -> Response {
     }
 }
 
+/// `DELETE /api/v1/keys/{name}`: replaces the key with a replicated revocation tombstone.
+/// `revoked` is true only once the tombstone is committed; a storage failure is a `500`.
 async fn revoke_key(State(state): State<Arc<HubState>>, Path(name): Path<String>) -> Response {
-    let local = match state.store.revoke_client_key(&name) {
-        Ok(existed) => existed,
+    if let Err(r) = require_active_writer(&state) {
+        return *r;
+    }
+    let revoked = match state.store.revoke_client_key(&name) {
+        Ok(revoked) => revoked,
         Err(e) => return store_error(e),
     };
-    let mirrored = state
-        .key_mirror
-        .remove(&name, state.cluster_crypto.as_deref());
-    state.mark_keys_dirty();
-    Json(json!({ "name": name, "revoked": local || mirrored })).into_response()
+    if revoked {
+        tracing::info!(name, "client key revoked");
+        state.push_snapshot_soon();
+    }
+    Json(json!({ "name": name, "revoked": revoked })).into_response()
 }
 
 // ----- login --------------------------------------------------------------------------
 
 /// `POST /api/v1/login/claude/start`: begins a PKCE login held by the daemon.
 async fn login_start(State(state): State<Arc<HubState>>) -> Response {
+    if let Err(r) = require_active_writer(&state) {
+        return *r;
+    }
     state.prune_logins(Utc::now());
     let pkce = PkceChallenge::generate();
     let url = match state.login_provider.authorize_url(&pkce) {
@@ -567,6 +619,9 @@ struct LoginFinishBody {
 /// `POST /api/v1/login/claude/finish`: exchanges the pasted code inside the daemon, so
 /// tokens never cross the API.
 async fn login_finish(State(state): State<Arc<HubState>>, body: Bytes) -> Response {
+    if let Err(r) = require_active_writer(&state) {
+        return *r;
+    }
     let body: LoginFinishBody = match parse_json(&body) {
         Ok(b) => b,
         Err(r) => return *r,

@@ -2,8 +2,8 @@
 
 use crate::client::{Api, healthz, local_hub, open_existing_store, open_store, segment};
 use crate::util::{
-    Result, err, load_config, local_url, parse_duration, prompt_line, read_stdin_secret,
-    sanitize_id, stdout_is_terminal,
+    Result, err, load_config, local_url, parse_duration, prompt_secret_line, read_stdin_secret,
+    sanitize_id, stdout_is_terminal, take_secret_field, wipe_json,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -219,10 +219,13 @@ pub async fn keys_mint(config_path: &Path, name: &str) -> Result<()> {
     let config = load_config(config_path)?;
     let key = match hub_api(&config).await? {
         Some(api) => {
-            let r = api.post("/keys", &json!({ "name": name })).await?;
-            SecretString::new(r["key"].as_str().unwrap_or_default())
+            let mut r = api.post("/keys", &json!({ "name": name })).await?;
+            take_secret_field(&mut r, "key").unwrap_or_else(|| SecretString::new(""))
         }
-        None => open_store(&config)?.mint_client_key(name)?,
+        None => {
+            refuse_key_edit_on_standby(&config)?;
+            open_store(&config)?.mint_client_key(name)?
+        }
     };
     if key.is_empty() {
         return err("the hub did not return a key");
@@ -231,6 +234,15 @@ pub async fn keys_mint(config_path: &Path, name: &str) -> Result<()> {
         eprintln!("client key {name:?} (shown once; store it in your client's config):");
     }
     println!("{}", key.expose_secret());
+    Ok(())
+}
+
+/// Client keys replicate from the Primary; a key minted or revoked in a Standby's store
+/// would be overwritten (or fork the registry) when the Primary replicates.
+fn refuse_key_edit_on_standby(config: &SwitchgearConfig) -> Result<()> {
+    if config.cluster.role == ClusterRole::Standby {
+        return err("mint and revoke client keys on the primary hub; it replicates them here");
+    }
     Ok(())
 }
 
@@ -266,7 +278,10 @@ pub async fn keys_revoke(config_path: &Path, name: &str) -> Result<()> {
     let config = load_config(config_path)?;
     let revoked = match hub_api(&config).await? {
         Some(api) => api.delete(&format!("/keys/{}", segment(name))).await?["revoked"] == true,
-        None => open_existing_store(&config)?.revoke_client_key(name)?,
+        None => {
+            refuse_key_edit_on_standby(&config)?;
+            open_existing_store(&config)?.revoke_client_key(name)?
+        }
     };
     println!(
         "{}",
@@ -369,19 +384,18 @@ pub async fn login_claude(config_path: &Path, args: LoginArgs) -> Result<()> {
         let key = read_stdin_secret("API key")?;
         match api {
             Some(api) => {
-                api.post(
-                    "/accounts",
-                    &json!({
-                        "id": account.id, "label": label, "email": args.email,
-                        "capacity": account.capacity_weight, "api_key": key,
-                    }),
-                )
-                .await?;
+                let mut body = json!({
+                    "id": account.id, "label": label, "email": args.email,
+                    "capacity": account.capacity_weight, "api_key": key.expose_secret(),
+                });
+                let sent = api.post("/accounts", &body).await;
+                wipe_json(&mut body);
+                sent?;
             }
             None => save_local(
                 &open_store(&config)?,
                 account.clone(),
-                AccountCredentials::ApiKey(SecretString::new(key)),
+                AccountCredentials::ApiKey(key),
             )?,
         }
         println!("added API-key account {} ({label})", account.id);
@@ -397,18 +411,14 @@ pub async fn login_claude(config_path: &Path, args: LoginArgs) -> Result<()> {
             if !args.no_browser {
                 open_browser(url);
             }
-            let code = prompt_line(prompt)?;
-            if code.is_empty() {
-                return err("no code entered");
-            }
-            api.post(
-                "/login/claude/finish",
-                &json!({
-                    "login_id": start["login_id"], "code": code, "id": account.id,
-                    "label": label, "email": args.email, "capacity": account.capacity_weight,
-                }),
-            )
-            .await?;
+            let code = prompt_secret_line(prompt, "code")?;
+            let mut body = json!({
+                "login_id": start["login_id"], "code": code.expose_secret(), "id": account.id,
+                "label": label, "email": args.email, "capacity": account.capacity_weight,
+            });
+            let sent = api.post("/login/claude/finish", &body).await;
+            wipe_json(&mut body);
+            sent?;
         }
         None => {
             let provider = AnthropicProvider::new(Default::default())?;
@@ -418,11 +428,8 @@ pub async fn login_claude(config_path: &Path, args: LoginArgs) -> Result<()> {
             if !args.no_browser {
                 open_browser(&url);
             }
-            let code = prompt_line(prompt)?;
-            if code.is_empty() {
-                return err("no code entered");
-            }
-            let tokens = provider.exchange_code(&code, &pkce).await?;
+            let code = prompt_secret_line(prompt, "code")?;
+            let tokens = provider.exchange_code(code.expose_secret(), &pkce).await?;
             save_local(
                 &open_store(&config)?,
                 account.clone(),

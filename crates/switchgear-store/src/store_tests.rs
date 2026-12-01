@@ -88,7 +88,8 @@ fn init_creates_private_layout_and_round_trips() {
     drop(store);
 
     let reopened = open(&dir, "node-a");
-    assert_eq!(reopened.cluster_version(), v);
+    // Minting the client key took the next version after the credentials.
+    assert_eq!(reopened.cluster_version(), v.next_seq());
     assert_eq!(refresh_of(&reopened, "acct-a"), REFRESH_V1);
     assert_eq!(
         reopened.verify_client_key(client.expose_secret()),

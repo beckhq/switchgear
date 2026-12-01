@@ -70,8 +70,13 @@ impl Api {
         let base = url
             .map(|u| u.trim_end_matches('/').to_string())
             .unwrap_or_else(|| local_url(config));
-        let key = match std::env::var(MANAGEMENT_KEY_ENV) {
-            Ok(k) if !k.trim().is_empty() => SecretString::new(k.trim()),
+        let from_env = std::env::var(MANAGEMENT_KEY_ENV)
+            .ok()
+            .map(SecretString::new);
+        let key = match from_env {
+            Some(k) if !k.expose_secret().trim().is_empty() => {
+                SecretString::new(k.expose_secret().trim())
+            }
             _ => open_existing_store(config)?.key_ring().management_key,
         };
         Ok(Self {
