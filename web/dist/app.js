@@ -392,6 +392,7 @@ function normalizeAccount(raw) {
     enabled: c.enabled !== false,
     allowOverage: Boolean(c.allow_overage),
     hasSessionLimit: c.has_session_limit,
+    observedAt: raw.quota?.observed_at ?? null,
     session: raw.quota?.session_5h ?? null,
     weekly: raw.quota?.weekly_7d ?? null,
     overage: raw.quota?.overage ?? null,
@@ -529,12 +530,13 @@ function aggregateCard(title, agg, withPace) {
 function sessionCell(a, now) {
   const info = windowInfo(a.session, now);
   if (!info) {
-    const noCap = a.hasSessionLimit === false || a.session == null;
+    const noCap = a.hasSessionLimit === false || (a.session == null && a.observedAt != null);
+    const label = a.observedAt == null && a.hasSessionLimit !== false ? "No data yet" : noCap ? "No 5h cap" : "5h unknown";
     return h(
       "div",
       { class: "window" },
       h("span", { class: "window-kind" }, "Session 5h"),
-      h("div", {}, pill(noCap ? "No 5h cap" : "5h unknown", "muted")),
+      h("div", {}, pill(label, "muted")),
     );
   }
   return h(
@@ -944,9 +946,13 @@ async function refreshCore() {
   renderStatus();
   renderBoard();
   renderCluster();
-  if (connected && !state.explainedOnce) {
+  const sig = state.accounts
+    .map((a) => `${a.id}:${a.enabled}:${a.observedAt ?? ""}:${a.override?.kind ?? ""}`)
+    .join("|");
+  if (connected && (!state.explainedOnce || sig !== state.lastAccountsSig)) {
     state.explainedOnce = true;
-    runExplain(); // show the default model's ranking without a click
+    state.lastAccountsSig = sig;
+    runExplain();
   }
 }
 

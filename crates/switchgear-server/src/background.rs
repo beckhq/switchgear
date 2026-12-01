@@ -5,9 +5,58 @@ use chrono::Utc;
 use std::sync::Arc;
 use std::time::Duration;
 use switchgear_cluster::ClusterAction;
+use switchgear_core::{AccountCredentials, AccountId};
 use tokio::task::JoinHandle;
 
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(30);
+const QUOTA_POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const INITIAL_QUOTA_POLL_DELAY: Duration = Duration::from_secs(2);
+
+/// Polls an OAuth account's upstream usage endpoint once and merges the snapshot into the store.
+pub async fn poll_account_quota(state: &Arc<HubState>, id: &AccountId) {
+    if !state.is_active_writer() {
+        return;
+    }
+    let Some(record) = state.store.get_account(id) else {
+        return;
+    };
+    if !record.config.enabled {
+        return;
+    }
+    let Some(creds) = state.store.get_credentials(id) else {
+        return;
+    };
+    if !matches!(creds, AccountCredentials::OAuth(_)) {
+        return;
+    }
+    let Some(adapter) = state.providers.get(record.config.provider) else {
+        return;
+    };
+    match adapter.poll_quota(&creds).await {
+        Ok(snapshot) => {
+            if let Err(e) = state.store.update_quota(id, snapshot) {
+                tracing::warn!(account = %id, error = %e, "could not store polled quota");
+            } else {
+                state.push_snapshot_soon();
+            }
+        }
+        Err(e) => {
+            tracing::debug!(account = %id, error = %e, "background quota poll skipped");
+        }
+    }
+}
+
+/// Polls all enabled OAuth accounts on the active writer hub.
+pub async fn poll_all_account_quotas(state: &Arc<HubState>) {
+    if !state.is_active_writer() {
+        return;
+    }
+    for account in state.store.list_accounts() {
+        if account.config.enabled {
+            poll_account_quota(state, &account.config.id).await;
+        }
+    }
+}
 
 /// Handles to a hub's background tasks. Dropping it aborts them.
 #[derive(Debug, Default)]
@@ -90,6 +139,16 @@ pub fn spawn_hub_background_tasks(state: Arc<HubState>) -> BackgroundTasks {
             let now = Utc::now();
             housekeeping.scheduler().prune_expired(now);
             housekeeping.prune_logins(now);
+        }
+    }));
+    let poller = state;
+    handles.push(tokio::spawn(async move {
+        tokio::time::sleep(INITIAL_QUOTA_POLL_DELAY).await;
+        let mut ticker = tokio::time::interval(QUOTA_POLL_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            poll_all_account_quotas(&poller).await;
         }
     }));
     BackgroundTasks { handles }

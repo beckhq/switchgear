@@ -656,7 +656,17 @@ async fn login_finish(State(state): State<Arc<HubState>>, body: Bytes) -> Respon
         .exchange_code(&body.code, &pending.pkce)
         .await
     {
-        Ok(tokens) => save_account(&state, config, AccountCredentials::OAuth(tokens)),
+        Ok(tokens) => {
+            let account_id = config.id.clone();
+            let resp = save_account(&state, config, AccountCredentials::OAuth(tokens));
+            if resp.status().is_success() {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    crate::background::poll_account_quota(&state, &account_id).await;
+                });
+            }
+            resp
+        }
         Err(e) => {
             tracing::warn!(error = %e, "OAuth code exchange failed");
             json_error(

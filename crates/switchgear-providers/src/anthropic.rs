@@ -718,6 +718,50 @@ pub fn parse_oauth_usage(json: &Value, now: DateTime<Utc>) -> QuotaSnapshot {
             snapshot.model_buckets.insert(name, window);
         }
     }
+    if let Some(limits) = obj.get("limits").and_then(Value::as_array) {
+        for item in limits {
+            if item.get("kind").and_then(Value::as_str) != Some("weekly_scoped") {
+                continue;
+            }
+            let Some(name) = item
+                .get("scope")
+                .and_then(|s| s.get("model"))
+                .and_then(|m| m.get("display_name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(percent) = item.get("percent").and_then(Value::as_f64) else {
+                continue;
+            };
+            let utilization = percent / 100.0;
+            let reset_at = item
+                .get("resets_at")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.with_timezone(&Utc));
+            let status = if utilization >= 1.0 {
+                WindowStatus::Rejected
+            } else {
+                WindowStatus::Allowed
+            };
+            let bucket = name.to_ascii_lowercase();
+            let window = WindowState {
+                utilization,
+                reset_at,
+                status,
+                window_secs: WEEKLY_WINDOW_SECS,
+            };
+            add_window_signals(
+                &mut snapshot.raw_signals,
+                &format!("7d-{}", bucket.replace('_', "-")),
+                &window,
+            );
+            snapshot.model_buckets.entry(bucket).or_insert(window);
+        }
+    }
     if let Some(extra) = obj.get("extra_usage").filter(|v| v.is_object()) {
         let enabled = extra.get("is_enabled").and_then(Value::as_bool);
         let utilization = extra
