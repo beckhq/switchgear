@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/switchgear-core",
+    "crates/switchgear-scheduler",
+    "crates/switchgear-store",
+    "crates/switchgear-providers",
+    "crates/switchgear-cluster",
+    "crates/switchgear-compat",
+    "crates/switchgear-server",
+    "crates/switchgear-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros"] }
+base64 = "0.22"
+bytes = "1"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+futures-util = "0.3"
+hkdf = "0.12"
+http = "1"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "http2"] }
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2.6"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+toml = "0.8"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2"
+zeroize = { version = "1.8", features = ["derive"] }
+tempfile = "3"
+mime_guess = "2"
+dirs = "6"
+
+switchgear-core = { path = "crates/switchgear-core" }
+switchgear-scheduler = { path = "crates/switchgear-scheduler" }
+switchgear-store = { path = "crates/switchgear-store" }
+switchgear-providers = { path = "crates/switchgear-providers" }
+switchgear-cluster = { path = "crates/switchgear-cluster" }
+switchgear-compat = { path = "crates/switchgear-compat" }
+switchgear-server = { path = "crates/switchgear-server" }

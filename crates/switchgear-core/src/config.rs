@@ -1,0 +1,226 @@
+use crate::{ClusterRole, PeerConfig, RoutingPolicy};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Top-level TOML configuration for `switchgear` (non-secret; keys/tokens live in the vault).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SwitchgearConfig {
+    #[serde(default)]
+    pub server: ServerConfig,
+    #[serde(default)]
+    pub routing: RoutingConfig,
+    #[serde(default)]
+    pub cluster: ClusterConfig,
+    #[serde(default)]
+    pub edge: EdgeConfig,
+    #[serde(default)]
+    pub compat: CompatConfig,
+    #[serde(default)]
+    pub observability: ObservabilityConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerConfig {
+    #[serde(default = "default_bind_host")]
+    pub host: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
+    #[serde(default = "default_shutdown_timeout")]
+    pub shutdown_timeout_secs: u64,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: default_bind_host(),
+            port: default_port(),
+            state_dir: None,
+            shutdown_timeout_secs: default_shutdown_timeout(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutingConfig {
+    #[serde(default)]
+    pub policy: RoutingPolicy,
+    #[serde(default = "default_true")]
+    pub session_affinity: bool,
+    #[serde(default = "default_affinity_ttl")]
+    pub session_affinity_ttl_secs: u64,
+    /// Utilization threshold at which an account with `allow_overage = false` is treated as exhausted.
+    #[serde(default = "default_overage_guard_threshold")]
+    pub overage_guard_threshold: f64,
+    /// Maximum pre-stream failover attempts across distinct accounts for one request.
+    #[serde(default = "default_max_failovers")]
+    pub max_failover_attempts: usize,
+    /// Cooldown duration (seconds) after an unexpected 429 when upstream gives no reset timestamp.
+    #[serde(default = "default_fallback_cooldown")]
+    pub fallback_cooldown_secs: u64,
+}
+
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        Self {
+            policy: RoutingPolicy::DrainExpiring,
+            session_affinity: true,
+            session_affinity_ttl_secs: default_affinity_ttl(),
+            overage_guard_threshold: default_overage_guard_threshold(),
+            max_failover_attempts: default_max_failovers(),
+            fallback_cooldown_secs: default_fallback_cooldown(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterConfig {
+    #[serde(default = "default_node_id")]
+    pub node_id: String,
+    #[serde(default = "default_role")]
+    pub role: ClusterRole,
+    /// Advertised HTTPS/HTTP URL peers use to reach this hub (e.g. Tailscale Serve URL).
+    #[serde(default)]
+    pub advertise_url: Option<String>,
+    /// Lower value = preferred Primary during planned failback.
+    #[serde(default = "default_priority_u32")]
+    pub priority: u32,
+    #[serde(default = "default_heartbeat_ms")]
+    pub heartbeat_interval_ms: u64,
+    #[serde(default = "default_failover_ms")]
+    pub failover_timeout_ms: u64,
+    #[serde(default)]
+    pub peers: Vec<PeerConfig>,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            node_id: default_node_id(),
+            role: default_role(),
+            advertise_url: None,
+            priority: default_priority_u32(),
+            heartbeat_interval_ms: default_heartbeat_ms(),
+            failover_timeout_ms: default_failover_ms(),
+            peers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeConfig {
+    /// Ordered hub endpoints to forward to (first healthy wins).
+    #[serde(default)]
+    pub hubs: Vec<String>,
+    #[serde(default = "default_edge_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    #[serde(default = "default_edge_health_interval_ms")]
+    pub health_check_interval_ms: u64,
+}
+
+impl Default for EdgeConfig {
+    fn default() -> Self {
+        Self {
+            hubs: Vec::new(),
+            connect_timeout_ms: default_edge_connect_timeout_ms(),
+            health_check_interval_ms: default_edge_health_interval_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompatConfig {
+    /// Expose read-only CLIProxy-compatible endpoints (`/v0/management/auth-files`)
+    /// for drop-in T3 Code usage dashboard support.
+    #[serde(default)]
+    pub cliproxy: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservabilityConfig {
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
+    #[serde(default = "default_event_buffer")]
+    pub routing_event_buffer: usize,
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            log_level: default_log_level(),
+            routing_event_buffer: default_event_buffer(),
+        }
+    }
+}
+
+fn default_bind_host() -> String {
+    "127.0.0.1".to_string()
+}
+fn default_port() -> u16 {
+    8317
+}
+fn default_shutdown_timeout() -> u64 {
+    30
+}
+fn default_true() -> bool {
+    true
+}
+fn default_affinity_ttl() -> u64 {
+    3600
+}
+fn default_overage_guard_threshold() -> f64 {
+    0.98
+}
+fn default_max_failovers() -> usize {
+    3
+}
+fn default_fallback_cooldown() -> u64 {
+    60
+}
+fn default_node_id() -> String {
+    "local-node".to_string()
+}
+fn default_role() -> ClusterRole {
+    ClusterRole::Standalone
+}
+fn default_priority_u32() -> u32 {
+    10
+}
+fn default_heartbeat_ms() -> u64 {
+    2000
+}
+fn default_failover_ms() -> u64 {
+    8000
+}
+fn default_edge_connect_timeout_ms() -> u64 {
+    1500
+}
+fn default_edge_health_interval_ms() -> u64 {
+    3000
+}
+fn default_log_level() -> String {
+    "info".to_string()
+}
+fn default_event_buffer() -> usize {
+    200
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_round_trips_toml() {
+        let cfg = SwitchgearConfig::default();
+        assert_eq!(cfg.server.host, "127.0.0.1");
+        assert_eq!(cfg.server.port, 8317);
+        assert_eq!(cfg.routing.session_affinity_ttl_secs, 3600);
+        assert!((cfg.routing.overage_guard_threshold - 0.98).abs() < f64::EPSILON);
+
+        let serialized = toml::to_string_pretty(&cfg).expect("serialize toml");
+        let parsed: SwitchgearConfig = toml::from_str(&serialized).expect("parse toml");
+        assert_eq!(parsed.server.port, 8317);
+        assert_eq!(parsed.routing.policy, RoutingPolicy::DrainExpiring);
+    }
+}

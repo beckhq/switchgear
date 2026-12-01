@@ -1,0 +1,17 @@
+[package]
+name = "switchgear-compat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+switchgear-core.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+tower.workspace = true

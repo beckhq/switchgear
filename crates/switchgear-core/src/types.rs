@@ -1,0 +1,353 @@
+use crate::SecretString;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Supported upstream AI providers (native pass-through first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Anthropic,
+    OpenAi,
+    Gemini,
+    Xai,
+}
+
+impl ProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+            Self::Gemini => "gemini",
+            Self::Xai => "xai",
+        }
+    }
+
+    /// CLIProxy-compatible provider identifier used by drop-in clients (e.g. `claude`).
+    pub fn compat_name(self) -> &'static str {
+        match self {
+            Self::Anthropic => "claude",
+            Self::OpenAi => "codex",
+            Self::Gemini => "gemini",
+            Self::Xai => "grok",
+        }
+    }
+}
+
+impl fmt::Display for ProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Stable identifier for an account in the pool (e.g. `claude-acct-a`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AccountId(pub String);
+
+impl AccountId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for AccountId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Monotonic fencing version for safe single-writer credential replication.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CredentialVersion {
+    /// Incremented whenever a new hub takes over as Primary.
+    pub generation: u64,
+    /// Incremented on every credential or state mutation within a generation.
+    pub seq: u64,
+}
+
+impl CredentialVersion {
+    pub const fn new(generation: u64, seq: u64) -> Self {
+        Self { generation, seq }
+    }
+
+    pub fn next_seq(self) -> Self {
+        Self {
+            generation: self.generation,
+            seq: self.seq.saturating_add(1),
+        }
+    }
+
+    pub fn next_generation(self) -> Self {
+        Self {
+            generation: self.generation.saturating_add(1),
+            seq: 1,
+        }
+    }
+}
+
+/// OAuth token bundle for a subscription account.
+#[derive(Debug, Clone)]
+pub struct OAuthTokens {
+    pub access_token: SecretString,
+    pub refresh_token: Option<SecretString>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub scopes: Vec<String>,
+    pub token_type: String,
+    pub last_refresh: Option<DateTime<Utc>>,
+}
+
+/// Credentials attached to an account (stored exclusively in the encrypted vault).
+#[derive(Debug, Clone)]
+pub enum AccountCredentials {
+    OAuth(OAuthTokens),
+    ApiKey(SecretString),
+}
+
+impl AccountCredentials {
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            Self::OAuth(_) => "oauth",
+            Self::ApiKey(_) => "api_key",
+        }
+    }
+}
+
+/// Non-secret user-configurable metadata for an account.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountConfig {
+    pub id: AccountId,
+    pub provider: ProviderKind,
+    /// Human-readable label shown in CLI/UI (e.g. `acct-a` or email when user opts in).
+    pub label: String,
+    /// Optional account email/display string for drop-in usage dashboards.
+    #[serde(default)]
+    pub email: Option<String>,
+    /// Relative plan capacity multiplier (e.g. `6.5` vs `20.0`).
+    #[serde(default = "default_capacity_weight")]
+    pub capacity_weight: f64,
+    /// Static priority tier for `fill-first` mode (larger integer = higher priority).
+    #[serde(default = "default_priority")]
+    pub priority: i32,
+    /// Whether this account may spill into paid overage once subscription quota hits 100%.
+    /// Defaults to `false` to prevent accidental overage charges.
+    #[serde(default)]
+    pub allow_overage: bool,
+    /// Whether the account is administratively enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional override for whether the account has a 5-hour session cap.
+    /// `None` means auto-detect from upstream rate-limit headers.
+    #[serde(default)]
+    pub has_session_limit: Option<bool>,
+}
+
+fn default_capacity_weight() -> f64 {
+    1.0
+}
+
+fn default_priority() -> i32 {
+    100
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Upstream rate-limit window status reported by provider headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowStatus {
+    Allowed,
+    AllowedWarning,
+    Rejected,
+    Unknown,
+}
+
+impl WindowStatus {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "allowed" => Self::Allowed,
+            "allowed_warning" => Self::AllowedWarning,
+            "rejected" | "blocked" | "rate_limited" => Self::Rejected,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn is_exhausted(self) -> bool {
+        matches!(self, Self::Rejected)
+    }
+}
+
+/// Quota utilization state for one rolling/fixed window (e.g. 5h session or 7d weekly).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowState {
+    /// Fractional utilization in `[0.0, 1.0+]` (e.g. `0.63` means 63% used, 37% left).
+    pub utilization: f64,
+    /// Timestamp when this window resets.
+    pub reset_at: Option<DateTime<Utc>>,
+    /// Raw upstream status (`allowed`, `allowed_warning`, `rejected`).
+    pub status: WindowStatus,
+    /// Total window duration in seconds (e.g. `18000` for 5h, `604800` for 7d).
+    pub window_secs: u64,
+}
+
+impl WindowState {
+    /// Fraction remaining in `[0.0, 1.0]`.
+    pub fn remaining(&self) -> f64 {
+        (1.0 - self.utilization).clamp(0.0, 1.0)
+    }
+
+    /// Seconds remaining until reset at `now`, if a reset time is known.
+    pub fn secs_until_reset(&self, now: DateTime<Utc>) -> Option<i64> {
+        self.reset_at.map(|r| (r - now).num_seconds())
+    }
+
+    /// True if `reset_at` has already passed relative to `now`.
+    pub fn has_reset(&self, now: DateTime<Utc>) -> bool {
+        self.reset_at.is_some_and(|r| now >= r)
+    }
+}
+
+/// Overage billing status observed from provider headers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverageState {
+    pub status: WindowStatus,
+    pub utilization: Option<f64>,
+    pub reset_at: Option<DateTime<Utc>>,
+    pub disabled_reason: Option<String>,
+}
+
+/// Complete, non-secret quota snapshot observed for an account.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuotaSnapshot {
+    pub observed_at: Option<DateTime<Utc>>,
+    /// 5-hour (or short-horizon) session window, `None` if account has no session cap.
+    pub session_5h: Option<WindowState>,
+    /// 7-day weekly window.
+    pub weekly_7d: Option<WindowState>,
+    /// Model-specific weekly or bucket caps (keyed by model or model family name).
+    #[serde(default)]
+    pub model_buckets: BTreeMap<String, WindowState>,
+    /// Overage state from upstream headers (used by overage guard).
+    pub overage: Option<OverageState>,
+    /// Representative claim reported by upstream (e.g. `five_hour`, `seven_day`).
+    pub representative_claim: Option<String>,
+    /// Raw rate-limit response headers preserved verbatim for drop-in compat dashboards.
+    #[serde(default)]
+    pub raw_signals: BTreeMap<String, String>,
+}
+
+impl QuotaSnapshot {
+    /// Returns true if this snapshot indicates the account has a short session cap.
+    pub fn inferred_has_session_limit(&self) -> bool {
+        self.session_5h.is_some()
+    }
+}
+
+/// Runtime health & cooldown status for an account.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AccountHealth {
+    pub cooldown_until: Option<DateTime<Utc>>,
+    pub cooldown_reason: Option<String>,
+    pub consecutive_failures: u32,
+    pub total_success: u64,
+    pub total_failed: u64,
+    pub last_error: Option<String>,
+}
+
+impl AccountHealth {
+    pub fn is_in_cooldown(&self, now: DateTime<Utc>) -> bool {
+        self.cooldown_until.is_some_and(|until| now < until)
+    }
+}
+
+/// Non-secret full view of an account (config + live quota + health + version).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountRecord {
+    pub config: AccountConfig,
+    pub quota: QuotaSnapshot,
+    pub health: AccountHealth,
+    pub version: CredentialVersion,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub last_refresh: Option<DateTime<Utc>>,
+    pub auth_type: String,
+}
+
+/// Model descriptor returned by `/v1/models`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub provider: ProviderKind,
+    pub owned_by: String,
+    #[serde(default)]
+    pub created: i64,
+}
+
+/// Token usage tapped from a completed or streamed upstream response.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageTotals {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+    pub cache_read_input_tokens: u64,
+}
+
+/// Operating role of a switchgear node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClusterRole {
+    /// Active single-writer hub (serves locally + replicates to standby).
+    Primary,
+    /// Standby hub holding encrypted replica; forwards to Primary while healthy.
+    Standby,
+    /// Stateless thin forwarder (zero credentials on disk).
+    Edge,
+    /// Single-node hub with no peers configured.
+    Standalone,
+}
+
+impl fmt::Display for ClusterRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Primary => "primary",
+            Self::Standby => "standby",
+            Self::Edge => "edge",
+            Self::Standalone => "standalone",
+        };
+        f.write_str(s)
+    }
+}
+
+/// Configured peer hub in a cluster.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerConfig {
+    pub id: String,
+    pub url: String,
+    /// Lower priority number = preferred Primary during clean failback (default `10`).
+    #[serde(default = "default_peer_priority")]
+    pub priority: u32,
+}
+
+fn default_peer_priority() -> u32 {
+    10
+}
+
+/// Observed health & sync state of a peer hub.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerStatus {
+    pub id: String,
+    pub url: String,
+    pub role: ClusterRole,
+    pub reachable: bool,
+    pub generation: u64,
+    pub seq: u64,
+    pub last_seen: Option<DateTime<Utc>>,
+    pub rtt_ms: Option<u64>,
+    pub sync_lag_ms: Option<u64>,
+}

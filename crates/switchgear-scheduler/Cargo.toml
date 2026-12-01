@@ -1,0 +1,12 @@
+[package]
+name = "switchgear-scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+switchgear-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
