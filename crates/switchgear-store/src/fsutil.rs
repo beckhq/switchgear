@@ -36,6 +36,26 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
 /// Writes a temp file in the same directory (created `0600`), `fsync`s it, renames it
 /// over the target, then `fsync`s the directory so the rename itself is durable.
 pub fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
+    match atomic_replace(path, contents)? {
+        Committed::Durable => Ok(()),
+        Committed::DirSyncFailed(e) => Err(e),
+    }
+}
+
+/// Outcome of an [`atomic_replace`] whose rename succeeded.
+#[derive(Debug)]
+pub(crate) enum Committed {
+    /// The rename and the directory entry are both on stable storage.
+    Durable,
+    /// The rename happened (readers already see the new contents) but the directory
+    /// `fsync` failed, so the rename may not survive a power loss.
+    DirSyncFailed(io::Error),
+}
+
+/// Like [`atomic_write`], but distinguishes "not replaced" (`Err`) from "replaced, but the
+/// directory `fsync` failed" (`Ok(Committed::DirSyncFailed)`), so callers can keep their
+/// in-memory view in step with what is now on disk.
+pub(crate) fn atomic_replace(path: &Path, contents: &[u8]) -> io::Result<Committed> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
@@ -59,14 +79,60 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
         file.write_all(contents)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, path)?;
-        sync_dir(dir)
+        #[cfg(test)]
+        faults::before_rename()?;
+        fs::rename(&tmp, path)
     })();
 
-    if result.is_err() {
+    if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    result
+    Ok(match sync_dir(dir) {
+        Ok(()) => Committed::Durable,
+        Err(e) => Committed::DirSyncFailed(e),
+    })
+}
+
+/// Test-only fault injection, per thread so parallel tests don't interfere.
+#[cfg(test)]
+pub(crate) mod faults {
+    use std::cell::Cell;
+    use std::io;
+
+    thread_local! {
+        static RENAMES_ALLOWED: Cell<Option<usize>> = const { Cell::new(None) };
+        static FAIL_DIR_SYNC: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Lets the next `n` atomic replacements succeed and fails every later one before
+    /// its rename (`None` turns the fault off).
+    pub(crate) fn allow_renames(n: Option<usize>) {
+        RENAMES_ALLOWED.with(|c| c.set(n));
+    }
+
+    /// Makes the post-rename directory `fsync` fail.
+    pub(crate) fn fail_dir_sync(on: bool) {
+        FAIL_DIR_SYNC.with(|c| c.set(on));
+    }
+
+    pub(super) fn before_rename() -> io::Result<()> {
+        RENAMES_ALLOWED.with(|c| match c.get() {
+            Some(0) => Err(io::Error::other("injected write failure")),
+            Some(n) => {
+                c.set(Some(n - 1));
+                Ok(())
+            }
+            None => Ok(()),
+        })
+    }
+
+    pub(super) fn dir_sync() -> io::Result<()> {
+        if FAIL_DIR_SYNC.with(Cell::get) {
+            return Err(io::Error::other("injected directory fsync failure"));
+        }
+        Ok(())
+    }
 }
 
 fn open_private_new(path: &Path) -> io::Result<File> {
@@ -82,12 +148,39 @@ fn open_private_new(path: &Path) -> io::Result<File> {
 
 #[cfg(unix)]
 fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    faults::dir_sync()?;
     File::open(dir)?.sync_all()
 }
 
 #[cfg(not(unix))]
 fn sync_dir(_dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    faults::dir_sync()?;
     Ok(())
+}
+
+/// Opens (creating `0600` if needed) `path` and takes an exclusive, non-blocking OS lock
+/// on it. Returns `Ok(None)` if another open file description already holds the lock.
+pub(crate) fn try_lock_file(path: &Path) -> io::Result<Option<File>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(FILE_MODE);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    if is_too_open(path)? {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(FILE_MODE))?;
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
 }
 
 /// True if `path` is readable or writable by group/other (Unix only).

@@ -11,12 +11,24 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use switchgear_core::{
     AccountId, ClusterConfig, ClusterRole, CredentialVersion, PeerStatus, SecretString,
 };
 use switchgear_store::{FileStore, ReconcileOutcome, ReplicatedSnapshot, VaultCrypto};
+use tokio::sync::{RwLock, RwLockReadGuard};
+
+/// Proof that a credential refresh may proceed. While any guard is alive a planned
+/// step-down waits, so the rotated token lands in the final handoff snapshot.
+///
+/// Obtain one with [`ClusterCoordinator::begin_credential_refresh`], hold it across the
+/// whole refresh (network call and store write), then drop it.
+#[derive(Debug)]
+pub struct RefreshGuard<'a> {
+    _gate: RwLockReadGuard<'a, ()>,
+}
 
 /// What the caller's cluster loop should do after [`ClusterCoordinator::tick`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,7 +85,10 @@ struct Inner {
     primary: Option<KnownPrimary>,
     /// Standby: when the failover clock started if no Primary has been heard from.
     silent_since: Option<DateTime<Utc>>,
-    last_replicated: Option<CredentialVersion>,
+    /// `(cluster_version, observation_rev)` every peer last acknowledged.
+    last_replicated: Option<(CredentialVersion, u64)>,
+    /// When a peer last answered one of our requests.
+    last_peer_ack: Option<DateTime<Utc>>,
 }
 
 /// Coordinates this hub's role within a Primary/Standby pair (or larger peer set).
@@ -89,6 +104,10 @@ pub struct ClusterCoordinator {
     clock: Arc<dyn Clock>,
     http: reqwest::Client,
     inner: Mutex<Inner>,
+    /// Credential refreshes hold it shared; a planned step-down takes it exclusively.
+    refresh_gate: RwLock<()>,
+    /// Set while a planned step-down drains refreshes; no new refresh may start.
+    stepping_down: AtomicBool,
 }
 
 impl std::fmt::Debug for ClusterCoordinator {
@@ -149,6 +168,7 @@ impl ClusterCoordinator {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_millis(config.heartbeat_interval_ms.max(500)))
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
             .map_err(|e| ClusterError::Config(e.to_string()))?;
@@ -166,7 +186,10 @@ impl ClusterCoordinator {
                 primary: None,
                 silent_since: None,
                 last_replicated: None,
+                last_peer_ack: None,
             }),
+            refresh_gate: RwLock::new(()),
+            stepping_down: AtomicBool::new(false),
         })
     }
 
@@ -198,8 +221,50 @@ impl ClusterCoordinator {
     }
 
     /// Only the single writer may refresh OAuth tokens (refresh tokens are single-use).
+    ///
+    /// False while a planned step-down is draining. Prefer
+    /// [`begin_credential_refresh`](Self::begin_credential_refresh), which also makes a
+    /// step-down wait for the refresh to finish.
     pub fn can_refresh_credentials(&self) -> bool {
         matches!(self.role(), ClusterRole::Primary | ClusterRole::Standalone)
+            && !self.stepping_down.load(Ordering::SeqCst)
+    }
+
+    /// Starts a credential refresh if this node may refresh, returning a guard to hold
+    /// until the refreshed credentials are stored. `None` means "don't refresh": this node
+    /// is not the writer, or it is handing leadership over.
+    pub async fn begin_credential_refresh(&self) -> Option<RefreshGuard<'_>> {
+        if !self.can_refresh_credentials() {
+            return None;
+        }
+        let gate = self.refresh_gate.read().await;
+        // A step-down may have started (or finished) while we waited for the gate.
+        if !self.can_refresh_credentials() {
+            return None;
+        }
+        Some(RefreshGuard { _gate: gate })
+    }
+
+    /// True while a planned step-down is waiting for in-flight refreshes.
+    pub fn is_stepping_down(&self) -> bool {
+        self.stepping_down.load(Ordering::SeqCst)
+    }
+
+    /// When a peer last answered a request from this node (heartbeat, replication,
+    /// reconcile or step-down), as measured by this node's clock.
+    pub fn last_peer_ack(&self) -> Option<DateTime<Utc>> {
+        self.lock().last_peer_ack
+    }
+
+    /// True while this node is Primary and some peer has acknowledged it within the
+    /// failover window, i.e. no Standby should have promoted itself yet.
+    pub fn primary_lease_visible(&self, now: DateTime<Utc>) -> bool {
+        let inner = self.lock();
+        inner.role == ClusterRole::Primary
+            && inner.last_peer_ack.is_some_and(|ack| {
+                u64::try_from((now - ack).num_milliseconds())
+                    .is_ok_and(|ms| ms < self.config.failover_timeout_ms)
+            })
     }
 
     /// URL of the hub currently acting as Primary, as far as this node knows.
@@ -257,8 +322,11 @@ impl ClusterCoordinator {
         match inner.role {
             ClusterRole::Standalone | ClusterRole::Edge => ClusterAction::Idle,
             ClusterRole::Primary => {
-                let version = self.store.cluster_version();
-                if inner.last_replicated == Some(version) {
+                // Quota/health observations don't bump the version; they bump the
+                // observation counter, so both must match what peers last acknowledged.
+                let mark = self.store.replication_mark();
+                let version = mark.0;
+                if inner.last_replicated == Some(mark) {
                     ClusterAction::Heartbeat { version }
                 } else {
                     ClusterAction::Replicate { version }
@@ -367,7 +435,7 @@ impl ClusterCoordinator {
         if results.iter().all(|r| r.result.is_ok()) {
             let mut inner = self.lock();
             if inner.role == ClusterRole::Primary {
-                inner.last_replicated = Some(snapshot.version);
+                inner.last_replicated = Some((snapshot.version, snapshot.observation_rev));
             }
         }
         Ok(results)
@@ -602,8 +670,11 @@ impl ClusterCoordinator {
                 _ => {}
             }
         }
+        // Answer with our state whenever the caller is missing anything we hold, not just
+        // when our global version is higher: after a partition the globals can tie while
+        // one account's credentials or quota on this side are newer.
         let local = self.store.cluster_version();
-        let snapshot = if local > req.snapshot.version {
+        let snapshot = if outcome.sender_is_behind || local > req.snapshot.version {
             Some(
                 self.store
                     .export_replication_snapshot(&self.crypto, &self.config.node_id)
@@ -619,7 +690,9 @@ impl ClusterCoordinator {
         })
     }
 
-    pub(crate) fn handle_step_down(
+    /// Planned failback: stop starting refreshes, wait for in-flight ones to store their
+    /// rotated tokens, then hand over a final snapshot that includes them.
+    pub(crate) async fn handle_step_down(
         &self,
         req: StepDownRequest,
     ) -> Result<StepDownResponse, Rejection> {
@@ -628,26 +701,55 @@ impl ClusterCoordinator {
                 "step-down requester is not a configured peer",
             ));
         }
-        let now = self.clock.now();
-        let mut inner = self.lock();
-        if inner.role != ClusterRole::Primary {
-            return Err(Rejection::conflict(&StepDownResponse {
-                node: self.node_info(&inner),
-                stepped_down: false,
-                snapshot: None,
-            }));
+        if self.role() != ClusterRole::Primary {
+            return Err(self.step_down_refused());
         }
-        // Flush: the final snapshot is taken under our lock, after which we stop writing.
-        let snapshot = self
-            .store
-            .export_replication_snapshot(&self.crypto, &self.config.node_id)
-            .map_err(Rejection::from_store)?;
-        self.step_down_locked(&mut inner, Some(&req.from), now);
-        tracing::info!(node = %self.config.node_id, to = %req.from.node_id, "stepped down for planned failback");
-        Ok(StepDownResponse {
+        if self.stepping_down.swap(true, Ordering::SeqCst) {
+            // Another step-down is already draining.
+            return Err(self.step_down_refused());
+        }
+        let drain = Duration::from_millis(self.config.failover_timeout_ms.max(1000));
+        let Ok(_drained) = tokio::time::timeout(drain, self.refresh_gate.write()).await else {
+            self.stepping_down.store(false, Ordering::SeqCst);
+            tracing::warn!(node = %self.config.node_id, "step-down aborted: credential refresh still running");
+            return Err(Rejection::unavailable(
+                "credential refresh in progress; retry",
+            ));
+        };
+        let result = (|| {
+            let now = self.clock.now();
+            let mut inner = self.lock();
+            if inner.role != ClusterRole::Primary {
+                return Err(Rejection::conflict(&StepDownResponse {
+                    node: self.node_info(&inner),
+                    stepped_down: false,
+                    snapshot: None,
+                }));
+            }
+            // Flush: no refresh is running or can start, so this is our final state.
+            let snapshot = self
+                .store
+                .export_replication_snapshot(&self.crypto, &self.config.node_id)
+                .map_err(Rejection::from_store)?;
+            self.step_down_locked(&mut inner, Some(&req.from), now);
+            tracing::info!(node = %self.config.node_id, to = %req.from.node_id, "stepped down for planned failback");
+            Ok(StepDownResponse {
+                node: self.node_info(&inner),
+                stepped_down: true,
+                snapshot: Some(snapshot),
+            })
+        })();
+        // Now Standby (refreshes stay refused by role) or still Primary after an error.
+        self.stepping_down.store(false, Ordering::SeqCst);
+        result
+    }
+
+    fn step_down_refused(&self) -> Rejection {
+        let inner = self.lock();
+        Rejection::conflict(&StepDownResponse {
             node: self.node_info(&inner),
-            stepped_down: true,
-            snapshot: Some(snapshot),
+            stepped_down: false,
+            snapshot: None,
         })
     }
 
@@ -791,6 +893,7 @@ impl ClusterCoordinator {
     fn on_peer_reply(&self, node: &NodeInfo, rtt_ms: Option<u64>) {
         let now = self.clock.now();
         let mut inner = self.lock();
+        inner.last_peer_ack = Some(now);
         self.observe_peer(&mut inner, node, rtt_ms, now);
         if node.role != ClusterRole::Primary {
             return;

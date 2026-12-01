@@ -61,6 +61,8 @@ impl ForwardedResponse {
 pub struct EdgeForwarder {
     config: EdgeConfig,
     client: reqwest::Client,
+    /// Longest wait for a hub's response head before failing over to the next hub.
+    header_timeout: Duration,
     health: Mutex<Vec<HubHealth>>,
 }
 
@@ -78,8 +80,12 @@ impl EdgeForwarder {
             return Err(ClusterError::NoHubs);
         }
         // No overall timeout: SSE responses stay open for as long as the model streams.
+        // Only the wait for the response head is bounded (see `forward`).
+        // Redirects are never followed: a hub has no reason to send one, and following it
+        // would re-send the client's request (and its credentials) somewhere else.
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_millis(config.connect_timeout_ms.max(1)))
+            .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
             .map_err(|e| ClusterError::Config(e.to_string()))?;
@@ -96,10 +102,26 @@ impl EdgeForwarder {
             })
             .collect();
         Ok(Self {
+            header_timeout: Duration::from_millis(config.connect_timeout_ms.max(1000)),
             config,
             client,
             health: Mutex::new(health),
         })
+    }
+
+    /// Overrides how long `forward` waits for a hub's response head (status and headers)
+    /// before failing over. Defaults to `max(connect_timeout_ms, 1s)`.
+    ///
+    /// A hub passes upstream headers through as they arrive, so for a non-streaming
+    /// request the head only comes once the model has finished: set this above the
+    /// longest such request you expect, or it will be abandoned and retried elsewhere.
+    pub fn with_header_timeout(mut self, timeout: Duration) -> Self {
+        self.header_timeout = timeout;
+        self
+    }
+
+    pub fn header_timeout(&self) -> Duration {
+        self.header_timeout
     }
 
     pub fn config(&self) -> &EdgeConfig {
@@ -151,8 +173,9 @@ impl EdgeForwarder {
 
     /// Forwards one request, trying healthy hubs in priority order, then the rest.
     ///
-    /// A transport error or a `502`/`503`/`504` head marks that hub unhealthy and the
-    /// request is retried on the next hub. Once a hub answers otherwise, its body is
+    /// A transport error, no response head within the header timeout (a hub that accepts
+    /// the connection but never answers), or a `502`/`503`/`504` head marks that hub
+    /// unhealthy and the request is retried on the next hub. Once a hub answers otherwise, its body is
     /// streamed through unchanged (no buffering), so SSE events arrive as sent.
     /// If every hub fails and at least one answered with a gateway error, that last
     /// answer is returned so the client sees the upstream status.
@@ -174,13 +197,22 @@ impl EdgeForwarder {
         for idx in order {
             let hub = self.lock()[idx].url.clone();
             let started = Instant::now();
-            let result = self
+            let send = self
                 .client
                 .request(method.clone(), format!("{hub}{path_and_query}"))
                 .headers(request_headers.clone())
                 .body(body.clone())
-                .send()
-                .await;
+                .send();
+            // Bounds only the response head; the body below streams for as long as it lasts.
+            let Ok(result) = tokio::time::timeout(self.header_timeout, send).await else {
+                last_error = format!(
+                    "{hub}: no response headers within {} ms",
+                    self.header_timeout.as_millis()
+                );
+                self.mark_failure(idx, last_error.clone());
+                tracing::warn!(%hub, error = %last_error, "hub silent; trying next");
+                continue;
+            };
             match result {
                 Ok(resp) if is_gateway_failure(resp.status()) => {
                     last_error = format!("{hub} answered {}", resp.status());

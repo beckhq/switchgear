@@ -24,4 +24,7 @@ pub enum StoreError {
     AccountNotFound(AccountId),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    /// Another `FileStore` (in this or another process) already has the directory open.
+    #[error("state directory {} is in use by another switchgear process", .0.display())]
+    Locked(std::path::PathBuf),
 }

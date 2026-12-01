@@ -2,12 +2,14 @@
 
 use crate::StoreError;
 use crate::crypto::{EncryptedEnvelope, VaultCrypto, random_token};
-use crate::fsutil::{atomic_write, ensure_private_dir, is_too_open};
+use crate::fsutil::{
+    Committed, atomic_replace, atomic_write, ensure_private_dir, is_too_open, try_lock_file,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -17,15 +19,24 @@ use switchgear_core::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-pub const ACCOUNTS_FILE: &str = "accounts.json";
-pub const VAULT_FILE: &str = "vault.enc";
+/// Encrypted bundle of account records, credentials, cluster mark and observation counter.
+pub const STATE_FILE: &str = "state.enc";
+/// Held under an exclusive OS lock for as long as a `FileStore` has the directory open.
+pub const LOCK_FILE: &str = ".store.lock";
 pub const KEYS_FILE: &str = "keys.enc";
-pub const CLUSTER_FILE: &str = "cluster.json";
-/// Local at-rest key for `vault.enc` and `keys.enc` (never replicated).
+/// Local at-rest key for `state.enc` and `keys.enc` (never replicated).
 pub const MASTER_KEY_FILE: &str = "master.key";
+/// Legacy layout, migrated into [`STATE_FILE`] on open and then removed.
+pub const ACCOUNTS_FILE: &str = "accounts.json";
+/// Legacy layout, migrated into [`STATE_FILE`] on open and then removed.
+pub const VAULT_FILE: &str = "vault.enc";
+/// Legacy layout, migrated into [`STATE_FILE`] on open and then removed.
+pub const CLUSTER_FILE: &str = "cluster.json";
 
+const STATE_AAD: &[u8] = b"switchgear-local:state.enc";
 const VAULT_AAD: &[u8] = b"switchgear-local:vault.enc";
 const KEYS_AAD: &[u8] = b"switchgear-local:keys.enc";
+const STATE_FORMAT: u32 = 1;
 const MANAGEMENT_KEY_PREFIX: &str = "sgm_";
 const CLIENT_KEY_PREFIX: &str = "sgk_";
 
@@ -37,24 +48,29 @@ pub struct KeyRing {
     pub cluster_psk: Option<SecretString>,
 }
 
-/// Contents of `cluster.json`: this node's id and its credential version high-water mark.
+/// This node's id and its credential version high-water mark.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterState {
     pub node_id: String,
     pub version: CredentialVersion,
 }
 
-/// Replication payload: non-secret account records plus AEAD-encrypted credentials.
+/// Replication payload: a plaintext routing header plus one AEAD envelope holding
+/// everything else (account records, credentials and a copy of the header).
 ///
-/// The ciphertext is bound (AAD) to `version` and `hub_id`, so neither can be altered
-/// in transit without the receiving hub rejecting the snapshot.
+/// The envelope is bound (AAD) to `version` and `hub_id`, and the receiver rejects the
+/// snapshot unless every header field matches the authenticated copy inside it, so no
+/// field (including account settings such as `allow_overage`) can be altered in transit.
+/// Unknown fields are refused rather than ignored, so nothing can be smuggled alongside.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReplicatedSnapshot {
     pub hub_id: String,
     pub version: CredentialVersion,
+    /// Sender's [`FileStore::observation_rev`] when the snapshot was taken.
+    pub observation_rev: u64,
     pub exported_at: DateTime<Utc>,
-    pub accounts: Vec<AccountRecord>,
-    pub credentials: EncryptedEnvelope,
+    pub envelope: EncryptedEnvelope,
 }
 
 /// Result of applying a replicated snapshot.
@@ -69,6 +85,14 @@ pub struct ReconcileOutcome {
     pub records_updated: Vec<AccountId>,
     /// Accounts where the incoming credentials were older than ours and were ignored.
     pub rejected_stale: Vec<AccountId>,
+    /// Accounts whose quota or cooldown took a fresher observation from the snapshot.
+    #[serde(default)]
+    pub observations_merged: Vec<AccountId>,
+    /// After merging, this node still holds something the sender lacks: a higher
+    /// cluster version, an account or credential it doesn't have or has at a lower
+    /// version, or a fresher quota or cooldown observation.
+    #[serde(default)]
+    pub sender_is_behind: bool,
 }
 
 impl ReconcileOutcome {
@@ -78,11 +102,13 @@ impl ReconcileOutcome {
     }
 
     pub fn changed_anything(&self) -> bool {
-        !self.adopted.is_empty() || !self.records_updated.is_empty()
+        !self.adopted.is_empty()
+            || !self.records_updated.is_empty()
+            || !self.observations_merged.is_empty()
     }
 }
 
-/// AAD binding a replicated credential bundle to its version and origin hub.
+/// AAD binding a replicated snapshot to its version and origin hub.
 pub fn snapshot_aad(version: CredentialVersion, hub_id: &str) -> String {
     format!(
         "gen={};seq={};hub={}",
@@ -93,36 +119,43 @@ pub fn snapshot_aad(version: CredentialVersion, hub_id: &str) -> String {
 #[derive(Clone)]
 struct State {
     accounts: BTreeMap<AccountId, AccountRecord>,
-    vault: BTreeMap<AccountId, (CredentialVersion, AccountCredentials)>,
+    vault: Vault,
     keys: KeyRing,
     cluster: ClusterState,
+    /// Bumped by every committed quota/health observation (local or merged from a peer).
+    observation_rev: u64,
 }
 
 #[derive(Default, Clone, Copy)]
 struct Dirty {
-    accounts: bool,
-    vault: bool,
+    /// `state.enc`: accounts, credentials, cluster mark, observation counter.
+    state: bool,
     keys: bool,
-    cluster: bool,
 }
 
 impl Dirty {
     const NONE: Self = Self {
-        accounts: false,
-        vault: false,
+        state: false,
         keys: false,
-        cluster: false,
+    };
+    const STATE: Self = Self {
+        state: true,
+        keys: false,
     };
 }
 
 /// Local hub state rooted at a private (`0700`) directory.
 ///
 /// Every mutation is persisted before it becomes visible: the new state is written with
-/// [`atomic_write`] and only then swapped in, so a failed write leaves memory and disk agreeing.
+/// one atomic rename and only then swapped in, so a failed write leaves memory and disk
+/// agreeing. The directory is exclusively locked for the lifetime of the store, so two
+/// processes (or two handles) can never interleave writes.
 pub struct FileStore {
     dir: PathBuf,
     local: VaultCrypto,
     state: Mutex<State>,
+    /// Holds the exclusive lock on `.store.lock`; released when the store is dropped.
+    _lock: File,
 }
 
 impl fmt::Debug for FileStore {
@@ -132,6 +165,7 @@ impl fmt::Debug for FileStore {
             .field("dir", &self.dir)
             .field("node_id", &state.cluster.node_id)
             .field("version", &state.cluster.version)
+            .field("observation_rev", &state.observation_rev)
             .field("accounts", &state.accounts.len())
             .finish_non_exhaustive()
     }
@@ -141,28 +175,17 @@ impl FileStore {
     /// Opens the state directory, creating it (and a fresh management key) on first use.
     ///
     /// `node_id` comes from configuration and overwrites the stored one if it changed.
+    /// Fails with [`StoreError::Locked`] while another `FileStore` has the directory open.
     pub fn open_or_init(dir: impl AsRef<Path>, node_id: &str) -> Result<Self, StoreError> {
         if node_id.trim().is_empty() {
             return Err(StoreError::InvalidInput("node_id must not be empty".into()));
         }
         let dir = dir.as_ref().to_path_buf();
         ensure_private_dir(&dir)?;
+        // Before touching master.key or reading any state.
+        let lock =
+            try_lock_file(&dir.join(LOCK_FILE))?.ok_or_else(|| StoreError::Locked(dir.clone()))?;
         let local = VaultCrypto::from_psk(&load_or_create_master_key(&dir)?)?;
-
-        let accounts: BTreeMap<AccountId, AccountRecord> =
-            match read_optional(&dir.join(ACCOUNTS_FILE))? {
-                Some(raw) => serde_json::from_slice::<Vec<AccountRecord>>(&raw)
-                    .map_err(|e| malformed(ACCOUNTS_FILE, e))?
-                    .into_iter()
-                    .map(|r| (r.config.id.clone(), r))
-                    .collect(),
-                None => BTreeMap::new(),
-            };
-
-        let vault = match read_optional(&dir.join(VAULT_FILE))? {
-            Some(raw) => decode_vault(&local, &raw, VAULT_AAD, VAULT_FILE)?,
-            None => BTreeMap::new(),
-        };
 
         let (keys, keys_new) = match read_optional(&dir.join(KEYS_FILE))? {
             Some(raw) => {
@@ -182,37 +205,45 @@ impl FileStore {
             ),
         };
 
-        let (mut cluster, cluster_new) = match read_optional(&dir.join(CLUSTER_FILE))? {
+        let (loaded, mut state_dirty, legacy_present) = match read_optional(&dir.join(STATE_FILE))?
+        {
             Some(raw) => (
-                serde_json::from_slice::<ClusterState>(&raw)
-                    .map_err(|e| malformed(CLUSTER_FILE, e))?,
+                decode_state(&local, &raw)?,
                 false,
+                legacy_files_present(&dir),
             ),
-            None => (
-                ClusterState {
-                    node_id: node_id.to_string(),
-                    version: CredentialVersion::default(),
-                },
-                true,
-            ),
+            None => {
+                let legacy = load_legacy(&dir, &local)?;
+                let present = legacy.is_some();
+                (legacy.unwrap_or_default(), true, present)
+            }
         };
+        let LoadedState {
+            accounts,
+            vault,
+            cluster,
+            observation_rev,
+        } = loaded;
+        let mut cluster = cluster.unwrap_or_else(|| ClusterState {
+            node_id: node_id.to_string(),
+            version: CredentialVersion::default(),
+        });
 
-        // The high-water mark must never trail what is already on disk (e.g. a crash
-        // between writing vault.enc and cluster.json).
+        // The high-water mark must never trail any version it has handed out (only
+        // reachable from a legacy layout, which committed these in separate writes).
         let floor = vault
             .values()
             .map(|(v, _)| *v)
             .chain(accounts.values().map(|r| r.version))
             .max()
             .unwrap_or_default();
-        let mut cluster_dirty = cluster_new;
         if floor > cluster.version {
             cluster.version = floor;
-            cluster_dirty = true;
+            state_dirty = true;
         }
         if cluster.node_id != node_id {
             cluster.node_id = node_id.to_string();
-            cluster_dirty = true;
+            state_dirty = true;
         }
 
         let store = Self {
@@ -223,14 +254,19 @@ impl FileStore {
                 vault,
                 keys,
                 cluster,
+                observation_rev,
             }),
+            _lock: lock,
         };
         let dirty = Dirty {
             keys: keys_new,
-            cluster: cluster_dirty,
-            ..Dirty::NONE
+            state: state_dirty,
         };
         store.persist(&store.lock(), dirty)?;
+        if legacy_present {
+            // state.enc now holds everything; the old files would only mislead.
+            remove_legacy_files(&store.dir);
+        }
         Ok(store)
     }
 
@@ -287,14 +323,7 @@ impl FileStore {
                 },
             };
             s.accounts.insert(record.config.id.clone(), record.clone());
-            Ok((
-                record,
-                Dirty {
-                    accounts: true,
-                    cluster: true,
-                    ..Dirty::NONE
-                },
-            ))
+            Ok((record, Dirty::STATE))
         })
     }
 
@@ -316,52 +345,48 @@ impl FileStore {
             record.updated_at = now;
             let out = record.clone();
             s.cluster.version = version;
-            Ok((
-                out,
-                Dirty {
-                    accounts: true,
-                    cluster: true,
-                    ..Dirty::NONE
-                },
-            ))
+            Ok((out, Dirty::STATE))
         })
     }
 
-    /// Records an observed quota snapshot. Local observation: does not bump the version.
+    /// Merges an observed quota snapshot into the account's current one.
+    ///
+    /// Uses [`QuotaSnapshot::merge_observation`]: a partial observation keeps the windows
+    /// it doesn't mention, and an observation older than the stored one cannot regress
+    /// it. Local observation: does not bump the version, but bumps
+    /// [`observation_rev`](Self::observation_rev) when anything changed so it replicates.
     pub fn update_quota(&self, id: &AccountId, quota: QuotaSnapshot) -> Result<(), StoreError> {
+        let now = Utc::now();
         self.mutate(|s| {
             let record = s
                 .accounts
                 .get_mut(id)
                 .ok_or_else(|| StoreError::AccountNotFound(id.clone()))?;
-            record.quota = quota;
-            record.updated_at = Utc::now();
-            Ok((
-                (),
-                Dirty {
-                    accounts: true,
-                    ..Dirty::NONE
-                },
-            ))
+            if !record.quota.merge_observation(quota) {
+                return Ok(((), Dirty::NONE));
+            }
+            record.updated_at = now;
+            s.observation_rev = s.observation_rev.saturating_add(1);
+            Ok(((), Dirty::STATE))
         })
     }
 
-    /// Records runtime health/cooldown. Local observation: does not bump the version.
+    /// Records runtime health/cooldown. Local observation: does not bump the version, but
+    /// bumps [`observation_rev`](Self::observation_rev) when anything changed.
     pub fn record_health(&self, id: &AccountId, health: AccountHealth) -> Result<(), StoreError> {
+        let now = Utc::now();
         self.mutate(|s| {
             let record = s
                 .accounts
                 .get_mut(id)
                 .ok_or_else(|| StoreError::AccountNotFound(id.clone()))?;
+            if record.health == health {
+                return Ok(((), Dirty::NONE));
+            }
             record.health = health;
-            record.updated_at = Utc::now();
-            Ok((
-                (),
-                Dirty {
-                    accounts: true,
-                    ..Dirty::NONE
-                },
-            ))
+            record.updated_at = now;
+            s.observation_rev = s.observation_rev.saturating_add(1);
+            Ok(((), Dirty::STATE))
         })
     }
 
@@ -376,6 +401,8 @@ impl FileStore {
     }
 
     /// Stores new credentials for an existing account, stamping them with the next `seq`.
+    ///
+    /// The credentials, the account record and the cluster mark commit together.
     pub fn update_credentials(
         &self,
         id: &AccountId,
@@ -396,15 +423,7 @@ impl FileStore {
             }
             s.vault.insert(id.clone(), (version, credentials));
             s.cluster.version = version;
-            Ok((
-                version,
-                Dirty {
-                    accounts: true,
-                    vault: true,
-                    cluster: true,
-                    ..Dirty::NONE
-                },
-            ))
+            Ok((version, Dirty::STATE))
         })
     }
 
@@ -491,23 +510,32 @@ impl FileStore {
         self.lock().cluster.clone()
     }
 
+    /// Monotonic counter of committed quota/health observations.
+    ///
+    /// Quota and health changes don't consume a credential `seq`, so replication tracks
+    /// `(cluster_version, observation_rev)` to notice them.
+    pub fn observation_rev(&self) -> u64 {
+        self.lock().observation_rev
+    }
+
+    /// `(cluster_version, observation_rev)`, read together.
+    pub fn replication_mark(&self) -> (CredentialVersion, u64) {
+        let state = self.lock();
+        (state.cluster.version, state.observation_rev)
+    }
+
     /// Starts a new Primary generation (`generation + 1`, `seq = 1`) and persists it.
     pub fn bump_generation(&self) -> Result<CredentialVersion, StoreError> {
         self.mutate(|s| {
             s.cluster.version = s.cluster.version.next_generation();
-            Ok((
-                s.cluster.version,
-                Dirty {
-                    cluster: true,
-                    ..Dirty::NONE
-                },
-            ))
+            Ok((s.cluster.version, Dirty::STATE))
         })
     }
 
     // ----- replication ----------------------------------------------------
 
-    /// Bundles all account records plus credentials encrypted under `crypto` (the cluster key).
+    /// Bundles all account records and credentials into one envelope under `crypto`
+    /// (the cluster key), bound to this node's version and `hub_id`.
     pub fn export_replication_snapshot(
         &self,
         crypto: &VaultCrypto,
@@ -515,37 +543,42 @@ impl FileStore {
     ) -> Result<ReplicatedSnapshot, StoreError> {
         let state = self.lock();
         let version = state.cluster.version;
-        let plain = encode_vault(&state.vault)?;
-        let credentials = crypto.encrypt(&plain, snapshot_aad(version, hub_id).as_bytes())?;
+        let payload = SnapshotPayload {
+            hub_id: hub_id.to_string(),
+            version,
+            observation_rev: state.observation_rev,
+            accounts: state.accounts.values().cloned().collect(),
+            credentials: encode_credentials(&state.vault),
+        };
+        let plain = to_zeroizing_json(&payload)?;
+        let envelope = crypto.encrypt(&plain, snapshot_aad(version, hub_id).as_bytes())?;
         Ok(ReplicatedSnapshot {
             hub_id: hub_id.to_string(),
             version,
+            observation_rev: state.observation_rev,
             exported_at: Utc::now(),
-            accounts: state.accounts.values().cloned().collect(),
-            credentials,
+            envelope,
         })
     }
 
     /// Verifies and merges a peer's snapshot with per-account monotonic fencing.
     ///
-    /// Credentials are only replaced when the incoming entry's `(generation, seq)` is
-    /// strictly greater than ours, so an older hub can never roll back a rotated refresh
-    /// token. The local high-water mark becomes `max(local, incoming)`.
+    /// Credentials and account settings are only replaced when the incoming entry's
+    /// `(generation, seq)` is strictly greater than ours, so an older hub can never roll
+    /// back a rotated refresh token. Quota and cooldown observations merge by freshness
+    /// at any version. The local high-water mark becomes `max(local, incoming)`.
     pub fn apply_replication_snapshot(
         &self,
         crypto: &VaultCrypto,
         snapshot: &ReplicatedSnapshot,
     ) -> Result<ReconcileOutcome, StoreError> {
-        let aad = snapshot_aad(snapshot.version, &snapshot.hub_id);
-        let incoming = decode_vault_plain(
-            &Zeroizing::new(crypto.decrypt(&snapshot.credentials, aad.as_bytes())?),
-            "replication snapshot",
-        )?;
-        if let Some((id, _)) = incoming.iter().find(|(_, (v, _))| *v > snapshot.version) {
-            return Err(StoreError::InvalidInput(format!(
-                "snapshot entry {id} is newer than the snapshot itself"
-            )));
-        }
+        let payload = open_snapshot(crypto, snapshot)?;
+        let incoming_vault = decode_credentials(&payload.credentials);
+        let incoming_records: BTreeMap<AccountId, AccountRecord> = payload
+            .accounts
+            .iter()
+            .map(|r| (r.config.id.clone(), r.clone()))
+            .collect();
 
         self.mutate(|s| {
             let mut out = ReconcileOutcome {
@@ -553,46 +586,41 @@ impl FileStore {
                 local_version_before: s.cluster.version,
                 ..ReconcileOutcome::default()
             };
-            let mut dirty = Dirty::NONE;
 
-            for (id, (version, creds)) in incoming {
-                match s.vault.get(&id).map(|(v, _)| *v) {
-                    Some(local) if version <= local => {
-                        if version < local {
-                            out.rejected_stale.push(id);
+            for (id, (version, creds)) in &incoming_vault {
+                match s.vault.get(id).map(|(v, _)| *v) {
+                    Some(local) if *version <= local => {
+                        if *version < local {
+                            out.rejected_stale.push(id.clone());
                         }
                     }
                     _ => {
-                        s.vault.insert(id.clone(), (version, creds));
-                        out.adopted.push(id);
-                        dirty.vault = true;
+                        s.vault.insert(id.clone(), (*version, creds.clone()));
+                        out.adopted.push(id.clone());
                     }
                 }
             }
 
-            for record in &snapshot.accounts {
-                let id = record.config.id.clone();
-                match s.accounts.get_mut(&id) {
+            for (id, record) in &incoming_records {
+                match s.accounts.get_mut(id) {
                     None => {
                         s.accounts.insert(id.clone(), record.clone());
-                        out.records_updated.push(id);
-                        dirty.accounts = true;
+                        out.records_updated.push(id.clone());
                     }
                     Some(local) if record.version > local.version => {
-                        *local = record.clone();
-                        out.records_updated.push(id);
-                        dirty.accounts = true;
+                        // Newer settings win; observations still merge by freshness.
+                        let previous = std::mem::replace(local, record.clone());
+                        local.quota = previous.quota;
+                        local.health = previous.health;
+                        merge_observations(local, record);
+                        out.records_updated.push(id.clone());
                     }
                     Some(local) => {
-                        // Equal or older config: still take a fresher passive quota reading.
-                        if record.version == local.version
-                            && record.quota.observed_at > local.quota.observed_at
-                        {
-                            local.quota = record.quota.clone();
-                            dirty.accounts = true;
+                        if merge_observations(local, record) {
+                            out.observations_merged.push(id.clone());
                         }
-                        if record.version < local.version && !out.rejected_stale.contains(&id) {
-                            out.rejected_stale.push(id);
+                        if record.version < local.version && !out.rejected_stale.contains(id) {
+                            out.rejected_stale.push(id.clone());
                         }
                     }
                 }
@@ -600,9 +628,21 @@ impl FileStore {
 
             if snapshot.version > s.cluster.version {
                 s.cluster.version = snapshot.version;
-                dirty.cluster = true;
             }
             out.local_version_after = s.cluster.version;
+            out.sender_is_behind =
+                sender_is_behind(s, &payload, &incoming_records, &incoming_vault);
+
+            let changed = out.changed_anything();
+            if changed {
+                // Peers that replicate from us must see what we just merged in.
+                s.observation_rev = s.observation_rev.saturating_add(1);
+            }
+            let dirty = if changed || out.local_version_after != out.local_version_before {
+                Dirty::STATE
+            } else {
+                Dirty::NONE
+            };
             Ok((out, dirty))
         })
     }
@@ -621,36 +661,223 @@ impl FileStore {
         let mut guard = self.lock();
         let mut next = guard.clone();
         let (out, dirty) = f(&mut next)?;
-        self.persist(&next, dirty)?;
-        *guard = next;
+        if dirty.state || dirty.keys {
+            self.persist(&next, dirty)?;
+            *guard = next;
+        }
         Ok(out)
     }
 
-    /// Writes secret files first and `cluster.json` (the high-water mark) last.
+    /// Writes each dirty file with a single atomic rename.
+    ///
+    /// Accounts, credentials, the cluster mark and the observation counter all live in
+    /// `state.enc`, so any one mutation of them is all-or-nothing on disk.
     fn persist(&self, state: &State, dirty: Dirty) -> Result<(), StoreError> {
-        if dirty.vault {
-            let plain = encode_vault(&state.vault)?;
-            let env = self.local.encrypt(&plain, VAULT_AAD)?;
-            atomic_write(&self.dir.join(VAULT_FILE), env.to_json().as_bytes())?;
-        }
         if dirty.keys {
             let stored = StoredKeyRing::from_key_ring(&state.keys);
             let plain = to_zeroizing_json(&stored)?;
             let env = self.local.encrypt(&plain, KEYS_AAD)?;
-            atomic_write(&self.dir.join(KEYS_FILE), env.to_json().as_bytes())?;
+            self.commit_file(KEYS_FILE, env.to_json().as_bytes())?;
         }
-        if dirty.accounts {
-            let records: Vec<&AccountRecord> = state.accounts.values().collect();
-            let json =
-                serde_json::to_vec_pretty(&records).map_err(|e| malformed(ACCOUNTS_FILE, e))?;
-            atomic_write(&self.dir.join(ACCOUNTS_FILE), &json)?;
-        }
-        if dirty.cluster {
-            let json = serde_json::to_vec_pretty(&state.cluster)
-                .map_err(|e| malformed(CLUSTER_FILE, e))?;
-            atomic_write(&self.dir.join(CLUSTER_FILE), &json)?;
+        if dirty.state {
+            let stored = StoredState {
+                format: STATE_FORMAT,
+                cluster: state.cluster.clone(),
+                observation_rev: state.observation_rev,
+                accounts: state.accounts.values().cloned().collect(),
+                credentials: encode_credentials(&state.vault),
+            };
+            let plain = to_zeroizing_json(&stored)?;
+            let env = self.local.encrypt(&plain, STATE_AAD)?;
+            self.commit_file(STATE_FILE, env.to_json().as_bytes())?;
         }
         Ok(())
+    }
+
+    /// `Err` only if the file was not replaced. Once the rename has happened the new
+    /// contents are what any reader (including the next open) sees, so a failed directory
+    /// `fsync` is logged and treated as committed: the caller must update memory to match.
+    fn commit_file(&self, name: &'static str, contents: &[u8]) -> Result<(), StoreError> {
+        match atomic_replace(&self.dir.join(name), contents)? {
+            Committed::Durable => {}
+            Committed::DirSyncFailed(e) => tracing::warn!(
+                file = name,
+                error = %e,
+                "state file replaced but directory fsync failed; the change may not survive power loss"
+            ),
+        }
+        Ok(())
+    }
+}
+
+/// Merges `incoming`'s quota and cooldown into `local` by freshness. Returns whether
+/// anything changed. Settings and counters are left alone.
+fn merge_observations(local: &mut AccountRecord, incoming: &AccountRecord) -> bool {
+    let mut changed = local.quota.merge_observation(incoming.quota.clone());
+    if incoming.health.cooldown_until > local.health.cooldown_until {
+        local.health.cooldown_until = incoming.health.cooldown_until;
+        local.health.cooldown_reason = incoming.health.cooldown_reason.clone();
+        changed = true;
+    }
+    changed
+}
+
+/// True if `s` (already merged) holds anything the snapshot's sender lacks.
+fn sender_is_behind(
+    s: &State,
+    payload: &SnapshotPayload,
+    incoming_records: &BTreeMap<AccountId, AccountRecord>,
+    incoming_vault: &Vault,
+) -> bool {
+    if s.cluster.version > payload.version {
+        return true;
+    }
+    let records_ahead = s.accounts.iter().any(|(id, local)| {
+        let Some(theirs) = incoming_records.get(id) else {
+            return true;
+        };
+        local.version > theirs.version
+            || local.quota.observed_at > theirs.quota.observed_at
+            || local.health.cooldown_until > theirs.health.cooldown_until
+    });
+    let credentials_ahead = s.vault.iter().any(|(id, (local, _))| {
+        incoming_vault
+            .get(id)
+            .is_none_or(|(theirs, _)| local > theirs)
+    });
+    records_ahead || credentials_ahead
+}
+
+/// Decrypts `snapshot`'s envelope and checks it against the plaintext header.
+fn open_snapshot(
+    crypto: &VaultCrypto,
+    snapshot: &ReplicatedSnapshot,
+) -> Result<SnapshotPayload, StoreError> {
+    let aad = snapshot_aad(snapshot.version, &snapshot.hub_id);
+    let plain = Zeroizing::new(crypto.decrypt(&snapshot.envelope, aad.as_bytes())?);
+    let payload: SnapshotPayload = serde_json::from_slice(&plain)
+        .map_err(|_| StoreError::SecretPayload("replication snapshot"))?;
+    if payload.hub_id != snapshot.hub_id
+        || payload.version != snapshot.version
+        || payload.observation_rev != snapshot.observation_rev
+    {
+        return Err(StoreError::InvalidInput(
+            "snapshot header does not match its authenticated contents".into(),
+        ));
+    }
+    if let Some(r) = payload
+        .accounts
+        .iter()
+        .find(|r| r.version > payload.version)
+    {
+        return Err(StoreError::InvalidInput(format!(
+            "snapshot record {} is newer than the snapshot itself",
+            r.config.id
+        )));
+    }
+    if let Some((id, _)) = payload
+        .credentials
+        .iter()
+        .find(|(_, e)| e.version > payload.version)
+    {
+        return Err(StoreError::InvalidInput(format!(
+            "snapshot entry {id} is newer than the snapshot itself"
+        )));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(r) = payload
+        .accounts
+        .iter()
+        .find(|r| !seen.insert(r.config.id.as_str()))
+    {
+        return Err(StoreError::InvalidInput(format!(
+            "snapshot lists account {} twice",
+            r.config.id
+        )));
+    }
+    Ok(payload)
+}
+
+/// What `open_or_init` read from disk before applying configuration.
+#[derive(Default)]
+struct LoadedState {
+    accounts: BTreeMap<AccountId, AccountRecord>,
+    vault: Vault,
+    cluster: Option<ClusterState>,
+    observation_rev: u64,
+}
+
+fn decode_state(local: &VaultCrypto, raw: &[u8]) -> Result<LoadedState, StoreError> {
+    let env = parse_envelope(raw, STATE_FILE)?;
+    let plain = Zeroizing::new(local.decrypt(&env, STATE_AAD)?);
+    let stored: StoredState =
+        serde_json::from_slice(&plain).map_err(|_| StoreError::SecretPayload(STATE_FILE))?;
+    if stored.format != STATE_FORMAT {
+        return Err(StoreError::Malformed {
+            file: STATE_FILE,
+            message: format!("unsupported state format {}", stored.format),
+        });
+    }
+    Ok(LoadedState {
+        vault: decode_credentials(&stored.credentials),
+        accounts: stored
+            .accounts
+            .iter()
+            .map(|r| (r.config.id.clone(), r.clone()))
+            .collect(),
+        cluster: Some(stored.cluster.clone()),
+        observation_rev: stored.observation_rev,
+    })
+}
+
+/// Reads the pre-`state.enc` layout, if any of its files exist.
+fn load_legacy(dir: &Path, local: &VaultCrypto) -> Result<Option<LoadedState>, StoreError> {
+    let accounts_raw = read_optional(&dir.join(ACCOUNTS_FILE))?;
+    let vault_raw = read_optional(&dir.join(VAULT_FILE))?;
+    let cluster_raw = read_optional(&dir.join(CLUSTER_FILE))?;
+    if accounts_raw.is_none() && vault_raw.is_none() && cluster_raw.is_none() {
+        return Ok(None);
+    }
+    let accounts = match accounts_raw {
+        Some(raw) => serde_json::from_slice::<Vec<AccountRecord>>(&raw)
+            .map_err(|e| malformed(ACCOUNTS_FILE, e))?
+            .into_iter()
+            .map(|r| (r.config.id.clone(), r))
+            .collect(),
+        None => BTreeMap::new(),
+    };
+    let vault = match vault_raw {
+        Some(raw) => decode_vault(local, &raw, VAULT_AAD, VAULT_FILE)?,
+        None => BTreeMap::new(),
+    };
+    let cluster = cluster_raw
+        .map(|raw| {
+            serde_json::from_slice::<ClusterState>(&raw).map_err(|e| malformed(CLUSTER_FILE, e))
+        })
+        .transpose()?;
+    tracing::info!("migrating legacy state files into {STATE_FILE}");
+    Ok(Some(LoadedState {
+        accounts,
+        vault,
+        cluster,
+        observation_rev: 0,
+    }))
+}
+
+fn legacy_files_present(dir: &Path) -> bool {
+    [ACCOUNTS_FILE, VAULT_FILE, CLUSTER_FILE]
+        .iter()
+        .any(|f| dir.join(f).exists())
+}
+
+/// Best effort: a leftover legacy file is ignored once `state.enc` exists.
+fn remove_legacy_files(dir: &Path) {
+    for f in [ACCOUNTS_FILE, VAULT_FILE, CLUSTER_FILE] {
+        match fs::remove_file(dir.join(f)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(file = f, error = %e, "could not remove legacy state file"),
+        }
     }
 }
 
@@ -787,20 +1014,58 @@ impl StoredKeyRing {
 
 type Vault = BTreeMap<AccountId, (CredentialVersion, AccountCredentials)>;
 
-fn encode_vault(vault: &Vault) -> Result<Zeroizing<Vec<u8>>, StoreError> {
-    let stored: BTreeMap<&str, StoredEntry> = vault
+/// Contents of `state.enc`. Zeroized on drop through `StoredEntry`; internal only.
+#[derive(Serialize, Deserialize)]
+struct StoredState {
+    format: u32,
+    cluster: ClusterState,
+    observation_rev: u64,
+    accounts: Vec<AccountRecord>,
+    credentials: BTreeMap<String, StoredEntry>,
+}
+
+/// Plaintext inside a [`ReplicatedSnapshot`]'s envelope. The header fields are repeated
+/// here so the receiver can check the unauthenticated copies against them.
+#[derive(Serialize, Deserialize)]
+struct SnapshotPayload {
+    hub_id: String,
+    version: CredentialVersion,
+    observation_rev: u64,
+    accounts: Vec<AccountRecord>,
+    credentials: BTreeMap<String, StoredEntry>,
+}
+
+fn encode_credentials(vault: &Vault) -> BTreeMap<String, StoredEntry> {
+    vault
         .iter()
         .map(|(id, (version, creds))| {
             (
-                id.as_str(),
+                id.as_str().to_string(),
                 StoredEntry {
                     version: *version,
                     credentials: StoredCredentials::from_domain(creds),
                 },
             )
         })
-        .collect();
-    to_zeroizing_json(&stored)
+        .collect()
+}
+
+fn decode_credentials(stored: &BTreeMap<String, StoredEntry>) -> Vault {
+    stored
+        .iter()
+        .map(|(id, e)| {
+            (
+                AccountId::new(id.as_str()),
+                (e.version, e.credentials.to_domain()),
+            )
+        })
+        .collect()
+}
+
+/// Legacy `vault.enc` plaintext (tests write it to exercise the migration).
+#[cfg(test)]
+fn encode_vault(vault: &Vault) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    to_zeroizing_json(&encode_credentials(vault))
 }
 
 fn decode_vault(
@@ -811,21 +1076,9 @@ fn decode_vault(
 ) -> Result<Vault, StoreError> {
     let env = parse_envelope(raw, file)?;
     let plain = Zeroizing::new(local.decrypt(&env, aad)?);
-    decode_vault_plain(&plain, file)
-}
-
-fn decode_vault_plain(plain: &[u8], what: &'static str) -> Result<Vault, StoreError> {
     let stored: BTreeMap<String, StoredEntry> =
-        serde_json::from_slice(plain).map_err(|_| StoreError::SecretPayload(what))?;
-    Ok(stored
-        .iter()
-        .map(|(id, e)| {
-            (
-                AccountId::new(id.as_str()),
-                (e.version, e.credentials.to_domain()),
-            )
-        })
-        .collect())
+        serde_json::from_slice(&plain).map_err(|_| StoreError::SecretPayload(file))?;
+    Ok(decode_credentials(&stored))
 }
 
 /// Serializes into a pre-sized buffer that is wiped on drop.

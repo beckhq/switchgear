@@ -83,7 +83,7 @@ async fn step_down(
     State(c): State<Arc<ClusterCoordinator>>,
     Json(req): Json<StepDownRequest>,
 ) -> Result<Json<StepDownResponse>, Rejection> {
-    c.handle_step_down(req).map(Json)
+    c.handle_step_down(req).await.map(Json)
 }
 
 /// Error reply from a cluster handler. Bodies never include secret material.
@@ -105,6 +105,13 @@ impl Rejection {
     pub(crate) fn bad_request(message: &str) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
+            body: json!({ "error": message }),
+        }
+    }
+
+    pub(crate) fn unavailable(message: &str) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
             body: json!({ "error": message }),
         }
     }

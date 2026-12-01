@@ -1,5 +1,6 @@
 use super::*;
-use switchgear_core::ProviderKind;
+use crate::fsutil::faults;
+use switchgear_core::{ProviderKind, WindowState, WindowStatus};
 
 const REFRESH_V1: &str = "rt-test-refresh-token-gen1-AAAA";
 const REFRESH_V2: &str = "rt-test-refresh-token-gen2-BBBB";
@@ -70,13 +71,7 @@ fn init_creates_private_layout_and_round_trips() {
     #[cfg(unix)]
     {
         assert_eq!(mode(&dir), 0o700);
-        for f in [
-            MASTER_KEY_FILE,
-            ACCOUNTS_FILE,
-            VAULT_FILE,
-            KEYS_FILE,
-            CLUSTER_FILE,
-        ] {
+        for f in [MASTER_KEY_FILE, STATE_FILE, KEYS_FILE, LOCK_FILE] {
             assert_eq!(mode(&dir.join(f)), 0o600, "{f}");
         }
     }
@@ -88,13 +83,7 @@ fn init_creates_private_layout_and_round_trips() {
     names.sort();
     assert_eq!(
         names,
-        vec![
-            ACCOUNTS_FILE,
-            CLUSTER_FILE,
-            KEYS_FILE,
-            MASTER_KEY_FILE,
-            VAULT_FILE
-        ]
+        vec![LOCK_FILE, KEYS_FILE, MASTER_KEY_FILE, STATE_FILE]
     );
     drop(store);
 
@@ -189,7 +178,7 @@ fn client_keys_mint_verify_revoke() {
 }
 
 #[test]
-fn tampered_vault_file_is_rejected() {
+fn tampered_state_file_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
     let store = open(&dir, "node-a");
@@ -199,13 +188,13 @@ fn tampered_vault_file_is_rejected() {
         .unwrap();
     drop(store);
 
-    let raw = fs::read_to_string(dir.join(VAULT_FILE)).unwrap();
+    let raw = fs::read_to_string(dir.join(STATE_FILE)).unwrap();
     let mut env = EncryptedEnvelope::from_json(&raw).unwrap();
     let mut ct =
         base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &env.ct).unwrap();
     ct[5] ^= 0xff;
     env.ct = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, ct);
-    fs::write(dir.join(VAULT_FILE), env.to_json()).unwrap();
+    fs::write(dir.join(STATE_FILE), env.to_json()).unwrap();
 
     let err = FileStore::open_or_init(&dir, "node-a").unwrap_err();
     assert!(matches!(err, StoreError::Crypto), "{err}");
@@ -222,7 +211,7 @@ fn swapped_secret_files_are_rejected() {
         .unwrap();
     drop(store);
     // keys.enc's ciphertext is bound to its own file name.
-    fs::copy(dir.join(KEYS_FILE), dir.join(VAULT_FILE)).unwrap();
+    fs::copy(dir.join(KEYS_FILE), dir.join(STATE_FILE)).unwrap();
     assert!(matches!(
         FileStore::open_or_init(&dir, "node-a"),
         Err(StoreError::Crypto)
@@ -264,7 +253,7 @@ fn secrets_never_leak_to_disk_debug_or_snapshots() {
         serde_json::to_string(&snapshot).unwrap(),
         serde_json::to_string(&store.list_accounts()).unwrap(),
     ];
-    for f in [ACCOUNTS_FILE, VAULT_FILE, KEYS_FILE, CLUSTER_FILE] {
+    for f in [STATE_FILE, KEYS_FILE] {
         haystacks.push(String::from_utf8_lossy(&fs::read(dir.join(f)).unwrap()).into_owned());
     }
     // Errors from tampered data stay generic too.
@@ -350,11 +339,11 @@ fn snapshot_tampering_and_aad_mismatch_are_rejected() {
     let mut flipped = snap.clone();
     let mut ct = base64::Engine::decode(
         &base64::engine::general_purpose::STANDARD,
-        &flipped.credentials.ct,
+        &flipped.envelope.ct,
     )
     .unwrap();
     ct[0] ^= 1;
-    flipped.credentials.ct = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, ct);
+    flipped.envelope.ct = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, ct);
     assert!(matches!(
         b.apply_replication_snapshot(&crypto, &flipped),
         Err(StoreError::Crypto)
@@ -456,24 +445,59 @@ fn equal_version_takes_fresher_quota_only() {
 }
 
 #[test]
-fn cluster_mark_never_trails_vault_on_disk() {
+fn legacy_layout_migrates_into_state_file_and_mark_never_trails() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
-    let store = open(&dir, "node-a");
-    store.bump_generation().unwrap();
-    store.upsert_account(account("acct-a")).unwrap();
-    let v = store
-        .update_credentials(&AccountId::new("acct-a"), oauth(ACCESS_V1, REFRESH_V1))
+    drop(open(&dir, "node-a"));
+    // Recreate the old three-file layout, including a cluster.json that lost its last
+    // write (the crash the old layout allowed).
+    fs::remove_file(dir.join(STATE_FILE)).unwrap();
+    let local = VaultCrypto::from_psk(&SecretString::new(
+        fs::read_to_string(dir.join(MASTER_KEY_FILE))
+            .unwrap()
+            .trim(),
+    ))
+    .unwrap();
+    let id = AccountId::new("acct-a");
+    let v = CredentialVersion::new(1, 3);
+    let mut vault = Vault::new();
+    vault.insert(id.clone(), (v, oauth(ACCESS_V1, REFRESH_V1)));
+    let env = local
+        .encrypt(&encode_vault(&vault).unwrap(), VAULT_AAD)
         .unwrap();
-    drop(store);
-    // Simulate a crash that lost the cluster.json write.
+    fs::write(dir.join(VAULT_FILE), env.to_json()).unwrap();
+    let record = AccountRecord {
+        config: account("acct-a"),
+        quota: QuotaSnapshot::default(),
+        health: AccountHealth::default(),
+        version: CredentialVersion::new(1, 2),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        last_refresh: None,
+        auth_type: "oauth".into(),
+    };
+    fs::write(
+        dir.join(ACCOUNTS_FILE),
+        serde_json::to_vec(&vec![record]).unwrap(),
+    )
+    .unwrap();
     let stale = ClusterState {
         node_id: "node-a".into(),
         version: CredentialVersion::new(1, 1),
     };
     fs::write(dir.join(CLUSTER_FILE), serde_json::to_vec(&stale).unwrap()).unwrap();
+
     let store = open(&dir, "node-a");
     assert_eq!(store.cluster_version(), v);
+    assert_eq!(refresh_of(&store, "acct-a"), REFRESH_V1);
+    assert!(store.get_account(&id).is_some());
+    for f in [ACCOUNTS_FILE, VAULT_FILE, CLUSTER_FILE] {
+        assert!(!dir.join(f).exists(), "{f} should have been migrated away");
+    }
+    drop(store);
+    let store = open(&dir, "node-a");
+    assert_eq!(store.cluster_version(), v);
+    assert_eq!(refresh_of(&store, "acct-a"), REFRESH_V1);
 }
 
 #[test]
@@ -483,4 +507,479 @@ fn node_id_follows_configuration() {
     let store = open(tmp.path(), "node-renamed");
     assert_eq!(store.node_id(), "node-renamed");
     assert!(FileStore::open_or_init(tmp.path(), " ").is_err());
+}
+
+// ----- finding 1: one atomic commit per mutation ------------------------------
+
+#[test]
+fn credential_change_commits_accounts_vault_and_mark_in_one_rename() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    let id = AccountId::new("acct-a");
+    let store = open(&dir, "node-a");
+    store.bump_generation().unwrap();
+    store.upsert_account(account("acct-a")).unwrap();
+    let before = store.cluster_version();
+
+    // The old layout needed three renames (vault.enc, accounts.json, cluster.json);
+    // a crash after the first left credentials ahead of their record and the mark.
+    faults::allow_renames(Some(1));
+    let v = store.update_credentials(&id, oauth(ACCESS_V1, REFRESH_V1));
+    faults::allow_renames(None);
+    let v = v.unwrap();
+    assert!(v > before);
+    drop(store);
+
+    let store = open(&dir, "node-a");
+    assert_eq!(store.credentials_version(&id), Some(v));
+    assert_eq!(store.get_account(&id).unwrap().version, v);
+    assert_eq!(store.cluster_version(), v);
+    for legacy in [ACCOUNTS_FILE, VAULT_FILE, CLUSTER_FILE] {
+        assert!(!dir.join(legacy).exists(), "{legacy}");
+    }
+}
+
+#[test]
+fn failed_commit_changes_neither_memory_nor_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    let id = AccountId::new("acct-a");
+    let store = open(&dir, "node-a");
+    store.upsert_account(account("acct-a")).unwrap();
+    let v1 = store
+        .update_credentials(&id, oauth(ACCESS_V1, REFRESH_V1))
+        .unwrap();
+
+    faults::allow_renames(Some(0));
+    let err = store.update_credentials(&id, oauth(ACCESS_V2, REFRESH_V2));
+    faults::allow_renames(None);
+    assert!(matches!(err, Err(StoreError::Io(_))));
+    assert_eq!(store.cluster_version(), v1);
+    assert_eq!(store.credentials_version(&id), Some(v1));
+    assert_eq!(refresh_of(&store, "acct-a"), REFRESH_V1);
+    drop(store);
+
+    let store = open(&dir, "node-a");
+    assert_eq!(store.cluster_version(), v1);
+    assert_eq!(refresh_of(&store, "acct-a"), REFRESH_V1);
+    let leftovers: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn rename_with_failed_dir_fsync_counts_as_committed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    let id = AccountId::new("acct-a");
+    let store = open(&dir, "node-a");
+    store.upsert_account(account("acct-a")).unwrap();
+    store
+        .update_credentials(&id, oauth(ACCESS_V1, REFRESH_V1))
+        .unwrap();
+
+    // The rename already happened, so the next open sees the new token: memory must too,
+    // or this process would keep serving (and fencing with) the superseded one.
+    faults::fail_dir_sync(true);
+    let v2 = store.update_credentials(&id, oauth(ACCESS_V2, REFRESH_V2));
+    faults::fail_dir_sync(false);
+    let v2 = v2.unwrap();
+    assert_eq!(refresh_of(&store, "acct-a"), REFRESH_V2);
+    assert_eq!(store.cluster_version(), v2);
+    drop(store);
+
+    let store = open(&dir, "node-a");
+    assert_eq!(refresh_of(&store, "acct-a"), REFRESH_V2);
+    assert_eq!(store.cluster_version(), v2);
+}
+
+// ----- finding 2: exclusive directory lock -------------------------------------
+
+#[test]
+fn second_open_of_same_directory_is_refused_until_first_drops() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    let first = open(&dir, "node-a");
+    first.upsert_account(account("acct-a")).unwrap();
+
+    let err = FileStore::open_or_init(&dir, "node-a").unwrap_err();
+    assert!(
+        matches!(err, StoreError::Locked(ref p) if p == &dir),
+        "{err}"
+    );
+    assert!(err.to_string().contains("in use"));
+    // The refused open wrote nothing: the first handle's state is intact.
+    assert_eq!(first.list_accounts().len(), 1);
+
+    drop(first);
+    let second = open(&dir, "node-a");
+    assert_eq!(second.list_accounts().len(), 1);
+    #[cfg(unix)]
+    assert_eq!(mode(&dir.join(LOCK_FILE)), 0o600);
+}
+
+#[test]
+fn lock_is_taken_before_master_key_is_created() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    ensure_private_dir(&dir).unwrap();
+    // Another process holds the directory before anything exists.
+    let other = try_lock_file(&dir.join(LOCK_FILE)).unwrap().unwrap();
+    assert!(matches!(
+        FileStore::open_or_init(&dir, "node-a"),
+        Err(StoreError::Locked(_))
+    ));
+    assert!(!dir.join(MASTER_KEY_FILE).exists());
+    assert!(!dir.join(STATE_FILE).exists());
+    drop(other);
+    drop(open(&dir, "node-a"));
+    assert!(dir.join(MASTER_KEY_FILE).exists());
+}
+
+// ----- finding 3: the whole snapshot is authenticated ---------------------------
+
+/// Encrypts `payload` the way an exporter holding the cluster key would.
+fn seal(
+    crypto: &VaultCrypto,
+    payload: &SnapshotPayload,
+    header: (&str, CredentialVersion, u64),
+) -> ReplicatedSnapshot {
+    let (hub_id, version, observation_rev) = header;
+    let plain = to_zeroizing_json(payload).unwrap();
+    ReplicatedSnapshot {
+        hub_id: hub_id.into(),
+        version,
+        observation_rev,
+        exported_at: Utc::now(),
+        envelope: crypto
+            .encrypt(&plain, snapshot_aad(version, hub_id).as_bytes())
+            .unwrap(),
+    }
+}
+
+fn open_payload(crypto: &VaultCrypto, snap: &ReplicatedSnapshot) -> SnapshotPayload {
+    open_snapshot(crypto, snap).unwrap()
+}
+
+#[test]
+fn snapshot_metadata_cannot_be_altered_or_smuggled() {
+    let crypto = cluster_crypto();
+    let (ta, tb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = open(ta.path(), "hub-a");
+    let b = open(tb.path(), "hub-b");
+    let id = AccountId::new("acct-a");
+    a.bump_generation().unwrap();
+    a.upsert_account(account("acct-a")).unwrap();
+    a.update_credentials(&id, oauth(ACCESS_V1, REFRESH_V1))
+        .unwrap();
+    let snap = a.export_replication_snapshot(&crypto, "hub-a").unwrap();
+
+    // No account settings travel in plaintext any more.
+    let wire = serde_json::to_value(&snap).unwrap();
+    let text = wire.to_string();
+    assert!(
+        !text.contains("allow_overage") && !text.contains("acct-a"),
+        "{text}"
+    );
+
+    // The old format's plaintext `accounts` list (here with overage switched on) is refused.
+    let mut smuggled = wire.clone();
+    let mut record = serde_json::to_value(a.get_account(&id).unwrap()).unwrap();
+    record["config"]["allow_overage"] = serde_json::Value::Bool(true);
+    smuggled["accounts"] = serde_json::Value::Array(vec![record]);
+    assert!(serde_json::from_value::<ReplicatedSnapshot>(smuggled).is_err());
+
+    // The observation counter in the header must match the authenticated copy.
+    let mut bumped = snap.clone();
+    bumped.observation_rev += 1;
+    assert!(matches!(
+        b.apply_replication_snapshot(&crypto, &bumped),
+        Err(StoreError::InvalidInput(_))
+    ));
+
+    // Even a key holder can't ship a record newer than the snapshot (to win fencing later)...
+    let mut payload = open_payload(&crypto, &snap);
+    payload.accounts[0].version =
+        CredentialVersion::new(snap.version.generation, snap.version.seq + 5);
+    payload.accounts[0].config.allow_overage = true;
+    let inflated = seal(
+        &crypto,
+        &payload,
+        ("hub-a", snap.version, snap.observation_rev),
+    );
+    assert!(matches!(
+        b.apply_replication_snapshot(&crypto, &inflated),
+        Err(StoreError::InvalidInput(_))
+    ));
+
+    // ...or an envelope whose contents disagree with the header it's bound to.
+    let mut payload = open_payload(&crypto, &snap);
+    payload.hub_id = "hub-other".into();
+    let mismatched = seal(
+        &crypto,
+        &payload,
+        ("hub-a", snap.version, snap.observation_rev),
+    );
+    assert!(matches!(
+        b.apply_replication_snapshot(&crypto, &mismatched),
+        Err(StoreError::InvalidInput(_))
+    ));
+    let mut payload = open_payload(&crypto, &snap);
+    payload.version = CredentialVersion::new(1, 1);
+    let mismatched = seal(
+        &crypto,
+        &payload,
+        ("hub-a", snap.version, snap.observation_rev),
+    );
+    assert!(b.apply_replication_snapshot(&crypto, &mismatched).is_err());
+
+    assert!(b.list_accounts().is_empty());
+    assert_eq!(b.cluster_version(), CredentialVersion::default());
+
+    // The genuine snapshot still applies, with the sender's real settings.
+    b.apply_replication_snapshot(&crypto, &snap).unwrap();
+    assert!(!b.get_account(&id).unwrap().config.allow_overage);
+    assert_eq!(refresh_of(&b, "acct-a"), REFRESH_V1);
+}
+
+// ----- finding 4 (store side): report what the sender is missing -----------------
+
+#[test]
+fn apply_reports_sender_behind_even_when_global_versions_tie() {
+    let crypto = cluster_crypto();
+    let (ta, tb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let id = AccountId::new("acct-a");
+    let receiver = open(ta.path(), "hub-r");
+    let peer = open(tb.path(), "hub-p");
+    receiver.bump_generation().unwrap();
+    receiver.bump_generation().unwrap(); // (2,1)
+    receiver.upsert_account(account("acct-a")).unwrap(); // (2,2)
+    receiver
+        .update_credentials(&id, oauth("at-3", "rt-3"))
+        .unwrap();
+    receiver
+        .update_credentials(&id, oauth("at-4", "rt-4"))
+        .unwrap();
+    let v5 = receiver
+        .update_credentials(&id, oauth(ACCESS_V1, REFRESH_V1))
+        .unwrap();
+    assert_eq!(v5, CredentialVersion::new(2, 5));
+    peer.apply_replication_snapshot(
+        &crypto,
+        &receiver
+            .export_replication_snapshot(&crypto, "hub-r")
+            .unwrap(),
+    )
+    .unwrap();
+    for n in 6..10 {
+        receiver
+            .update_credentials(&id, oauth(&format!("at-{n}"), &format!("rt-{n}")))
+            .unwrap();
+    }
+    let v10 = receiver
+        .update_credentials(&id, oauth(ACCESS_V2, REFRESH_V2))
+        .unwrap();
+    assert_eq!(v10, CredentialVersion::new(2, 10));
+
+    // The partitioned peer promotes itself at generation 3 with acct-a still at (2,5).
+    assert_eq!(
+        peer.bump_generation().unwrap(),
+        CredentialVersion::new(3, 1)
+    );
+    let out = receiver
+        .apply_replication_snapshot(
+            &crypto,
+            &peer.export_replication_snapshot(&crypto, "hub-p").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(out.rejected_stale, vec![id.clone()]);
+    assert_eq!(out.local_version_after, CredentialVersion::new(3, 1));
+    assert_eq!(receiver.credentials_version(&id), Some(v10));
+    assert_eq!(refresh_of(&receiver, "acct-a"), REFRESH_V2);
+    // Globals now tie at (3,1), but the peer is still missing acct-a's newer token.
+    assert!(out.sender_is_behind);
+
+    // Once the peer adopts it, nothing is withheld any more.
+    let back = peer
+        .apply_replication_snapshot(
+            &crypto,
+            &receiver
+                .export_replication_snapshot(&crypto, "hub-r")
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(back.adopted, vec![id.clone()]);
+    assert_eq!(refresh_of(&peer, "acct-a"), REFRESH_V2);
+    let settled = receiver
+        .apply_replication_snapshot(
+            &crypto,
+            &peer.export_replication_snapshot(&crypto, "hub-p").unwrap(),
+        )
+        .unwrap();
+    assert!(!settled.sender_is_behind);
+}
+
+// ----- findings 5 and 6: observations ---------------------------------------------
+
+fn window(
+    utilization: f64,
+    status: WindowStatus,
+    reset_at: DateTime<Utc>,
+    secs: u64,
+) -> WindowState {
+    WindowState {
+        utilization,
+        reset_at: Some(reset_at),
+        status,
+        window_secs: secs,
+    }
+}
+
+#[test]
+fn observations_bump_observation_rev_but_not_the_version() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    let id = AccountId::new("acct-a");
+    let store = open(&dir, "node-a");
+    store.upsert_account(account("acct-a")).unwrap();
+    let version = store.cluster_version();
+    assert_eq!(store.observation_rev(), 0);
+
+    let now = Utc::now();
+    let quota = QuotaSnapshot {
+        observed_at: Some(now),
+        session_5h: Some(window(
+            0.99,
+            WindowStatus::AllowedWarning,
+            now + chrono::Duration::hours(2),
+            18_000,
+        )),
+        ..QuotaSnapshot::default()
+    };
+    store.update_quota(&id, quota.clone()).unwrap();
+    assert_eq!(store.observation_rev(), 1);
+    // Re-reporting the same observation changes nothing and isn't replicated again.
+    store.update_quota(&id, quota).unwrap();
+    assert_eq!(store.observation_rev(), 1);
+
+    let health = AccountHealth {
+        consecutive_failures: 1,
+        ..AccountHealth::default()
+    };
+    store.record_health(&id, health.clone()).unwrap();
+    assert_eq!(store.observation_rev(), 2);
+    store.record_health(&id, health).unwrap();
+    assert_eq!(store.observation_rev(), 2);
+
+    assert_eq!(store.cluster_version(), version);
+    assert_eq!(store.replication_mark(), (version, 2));
+    let snap = store
+        .export_replication_snapshot(&cluster_crypto(), "node-a")
+        .unwrap();
+    assert_eq!((snap.version, snap.observation_rev), (version, 2));
+    drop(store);
+    assert_eq!(open(&dir, "node-a").observation_rev(), 2);
+}
+
+#[test]
+fn partial_quota_observation_keeps_other_caps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open(tmp.path(), "node-a");
+    let id = AccountId::new("acct-a");
+    store.upsert_account(account("acct-a")).unwrap();
+    let t = Utc::now();
+    let weekly = window(
+        0.80,
+        WindowStatus::Allowed,
+        t + chrono::Duration::days(3),
+        604_800,
+    );
+    let opus = window(
+        0.95,
+        WindowStatus::AllowedWarning,
+        t + chrono::Duration::days(3),
+        604_800,
+    );
+    store
+        .update_quota(
+            &id,
+            QuotaSnapshot {
+                observed_at: Some(t),
+                session_5h: Some(window(
+                    0.10,
+                    WindowStatus::Allowed,
+                    t + chrono::Duration::hours(4),
+                    18_000,
+                )),
+                weekly_7d: Some(weekly.clone()),
+                model_buckets: BTreeMap::from([("opus".to_string(), opus.clone())]),
+                ..QuotaSnapshot::default()
+            },
+        )
+        .unwrap();
+
+    // A later response that only reports the session window.
+    let later = t + chrono::Duration::seconds(30);
+    let session = window(
+        0.20,
+        WindowStatus::Allowed,
+        t + chrono::Duration::hours(4),
+        18_000,
+    );
+    store
+        .update_quota(
+            &id,
+            QuotaSnapshot {
+                observed_at: Some(later),
+                session_5h: Some(session.clone()),
+                ..QuotaSnapshot::default()
+            },
+        )
+        .unwrap();
+    let quota = store.get_account(&id).unwrap().quota;
+    assert_eq!(quota.session_5h, Some(session));
+    assert_eq!(quota.weekly_7d, Some(weekly));
+    assert_eq!(quota.model_buckets.get("opus"), Some(&opus));
+    assert_eq!(quota.observed_at, Some(later));
+}
+
+#[test]
+fn older_concurrent_observation_cannot_regress_exhausted_reading() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open(tmp.path(), "node-a");
+    let id = AccountId::new("acct-a");
+    store.upsert_account(account("acct-a")).unwrap();
+    let t = Utc::now();
+    let reset = t + chrono::Duration::hours(3);
+    let exhausted = window(0.99, WindowStatus::Rejected, reset, 18_000);
+    store
+        .update_quota(
+            &id,
+            QuotaSnapshot {
+                observed_at: Some(t),
+                session_5h: Some(exhausted.clone()),
+                ..QuotaSnapshot::default()
+            },
+        )
+        .unwrap();
+    let rev = store.observation_rev();
+
+    // A request that started earlier finishes late with a lower, allowed reading.
+    store
+        .update_quota(
+            &id,
+            QuotaSnapshot {
+                observed_at: Some(t - chrono::Duration::seconds(5)),
+                session_5h: Some(window(0.40, WindowStatus::Allowed, reset, 18_000)),
+                ..QuotaSnapshot::default()
+            },
+        )
+        .unwrap();
+    let quota = store.get_account(&id).unwrap().quota;
+    assert_eq!(quota.session_5h, Some(exhausted));
+    assert_eq!(quota.observed_at, Some(t));
+    assert_eq!(store.observation_rev(), rev);
 }

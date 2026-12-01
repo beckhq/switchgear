@@ -15,14 +15,15 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use switchgear_core::{
-    AccountConfig, AccountCredentials, AccountId, CredentialVersion, OAuthTokens, ProviderKind,
-    SecretString,
+    AccountConfig, AccountCredentials, AccountHealth, AccountId, CredentialVersion, OAuthTokens,
+    ProviderKind, QuotaSnapshot, SecretString, WindowState, WindowStatus,
 };
 use switchgear_store::{FileStore, VaultCrypto};
 use tokio::net::{TcpListener, TcpSocket};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
 const PSK: &str = "cluster-test-psk-not-a-real-secret";
@@ -650,4 +651,466 @@ async fn edge_retries_past_gateway_errors_and_reports_total_failure() {
 
     hub_c.stop().await;
     hub_b.stop().await;
+}
+
+// ----- replication of observations and reconcile (findings 4, 5) -----------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primary_replicates_quota_and_health_without_credential_changes() {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let (dir1, dir2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (l1, _, url1) = ephemeral().await;
+    let (l2, _, url2) = ephemeral().await;
+    let hub1 = start_hub(
+        dir1.path(),
+        cluster_config("hub1", ClusterRole::Primary, 1, &url1, ("hub2", &url2, 2)),
+        &clock,
+        l1,
+    );
+    let hub2 = start_hub(
+        dir2.path(),
+        cluster_config("hub2", ClusterRole::Standby, 2, &url2, ("hub1", &url1, 1)),
+        &clock,
+        l2,
+    );
+    let id = AccountId::new("acct-a");
+    let (s1, s2) = (hub1.coord.store().clone(), hub2.coord.store().clone());
+    s1.upsert_account(account("acct-a")).unwrap();
+    s1.update_credentials(&id, oauth("at-a", "rt-a")).unwrap();
+    hub1.coord.push_snapshot_to_peers().await.unwrap();
+    let version = s1.cluster_version();
+    assert_eq!(hub1.coord.tick(t0()), ClusterAction::Heartbeat { version });
+
+    // The Primary sees the account hit 99% of its session window. No credential changed.
+    let now = Utc::now();
+    let quota = QuotaSnapshot {
+        observed_at: Some(now),
+        session_5h: Some(WindowState {
+            utilization: 0.99,
+            reset_at: Some(now + ChronoDuration::hours(1)),
+            status: WindowStatus::AllowedWarning,
+            window_secs: 18_000,
+        }),
+        ..QuotaSnapshot::default()
+    };
+    s1.update_quota(&id, quota.clone()).unwrap();
+    assert_eq!(s1.cluster_version(), version);
+    assert_eq!(hub1.coord.tick(t0()), ClusterAction::Replicate { version });
+    let pushed = hub1.coord.push_snapshot_to_peers().await.unwrap();
+    assert_eq!(
+        pushed[0].result.as_ref().unwrap().observations_merged,
+        vec![id.clone()]
+    );
+    let standby_quota = s2.get_account(&id).unwrap().quota;
+    assert_eq!(standby_quota.session_5h, quota.session_5h);
+    assert_eq!(hub1.coord.tick(t0()), ClusterAction::Heartbeat { version });
+
+    // A cooldown replicates the same way.
+    let until = now + ChronoDuration::minutes(10);
+    s1.record_health(
+        &id,
+        AccountHealth {
+            cooldown_until: Some(until),
+            cooldown_reason: Some("rate limited".into()),
+            ..AccountHealth::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(hub1.coord.tick(t0()), ClusterAction::Replicate { version });
+    hub1.coord.push_snapshot_to_peers().await.unwrap();
+    assert_eq!(
+        s2.get_account(&id).unwrap().health.cooldown_until,
+        Some(until)
+    );
+    assert_eq!(hub1.coord.tick(t0()), ClusterAction::Heartbeat { version });
+
+    hub1.server.stop().await;
+    hub2.server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconcile_returns_newer_account_when_global_versions_tie() {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let (dir_r, dir_p) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let id = AccountId::new("acct-a");
+    {
+        // The receiver led generation 2 and rotated acct-a up to (2,10); the peer only
+        // saw (2,5) before a partition, then promoted itself to generation 3.
+        let receiver = FileStore::open_or_init(dir_r.path(), "hub-r").unwrap();
+        let peer = FileStore::open_or_init(dir_p.path(), "hub-p").unwrap();
+        receiver.bump_generation().unwrap();
+        receiver.bump_generation().unwrap();
+        receiver.upsert_account(account("acct-a")).unwrap();
+        for n in 3..=5 {
+            receiver
+                .update_credentials(&id, oauth(&format!("at-{n}"), &format!("rt-{n}")))
+                .unwrap();
+        }
+        assert_eq!(
+            receiver.credentials_version(&id),
+            Some(CredentialVersion::new(2, 5))
+        );
+        peer.apply_replication_snapshot(
+            &crypto(),
+            &receiver
+                .export_replication_snapshot(&crypto(), "hub-r")
+                .unwrap(),
+        )
+        .unwrap();
+        for n in 6..=10 {
+            receiver
+                .update_credentials(&id, oauth(&format!("at-{n}"), &format!("rt-{n}")))
+                .unwrap();
+        }
+        assert_eq!(
+            peer.bump_generation().unwrap(),
+            CredentialVersion::new(3, 1)
+        );
+    }
+    let (lr, _, url_r) = ephemeral().await;
+    let (lp, _, url_p) = ephemeral().await;
+    let receiver = start_hub(
+        dir_r.path(),
+        cluster_config(
+            "hub-r",
+            ClusterRole::Standby,
+            2,
+            &url_r,
+            ("hub-p", &url_p, 1),
+        ),
+        &clock,
+        lr,
+    );
+    let peer = start_hub(
+        dir_p.path(),
+        cluster_config(
+            "hub-p",
+            ClusterRole::Primary,
+            1,
+            &url_p,
+            ("hub-r", &url_r, 2),
+        ),
+        &clock,
+        lp,
+    );
+    let (sr, sp) = (receiver.coord.store().clone(), peer.coord.store().clone());
+    assert_eq!(sp.cluster_version(), CredentialVersion::new(3, 1));
+
+    let report = peer.coord.reconcile_on_startup().await.unwrap();
+    assert_eq!(report.contacted, vec!["hub-r".to_string()]);
+    // The receiver kept (2,10) and sent it back although both now report (3,1).
+    assert_eq!(sr.cluster_version(), CredentialVersion::new(3, 1));
+    assert_eq!(
+        sr.credentials_version(&id),
+        Some(CredentialVersion::new(2, 10))
+    );
+    assert_eq!(refresh_token(&sr, &id), "rt-10");
+    assert_eq!(report.adopted, vec![id.clone()]);
+    assert_eq!(
+        sp.credentials_version(&id),
+        Some(CredentialVersion::new(2, 10))
+    );
+    assert_eq!(refresh_token(&sp, &id), "rt-10");
+    assert_eq!(peer.coord.role(), ClusterRole::Primary);
+
+    receiver.server.stop().await;
+    peer.server.stop().await;
+}
+
+// ----- planned step-down drains refreshes (finding 7) ------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn step_down_waits_for_in_flight_refresh_and_hands_over_its_token() {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let (dir1, dir2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (l1, _, url1) = ephemeral().await;
+    let (l2, _, url2) = ephemeral().await;
+    let hub1 = start_hub(
+        dir1.path(),
+        cluster_config("hub1", ClusterRole::Standby, 1, &url1, ("hub2", &url2, 2)),
+        &clock,
+        l1,
+    );
+    let hub2 = start_hub(
+        dir2.path(),
+        cluster_config("hub2", ClusterRole::Primary, 2, &url2, ("hub1", &url1, 1)),
+        &clock,
+        l2,
+    );
+    let id = AccountId::new("acct-a");
+    let (s1, s2) = (hub1.coord.store().clone(), hub2.coord.store().clone());
+    s2.upsert_account(account("acct-a")).unwrap();
+    s2.update_credentials(&id, oauth("at-a", "rt-a")).unwrap();
+    assert!(hub2.coord.last_peer_ack().is_none());
+    hub2.coord.push_snapshot_to_peers().await.unwrap();
+    hub2.coord.send_heartbeat().await;
+    assert_eq!(hub2.coord.last_peer_ack(), Some(t0()));
+    assert!(
+        hub2.coord
+            .primary_lease_visible(t0() + ChronoDuration::seconds(4))
+    );
+    assert!(
+        !hub2
+            .coord
+            .primary_lease_visible(t0() + ChronoDuration::seconds(5))
+    );
+    assert!(!hub1.coord.primary_lease_visible(t0()));
+
+    // A refresh is in flight on the Primary (e.g. waiting on the OAuth server).
+    assert!(hub1.coord.begin_credential_refresh().await.is_none());
+    let (acquired_tx, acquired_rx) = oneshot::channel();
+    let release = Arc::new(Notify::new());
+    let refresher = {
+        let coord = hub2.coord.clone();
+        let release = release.clone();
+        tokio::spawn(async move {
+            let guard = coord
+                .begin_credential_refresh()
+                .await
+                .expect("primary may refresh");
+            acquired_tx.send(()).unwrap();
+            release.notified().await;
+            let v = coord
+                .store()
+                .update_credentials(&AccountId::new("acct-a"), oauth("at-rotated", "rt-rotated"))
+                .unwrap();
+            drop(guard);
+            v
+        })
+    };
+    acquired_rx.await.unwrap();
+
+    let failback = {
+        let coord = hub1.coord.clone();
+        tokio::spawn(async move { coord.request_failback().await })
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !hub2.coord.is_stepping_down() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "step-down never started"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Draining: no new refresh may start, and the handoff waits for the running one.
+    assert!(!hub2.coord.can_refresh_credentials());
+    assert!(hub2.coord.begin_credential_refresh().await.is_none());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!failback.is_finished());
+    assert_eq!(hub2.coord.role(), ClusterRole::Primary);
+
+    release.notify_one();
+    let rotated = refresher.await.unwrap();
+    let version = failback.await.unwrap().unwrap();
+    assert_eq!(version.generation, rotated.generation + 1);
+    // The rotated token made it into the final handoff snapshot.
+    assert_eq!(refresh_token(&s1, &id), "rt-rotated");
+    assert_eq!(s1.credentials_version(&id), Some(rotated));
+    assert_eq!(hub1.coord.role(), ClusterRole::Primary);
+    assert_eq!(hub2.coord.role(), ClusterRole::Standby);
+    assert!(!hub2.coord.is_stepping_down());
+    assert!(hub2.coord.begin_credential_refresh().await.is_none());
+    assert!(hub1.coord.begin_credential_refresh().await.is_some());
+    assert!(hub1.coord.last_peer_ack().is_some());
+
+    hub1.server.stop().await;
+    hub2.server.stop().await;
+}
+
+// ----- redirects are never followed (finding 8) ------------------------------------
+
+/// Answers `path` with a `307` to `/elsewhere`, and records whether `/elsewhere` was hit.
+fn redirecting_server(path: &'static str, base: String, hit: Arc<AtomicBool>) -> Router {
+    Router::new()
+        .route(
+            path,
+            post(move || {
+                let base = base.clone();
+                async move {
+                    Response::builder()
+                        .status(StatusCode::TEMPORARY_REDIRECT)
+                        .header(header::LOCATION, format!("{base}/elsewhere"))
+                        .body(Body::empty())
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/elsewhere",
+            post(move || {
+                hit.store(true, Ordering::SeqCst);
+                async { "followed" }
+            }),
+        )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cluster_and_edge_clients_do_not_follow_redirects() {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let dir = tempfile::tempdir().unwrap();
+    let (lr, _, url_r) = ephemeral().await;
+    let peer_hit = Arc::new(AtomicBool::new(false));
+    let peer = serve(
+        lr,
+        redirecting_server(
+            crate::protocol::PATH_HEARTBEAT,
+            url_r.clone(),
+            peer_hit.clone(),
+        ),
+    );
+    let (lh, _, url_h) = ephemeral().await;
+    let hub = start_hub(
+        dir.path(),
+        cluster_config("hub1", ClusterRole::Primary, 1, &url_h, ("hub2", &url_r, 2)),
+        &clock,
+        lh,
+    );
+    let results = hub.coord.send_heartbeat().await;
+    assert!(
+        matches!(
+            results[0].result,
+            Err(ClusterError::PeerRejected { status: 307, .. })
+        ),
+        "{:?}",
+        results[0].result
+    );
+    assert!(!peer_hit.load(Ordering::SeqCst));
+
+    let (le, _, url_e) = ephemeral().await;
+    let edge_hit = Arc::new(AtomicBool::new(false));
+    let hub_e = serve(
+        le,
+        redirecting_server("/v1/messages", url_e.clone(), edge_hit.clone()),
+    );
+    let edge = EdgeForwarder::new(edge_config(vec![url_e.clone()])).unwrap();
+    let (resp, body) = forward_messages(&edge).await.unwrap();
+    assert_eq!(resp.status, StatusCode::TEMPORARY_REDIRECT);
+    assert!(!body.contains("followed"));
+    assert!(!edge_hit.load(Ordering::SeqCst));
+
+    hub.server.stop().await;
+    peer.stop().await;
+    hub_e.stop().await;
+}
+
+// ----- SSE streams incrementally through the edge (finding 9) ----------------------
+
+const EVENT_1: &str = "event: message_start\ndata: {\"n\":1}\n\n";
+const EVENT_2: &str = "event: message_stop\ndata: {\"n\":2}\n\n";
+
+/// Sends event 1, then holds the stream open until `release` fires before event 2.
+fn gated_sse_hub(release: Arc<Notify>) -> Router {
+    Router::new().route(
+        "/v1/messages",
+        post(move || {
+            let release = release.clone();
+            async move {
+                let first =
+                    futures_util::stream::once(async { Ok::<_, Infallible>(Bytes::from(EVENT_1)) });
+                let second = futures_util::stream::once(async move {
+                    release.notified().await;
+                    Ok::<_, Infallible>(Bytes::from(EVENT_2))
+                });
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(first.chain(second)))
+                    .unwrap()
+            }
+        }),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edge_delivers_each_sse_event_before_the_next_is_sent() {
+    let (dead, _, dead_url) = ephemeral().await;
+    drop(dead);
+    let release = Arc::new(Notify::new());
+    let (lg, _, url_g) = ephemeral().await;
+    let hub = serve(lg, gated_sse_hub(release.clone()));
+    // A short header timeout proves it doesn't cut off a body that outlives it.
+    let edge = EdgeForwarder::new(edge_config(vec![dead_url, url_g.clone()]))
+        .unwrap()
+        .with_header_timeout(Duration::from_millis(200));
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        edge.forward(
+            Method::POST,
+            "/v1/messages",
+            &HeaderMap::new(),
+            Bytes::new(),
+        ),
+    )
+    .await
+    .expect("response head should arrive before the stream ends")
+    .unwrap();
+    assert_eq!(resp.hub_url, url_g);
+    assert_eq!(resp.status, StatusCode::OK);
+    let mut body = resp.body;
+
+    // Event 1 reaches the client while the hub is still holding event 2 back.
+    let mut received = Vec::new();
+    while !received.ends_with(b"\n\n") {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await
+            .expect("event 1 should be forwarded before event 2 is released")
+            .expect("stream ended early")
+            .unwrap();
+        received.extend_from_slice(&chunk);
+    }
+    assert_eq!(String::from_utf8(received.clone()).unwrap(), EVENT_1);
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    release.notify_one();
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), body.next())
+        .await
+        .expect("event 2 should follow its release")
+    {
+        received.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(
+        String::from_utf8(received).unwrap(),
+        format!("{EVENT_1}{EVENT_2}")
+    );
+
+    hub.stop().await;
+}
+
+// ----- a connected but silent hub (finding 10) -------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edge_fails_over_from_a_hub_that_never_sends_headers() {
+    // Accepts connections and reads nothing back: TCP is up, HTTP never answers.
+    let (silent, _, silent_url) = ephemeral().await;
+    let holder = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((sock, _)) = silent.accept().await {
+            open.push(sock);
+        }
+    });
+    let (lb, _, url_b) = ephemeral().await;
+    let standby = serve(lb, sse_hub("hub-b"));
+    let edge = EdgeForwarder::new(edge_config(vec![silent_url.clone(), url_b.clone()])).unwrap();
+    assert_eq!(edge.header_timeout(), Duration::from_millis(1000));
+
+    let (resp, body) = tokio::time::timeout(Duration::from_secs(10), forward_messages(&edge))
+        .await
+        .expect("edge must not wait forever on a silent hub")
+        .unwrap();
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(resp.hub_url, url_b);
+    assert!(body.contains("\"hub\":\"hub-b\""));
+    let health = edge.hub_health();
+    assert!(!health[0].healthy);
+    assert!(
+        health[0]
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("no response headers")
+    );
+    assert!(health[1].healthy);
+
+    holder.abort();
+    standby.stop().await;
 }

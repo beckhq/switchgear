@@ -17,7 +17,9 @@ pub mod protocol;
 mod router;
 
 pub use clock::{Clock, ManualClock, SystemClock};
-pub use coordinator::{ClusterAction, ClusterCoordinator, PeerResult, ReconcileReport};
+pub use coordinator::{
+    ClusterAction, ClusterCoordinator, PeerResult, ReconcileReport, RefreshGuard,
+};
 pub use edge::{EdgeForwarder, ForwardBody, ForwardedResponse, HubHealth};
 pub use error::ClusterError;
 pub use protocol::CLUSTER_AUTH_HEADER;
