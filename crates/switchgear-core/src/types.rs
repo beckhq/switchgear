@@ -247,6 +247,138 @@ impl QuotaSnapshot {
     pub fn inferred_has_session_limit(&self) -> bool {
         self.session_5h.is_some()
     }
+
+    /// Merge an incoming quota observation into `self` without erasing known caps or
+    /// regressing newer readings on out-of-order concurrent responses.
+    ///
+    /// Returns `true` if `self` changed.
+    pub fn merge_observation(&mut self, incoming: QuotaSnapshot) -> bool {
+        // Reject strictly older observations (concurrent in-flight request finishing late).
+        if let (Some(existing_ts), Some(incoming_ts)) = (self.observed_at, incoming.observed_at)
+            && incoming_ts < existing_ts
+        {
+            return false;
+        }
+
+        let mut changed = false;
+
+        if incoming.observed_at.is_some() && incoming.observed_at != self.observed_at {
+            self.observed_at = incoming.observed_at;
+            changed = true;
+        }
+
+        if let Some(w) = incoming.session_5h
+            && merge_window(&mut self.session_5h, w, incoming.observed_at)
+        {
+            changed = true;
+        }
+        if let Some(w) = incoming.weekly_7d
+            && merge_window(&mut self.weekly_7d, w, incoming.observed_at)
+        {
+            changed = true;
+        }
+        for (bucket, w) in incoming.model_buckets {
+            match self.model_buckets.entry(bucket) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(w);
+                    changed = true;
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let mut opt = Some(slot.get().clone());
+                    if merge_window(&mut opt, w, incoming.observed_at)
+                        && let Some(updated) = opt
+                    {
+                        *slot.get_mut() = updated;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(overage) = incoming.overage
+            && self.overage.as_ref() != Some(&overage)
+        {
+            self.overage = Some(overage);
+            changed = true;
+        }
+        if let Some(claim) = incoming.representative_claim
+            && self.representative_claim.as_deref() != Some(claim.as_str())
+        {
+            self.representative_claim = Some(claim);
+            changed = true;
+        }
+        for (k, v) in incoming.raw_signals {
+            if self.raw_signals.get(&k) != Some(&v) {
+                self.raw_signals.insert(k, v);
+                changed = true;
+            }
+        }
+
+        changed
+    }
+}
+
+fn merge_window(
+    slot: &mut Option<WindowState>,
+    incoming: WindowState,
+    observed_at: Option<DateTime<Utc>>,
+) -> bool {
+    match slot {
+        None => {
+            *slot = Some(incoming);
+            true
+        }
+        Some(existing) => {
+            // If the incoming window has a newer reset timestamp, a window rollover occurred:
+            // always accept the fresh window.
+            let rolled_over = match (existing.reset_at, incoming.reset_at) {
+                (Some(old_r), Some(new_r)) => new_r > old_r,
+                _ => false,
+            };
+            let existing_expired = observed_at.is_some_and(|now| existing.has_reset(now));
+            if rolled_over || existing_expired {
+                if *existing != incoming {
+                    *existing = incoming;
+                    return true;
+                }
+                return false;
+            }
+            // Same window: reject an older reset timestamp; for same reset, never regress
+            // an exhausted status or lower utilization from a stale concurrent response.
+            if let (Some(old_r), Some(new_r)) = (existing.reset_at, incoming.reset_at)
+                && new_r < old_r
+            {
+                return false;
+            }
+            let mut updated = existing.clone();
+            if incoming.utilization > updated.utilization {
+                updated.utilization = incoming.utilization;
+            }
+            if incoming.status.is_exhausted()
+                || (!updated.status.is_exhausted() && incoming.status != WindowStatus::Unknown)
+            {
+                updated.status = incoming.status;
+            }
+            if updated.reset_at.is_none() {
+                updated.reset_at = incoming.reset_at;
+            }
+            if updated != *existing {
+                *existing = updated;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Canonical model-family matcher shared across providers and the scheduler so
+/// model-specific quota buckets (e.g. `opus`, `sonnet`, `haiku`, `fable`, `mythos`)
+/// always align.
+pub fn model_family(model: &str) -> Option<&'static str> {
+    let lower = model.to_ascii_lowercase();
+    ["opus", "sonnet", "haiku", "fable", "mythos"]
+        .into_iter()
+        .find(|family| lower.contains(family))
 }
 
 /// Runtime health & cooldown status for an account.
