@@ -1,0 +1,407 @@
+//! `switchgear service install|stop|status`: per-user LaunchAgent (macOS) or systemd user
+//! unit (Linux). Never uses sudo.
+
+use crate::util::{CliError, Result, err, home};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ServiceRole {
+    Hub,
+    Edge,
+}
+
+impl ServiceRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hub => "hub",
+            Self::Edge => "edge",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    MacOs,
+    Linux,
+}
+
+impl Platform {
+    pub fn current() -> Result<Self> {
+        match std::env::consts::OS {
+            "macos" => Ok(Self::MacOs),
+            "linux" => Ok(Self::Linux),
+            other => err(format!("service install is not supported on {other}")),
+        }
+    }
+}
+
+pub fn launchd_label(role: ServiceRole) -> String {
+    format!("dev.switchgear.{}", role.as_str())
+}
+
+pub fn systemd_unit_name(role: ServiceRole) -> String {
+    format!("switchgear-{}.service", role.as_str())
+}
+
+pub fn service_file(platform: Platform, role: ServiceRole) -> Result<PathBuf> {
+    let home = home()?;
+    Ok(match platform {
+        Platform::MacOs => home
+            .join("Library/LaunchAgents")
+            .join(format!("{}.plist", launchd_label(role))),
+        Platform::Linux => home
+            .join(".config/systemd/user")
+            .join(systemd_unit_name(role)),
+    })
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// LaunchAgent plist running `exe <role> --config <config>`, restarted if it exits.
+pub fn render_launchd_plist(
+    role: ServiceRole,
+    exe: &Path,
+    config: &Path,
+    log_dir: &Path,
+) -> String {
+    let label = launchd_label(role);
+    let args = [
+        exe.display().to_string(),
+        role.as_str().to_string(),
+        "--config".to_string(),
+        config.display().to_string(),
+    ];
+    let args_xml: String = args
+        .iter()
+        .map(|a| format!("    <string>{}</string>\n", xml_escape(a)))
+        .collect();
+    let log = log_dir.join(format!("{}.log", role.as_str()));
+    let log = xml_escape(&log.display().to_string());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+{args_xml}  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>{log}</string>
+  <key>StandardErrorPath</key>
+  <string>{log}</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// systemd quoting: wrap in double quotes, escaping `\`, `"`, and `%` (specifier).
+fn systemd_quote(s: &str) -> String {
+    let escaped = s
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    format!("\"{escaped}\"")
+}
+
+/// systemd user unit running `exe <role> --config <config>`.
+pub fn render_systemd_unit(role: ServiceRole, exe: &Path, config: &Path) -> String {
+    format!(
+        "[Unit]\n\
+         Description=switchgear {role} (LLM account router)\n\
+         Wants=network-online.target\n\
+         After=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={exe} {role} --config {config}\n\
+         Restart=on-failure\n\
+         RestartSec=3\n\
+         TimeoutStopSec=40\n\
+         NoNewPrivileges=true\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n",
+        role = role.as_str(),
+        exe = systemd_quote(&exe.display().to_string()),
+        config = systemd_quote(&config.display().to_string()),
+    )
+}
+
+fn uid() -> Result<String> {
+    let out = Command::new("id").arg("-u").output()?;
+    if !out.status.success() {
+        return err("`id -u` failed");
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn run(cmd: &str, args: &[&str]) -> Result<std::process::Output> {
+    Command::new(cmd)
+        .args(args)
+        .output()
+        .map_err(|e| CliError(format!("cannot run {cmd}: {e}")))
+}
+
+fn run_checked(cmd: &str, args: &[&str]) -> Result<()> {
+    let out = run(cmd, args)?;
+    if !out.status.success() {
+        return err(format!(
+            "`{cmd} {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// The commands `install` runs, for `--dry-run` and the real thing alike.
+pub fn install_commands(platform: Platform, role: ServiceRole, file: &Path) -> Vec<Vec<String>> {
+    match platform {
+        Platform::MacOs => {
+            let domain = "gui/$UID".to_string();
+            vec![
+                vec![
+                    "launchctl".into(),
+                    "bootout".into(),
+                    format!("{domain}/{}", launchd_label(role)),
+                ],
+                vec![
+                    "launchctl".into(),
+                    "bootstrap".into(),
+                    domain,
+                    file.display().to_string(),
+                ],
+            ]
+        }
+        Platform::Linux => vec![
+            vec!["systemctl".into(), "--user".into(), "daemon-reload".into()],
+            vec![
+                "systemctl".into(),
+                "--user".into(),
+                "enable".into(),
+                systemd_unit_name(role),
+            ],
+            vec![
+                "systemctl".into(),
+                "--user".into(),
+                "restart".into(),
+                systemd_unit_name(role),
+            ],
+        ],
+    }
+}
+
+pub fn install(role: ServiceRole, config: &Path, dry_run: bool) -> Result<()> {
+    let platform = Platform::current()?;
+    let exe = std::env::current_exe()?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let config = config.canonicalize().map_err(|_| {
+        CliError(format!(
+            "config {} not found; run `switchgear init` first",
+            config.display()
+        ))
+    })?;
+    let file = service_file(platform, role)?;
+    let body = match platform {
+        Platform::MacOs => {
+            let logs = home()?.join("Library/Logs/switchgear");
+            render_launchd_plist(role, &exe, &config, &logs)
+        }
+        Platform::Linux => render_systemd_unit(role, &exe, &config),
+    };
+    let commands = install_commands(platform, role, &file);
+    if dry_run {
+        println!("# would write {}", file.display());
+        print!("{body}");
+        for c in &commands {
+            println!("# would run: {}", c.join(" "));
+        }
+        return Ok(());
+    }
+
+    let unchanged = std::fs::read_to_string(&file).is_ok_and(|old| old == body);
+    if !unchanged {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = file.with_extension("tmp");
+        std::fs::write(&tmp, &body)?;
+        std::fs::rename(&tmp, &file)?;
+    }
+    match platform {
+        Platform::MacOs => {
+            std::fs::create_dir_all(home()?.join("Library/Logs/switchgear"))?;
+            let domain = format!("gui/{}", uid()?);
+            // Unload any previous instance; failure just means it was not loaded.
+            let _ = run(
+                "launchctl",
+                &["bootout", &format!("{domain}/{}", launchd_label(role))],
+            );
+            run_checked(
+                "launchctl",
+                &["bootstrap", &domain, &file.display().to_string()],
+            )?;
+        }
+        Platform::Linux => {
+            run_checked("systemctl", &["--user", "daemon-reload"])?;
+            let unit = systemd_unit_name(role);
+            run_checked("systemctl", &["--user", "enable", &unit])?;
+            // Restart (or start) so a changed unit or a new binary takes effect.
+            run_checked("systemctl", &["--user", "restart", &unit])?;
+            eprintln!(
+                "note: to keep it running while logged out, run `loginctl enable-linger $USER` once"
+            );
+        }
+    }
+    println!(
+        "{} service {} at {}",
+        role.as_str(),
+        if unchanged { "reloaded" } else { "installed" },
+        file.display()
+    );
+    Ok(())
+}
+
+pub fn stop(role: ServiceRole, dry_run: bool) -> Result<()> {
+    let platform = Platform::current()?;
+    match platform {
+        Platform::MacOs => {
+            let target = format!("gui/{}/{}", uid()?, launchd_label(role));
+            if dry_run {
+                println!("# would run: launchctl bootout {target}");
+                return Ok(());
+            }
+            let out = run("launchctl", &["bootout", &target])?;
+            if !out.status.success() {
+                println!("{} service was not running", role.as_str());
+                return Ok(());
+            }
+        }
+        Platform::Linux => {
+            let unit = systemd_unit_name(role);
+            if dry_run {
+                println!("# would run: systemctl --user stop {unit}");
+                return Ok(());
+            }
+            run_checked("systemctl", &["--user", "stop", &unit])?;
+        }
+    }
+    println!(
+        "{} service stopped (credentials untouched; `switchgear service install` starts it again)",
+        role.as_str()
+    );
+    Ok(())
+}
+
+/// `(installed, running)` for the role's service.
+pub fn status(role: ServiceRole) -> Result<(PathBuf, bool, bool)> {
+    let platform = Platform::current()?;
+    let file = service_file(platform, role)?;
+    let installed = file.exists();
+    let running = match platform {
+        Platform::MacOs => run(
+            "launchctl",
+            &["print", &format!("gui/{}/{}", uid()?, launchd_label(role))],
+        )
+        .is_ok_and(|o| o.status.success()),
+        Platform::Linux => run(
+            "systemctl",
+            &["--user", "is-active", "--quiet", &systemd_unit_name(role)],
+        )
+        .is_ok_and(|o| o.status.success()),
+    };
+    Ok((file, installed, running))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plist_is_well_formed_and_escaped() {
+        let plist = render_launchd_plist(
+            ServiceRole::Hub,
+            Path::new("/opt/switchgear/bin/switchgear"),
+            Path::new("/Users/test user/.config/switchgear/a&b.toml"),
+            Path::new("/Users/test user/Library/Logs/switchgear"),
+        );
+        assert!(plist.starts_with("<?xml"));
+        assert!(plist.contains("<string>dev.switchgear.hub</string>"));
+        assert!(plist.contains("<string>/opt/switchgear/bin/switchgear</string>"));
+        assert!(plist.contains("    <string>hub</string>\n    <string>--config</string>"));
+        assert!(plist.contains("a&amp;b.toml"));
+        assert!(!plist.contains("a&b"));
+        assert!(plist.contains("<key>KeepAlive</key>\n  <true/>"));
+        assert!(plist.contains("Logs/switchgear/hub.log"));
+        assert!(!plist.contains("sudo"));
+        assert_eq!(
+            plist.matches("<dict>").count(),
+            plist.matches("</dict>").count()
+        );
+        // Deterministic: rendering twice gives the same bytes (idempotent install).
+        assert_eq!(
+            plist,
+            render_launchd_plist(
+                ServiceRole::Hub,
+                Path::new("/opt/switchgear/bin/switchgear"),
+                Path::new("/Users/test user/.config/switchgear/a&b.toml"),
+                Path::new("/Users/test user/Library/Logs/switchgear"),
+            )
+        );
+    }
+
+    #[test]
+    fn systemd_unit_quotes_paths() {
+        let unit = render_systemd_unit(
+            ServiceRole::Edge,
+            Path::new("/home/test/.local/bin/switchgear"),
+            Path::new("/home/test/my config/100%.toml"),
+        );
+        assert!(unit.contains("Description=switchgear edge"));
+        assert!(unit.contains(
+            "ExecStart=\"/home/test/.local/bin/switchgear\" edge --config \"/home/test/my config/100%%.toml\""
+        ));
+        assert!(unit.contains("WantedBy=default.target"));
+        assert!(unit.contains("Restart=on-failure"));
+        assert!(!unit.contains("User="));
+        assert!(!unit.contains("sudo"));
+    }
+
+    #[test]
+    fn service_paths_and_commands() {
+        assert_eq!(launchd_label(ServiceRole::Edge), "dev.switchgear.edge");
+        assert_eq!(
+            systemd_unit_name(ServiceRole::Hub),
+            "switchgear-hub.service"
+        );
+        let mac = service_file(Platform::MacOs, ServiceRole::Hub).unwrap();
+        assert!(mac.ends_with("Library/LaunchAgents/dev.switchgear.hub.plist"));
+        let linux = service_file(Platform::Linux, ServiceRole::Edge).unwrap();
+        assert!(linux.ends_with(".config/systemd/user/switchgear-edge.service"));
+        let cmds = install_commands(Platform::Linux, ServiceRole::Hub, &linux);
+        assert!(
+            cmds.iter()
+                .all(|c| c[0] != "sudo" && c.contains(&"--user".to_string()))
+        );
+        let cmds = install_commands(Platform::MacOs, ServiceRole::Hub, &mac);
+        assert_eq!(cmds[1][1], "bootstrap");
+    }
+}

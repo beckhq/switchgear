@@ -1,4 +1,18 @@
-use clap::{Parser, Subcommand};
+//! `switchgear`: single-binary LLM account router and HA pool (hub + edge).
+
+mod client;
+mod daemon;
+mod doctor;
+mod ops;
+mod service;
+mod setup;
+mod util;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use switchgear_core::ClusterRole;
+use util::{Result, config_path, load_config, load_config_or_default};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -11,49 +25,548 @@ struct Cli {
     command: Commands,
 }
 
+/// `--config` shared by every command (`$SWITCHGEAR_CONFIG`, default
+/// `~/.config/switchgear/config.toml`).
+#[derive(Debug, Args, Clone)]
+struct ConfigArg {
+    #[arg(long, env = "SWITCHGEAR_CONFIG", global = true)]
+    config: Option<PathBuf>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Print pool health and configuration diagnostics
+    /// Create or update this machine's config and state directory
+    Init {
+        #[arg(long, value_enum)]
+        role: setup::InitRole,
+        /// Standby: the primary hub's URL
+        #[arg(long)]
+        primary_url: Option<String>,
+        /// Standby: the primary's node id (default: first label of --primary-url's host)
+        #[arg(long)]
+        primary_id: Option<String>,
+        /// URL peers use to reach this hub (e.g. its Tailscale Serve URL)
+        #[arg(long)]
+        advertise_url: Option<String>,
+        /// Edge: a hub URL (repeat, in priority order)
+        #[arg(long = "hub")]
+        hubs: Vec<String>,
+        /// Standby: read the cluster PSK from stdin
+        #[arg(long)]
+        psk_stdin: bool,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// This node's id (default: short hostname)
+        #[arg(long)]
+        node_id: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[command(flatten)]
+        cfg: ConfigArg,
+    },
+    /// Run a hub (holds accounts; routes and proxies requests)
+    Hub {
+        #[command(flatten)]
+        cfg: ConfigArg,
+    },
+    /// Run an edge, or manage its key (`edge set-key --stdin`)
+    Edge {
+        #[command(subcommand)]
+        action: Option<EdgeAction>,
+        #[command(flatten)]
+        cfg: ConfigArg,
+    },
+    /// Sign in a provider account
+    Login {
+        #[command(subcommand)]
+        provider: LoginProvider,
+    },
+    /// Live pool status, quotas, and cluster role
+    Status {
+        #[arg(long)]
+        json: bool,
+        /// Hub base URL (default: the local daemon); key from $SWITCHGEAR_MANAGEMENT_KEY
+        #[arg(long)]
+        url: Option<String>,
+        #[command(flatten)]
+        cfg: ConfigArg,
+    },
+    /// Preflight checks: config, permissions, daemon, Tailscale, accounts, overage guard
     Doctor {
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        cfg: ConfigArg,
     },
-    /// Print live pool status, quotas, and cluster role
+    /// Inspect and steer routing
+    Route {
+        #[command(subcommand)]
+        action: RouteAction,
+        #[command(flatten)]
+        cfg: ConfigArg,
+    },
+    /// Client access keys
+    Keys {
+        #[command(subcommand)]
+        action: KeysAction,
+        #[command(flatten)]
+        cfg: ConfigArg,
+    },
+    /// Primary/Standby cluster
+    Peer {
+        #[command(subcommand)]
+        action: PeerAction,
+        #[command(flatten)]
+        cfg: ConfigArg,
+    },
+    /// Per-user background service (LaunchAgent / systemd --user); never uses sudo
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+        #[command(flatten)]
+        cfg: ConfigArg,
+    },
+    /// The bundled agent skill
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum EdgeAction {
+    /// Store this edge's client key, read from stdin
+    SetKey {
+        #[arg(long, required = true)]
+        stdin: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LoginProvider {
+    /// Claude subscription (OAuth) or API-key account
+    Claude {
+        /// Print the sign-in URL instead of opening a browser
+        #[arg(long)]
+        no_browser: bool,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        email: Option<String>,
+        /// Relative plan size (e.g. 6.5 vs 20)
+        #[arg(long)]
+        capacity: Option<f64>,
+        /// Add an API-key account, key read from stdin
+        #[arg(long)]
+        api_key_stdin: bool,
+        #[command(flatten)]
+        cfg: ConfigArg,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PolicyArg {
+    DrainExpiring,
+    PacedBalance,
+    FillFirst,
+}
+
+impl PolicyArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::DrainExpiring => "drain-expiring",
+            Self::PacedBalance => "paced-balance",
+            Self::FillFirst => "fill-first",
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum RouteAction {
+    /// Explain how a request for MODEL would be routed right now
+    Explain {
+        #[arg(long)]
+        model: String,
+        #[arg(long, default_value = "anthropic")]
+        provider: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Switch the routing policy live
+    Policy {
+        #[arg(value_enum)]
+        policy: PolicyArg,
+    },
+    /// Prefer an account for a while
+    Pin {
+        account_id: String,
+        /// e.g. 6h, 30m, 1d
+        #[arg(long = "for")]
+        duration: String,
+    },
+    /// Take an account out of rotation for a while
+    Pause {
+        account_id: String,
+        #[arg(long = "for")]
+        duration: String,
+    },
+    /// Remove a pin or pause
+    Clear { account_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum KeysAction {
+    /// Mint (or rotate) a client key; prints only the key, for piping
+    Mint { name: String },
+    /// List client key names (never values)
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke a client key
+    Revoke { name: String },
+    /// Print the management key for the web console (pipe only, e.g. `| pbcopy`)
+    Management,
+}
+
+#[derive(Debug, Subcommand)]
+enum PeerAction {
+    /// Make this hub the cluster primary and create the cluster PSK
+    Init {
+        /// URL peers and edges use to reach this hub
+        #[arg(long)]
+        primary_url: Option<String>,
+        /// A standby as <id>=<url> (repeatable)
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+    },
+    /// Write the cluster PSK to stdout for piping to a standby (refuses a terminal)
+    ExportPsk,
+    /// Cluster roles, versions, and sync lag
     Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Planned failback: run on the standby that should become primary
+    Failback,
+}
+
+#[derive(Debug, Subcommand)]
+enum ServiceAction {
+    Install {
+        #[arg(long, value_enum)]
+        role: Option<service::ServiceRole>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Stop {
+        #[arg(long, value_enum)]
+        role: Option<service::ServiceRole>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Status {
+        #[arg(long, value_enum)]
+        role: Option<service::ServiceRole>,
         #[arg(long)]
         json: bool,
     },
 }
 
-#[tokio::main]
-async fn main() {
-    let cli = Cli::parse();
+#[derive(Debug, Subcommand)]
+enum SkillAction {
+    /// Install SKILL.md (default: ~/.claude/skills/switchgear/SKILL.md)
+    Install {
+        #[arg(long)]
+        dest: Option<PathBuf>,
+    },
+}
+
+fn service_role(
+    explicit: Option<service::ServiceRole>,
+    cfg: &std::path::Path,
+) -> service::ServiceRole {
+    explicit.unwrap_or_else(|| match load_config_or_default(cfg) {
+        Ok(c) if c.cluster.role == ClusterRole::Edge => service::ServiceRole::Edge,
+        _ => service::ServiceRole::Hub,
+    })
+}
+
+async fn dispatch(cli: Cli) -> Result<ExitCode> {
     match cli.command {
-        Commands::Doctor { json } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "bootstrap",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    })
-                );
-            } else {
-                println!("switchgear {} (bootstrap)", env!("CARGO_PKG_VERSION"));
+        Commands::Init {
+            role,
+            primary_url,
+            primary_id,
+            advertise_url,
+            hubs,
+            psk_stdin,
+            state_dir,
+            node_id,
+            host,
+            port,
+            cfg,
+        } => {
+            let path = config_path(cfg.config.as_deref())?;
+            setup::init(
+                &path,
+                setup::InitArgs {
+                    role,
+                    primary_url,
+                    primary_id,
+                    advertise_url,
+                    hubs,
+                    psk_stdin,
+                    state_dir,
+                    node_id,
+                    host,
+                    port,
+                },
+            )
+            .await?;
+        }
+        Commands::Hub { cfg } => {
+            let path = config_path(cfg.config.as_deref())?;
+            let config = load_config(&path)?;
+            daemon::run_hub(&path, config).await?;
+        }
+        Commands::Edge { action, cfg } => {
+            let path = config_path(cfg.config.as_deref())?;
+            match action {
+                Some(EdgeAction::SetKey { .. }) => setup::edge_set_key(&path)?,
+                None => daemon::run_edge(load_config(&path)?).await?,
             }
         }
-        Commands::Status { json } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "bootstrap",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    })
-                );
-            } else {
-                println!("switchgear {} (bootstrap)", env!("CARGO_PKG_VERSION"));
+        Commands::Login {
+            provider:
+                LoginProvider::Claude {
+                    no_browser,
+                    label,
+                    email,
+                    capacity,
+                    api_key_stdin,
+                    cfg,
+                },
+        } => {
+            let path = config_path(cfg.config.as_deref())?;
+            ops::login_claude(
+                &path,
+                ops::LoginArgs {
+                    no_browser,
+                    label,
+                    email,
+                    capacity,
+                    api_key_stdin,
+                },
+            )
+            .await?;
+        }
+        Commands::Status { json, url, cfg } => {
+            let path = config_path(cfg.config.as_deref())?;
+            ops::status(&path, json, url.as_deref()).await?;
+        }
+        Commands::Doctor { json, cfg } => {
+            let path = config_path(cfg.config.as_deref())?;
+            if !doctor::doctor(&path, json).await? {
+                return Ok(ExitCode::from(1));
             }
         }
+        Commands::Route { action, cfg } => {
+            let path = config_path(cfg.config.as_deref())?;
+            match action {
+                RouteAction::Explain {
+                    model,
+                    provider,
+                    json,
+                } => ops::route_explain(&path, &model, &provider, json).await?,
+                RouteAction::Policy { policy } => ops::route_policy(&path, policy.as_str()).await?,
+                RouteAction::Pin {
+                    account_id,
+                    duration,
+                } => ops::route_override(&path, &account_id, "pin", &duration).await?,
+                RouteAction::Pause {
+                    account_id,
+                    duration,
+                } => ops::route_override(&path, &account_id, "pause", &duration).await?,
+                RouteAction::Clear { account_id } => ops::route_clear(&path, &account_id).await?,
+            }
+        }
+        Commands::Keys { action, cfg } => {
+            let path = config_path(cfg.config.as_deref())?;
+            match action {
+                KeysAction::Mint { name } => ops::keys_mint(&path, &name).await?,
+                KeysAction::List { json } => ops::keys_list(&path, json).await?,
+                KeysAction::Revoke { name } => ops::keys_revoke(&path, &name).await?,
+                KeysAction::Management => ops::keys_management(&path)?,
+            }
+        }
+        Commands::Peer { action, cfg } => {
+            let path = config_path(cfg.config.as_deref())?;
+            match action {
+                PeerAction::Init { primary_url, peers } => {
+                    setup::peer_init(&path, primary_url, peers).await?
+                }
+                PeerAction::ExportPsk => setup::export_psk(&path)?,
+                PeerAction::Status { json } => ops::peer_status(&path, json).await?,
+                PeerAction::Failback => ops::peer_failback(&path).await?,
+            }
+        }
+        Commands::Service { action, cfg } => {
+            let path = config_path(cfg.config.as_deref())?;
+            match action {
+                ServiceAction::Install { role, dry_run } => {
+                    service::install(service_role(role, &path), &path, dry_run)?
+                }
+                ServiceAction::Stop { role, dry_run } => {
+                    service::stop(service_role(role, &path), dry_run)?
+                }
+                ServiceAction::Status { role, json } => {
+                    let role = service_role(role, &path);
+                    let (file, installed, running) = service::status(role)?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "role": role.as_str(),
+                                "file": file.display().to_string(),
+                                "installed": installed,
+                                "running": running,
+                            })
+                        );
+                    } else {
+                        println!(
+                            "{} service: {}, {} ({})",
+                            role.as_str(),
+                            if installed {
+                                "installed"
+                            } else {
+                                "not installed"
+                            },
+                            if running { "running" } else { "not running" },
+                            file.display()
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Skill {
+            action: SkillAction::Install { dest },
+        } => {
+            setup::skill_install(dest)?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match dispatch(cli).await {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_documented_commands() {
+        for args in [
+            vec!["switchgear", "init", "--role", "hub"],
+            vec![
+                "switchgear",
+                "init",
+                "--role",
+                "standby",
+                "--primary-url",
+                "https://hub.example.test:8317",
+                "--psk-stdin",
+            ],
+            vec![
+                "switchgear",
+                "init",
+                "--role",
+                "edge",
+                "--hub",
+                "https://a.example.test",
+                "--hub",
+                "https://b.example.test",
+            ],
+            vec!["switchgear", "hub", "--config", "/tmp/c.toml"],
+            vec!["switchgear", "edge"],
+            vec!["switchgear", "edge", "set-key", "--stdin"],
+            vec![
+                "switchgear",
+                "login",
+                "claude",
+                "--no-browser",
+                "--label",
+                "acct-a",
+                "--capacity",
+                "6.5",
+            ],
+            vec![
+                "switchgear",
+                "login",
+                "claude",
+                "--api-key-stdin",
+                "--label",
+                "k",
+            ],
+            vec!["switchgear", "status", "--json"],
+            vec!["switchgear", "doctor", "--json"],
+            vec![
+                "switchgear",
+                "route",
+                "explain",
+                "--model",
+                "claude-opus-5-5",
+                "--json",
+            ],
+            vec!["switchgear", "route", "policy", "drain-expiring"],
+            vec!["switchgear", "route", "pin", "acct-a", "--for", "6h"],
+            vec!["switchgear", "route", "pause", "acct-b", "--for", "12h"],
+            vec!["switchgear", "route", "clear", "acct-a"],
+            vec!["switchgear", "keys", "mint", "laptop"],
+            vec!["switchgear", "keys", "list"],
+            vec![
+                "switchgear",
+                "peer",
+                "init",
+                "--primary-url",
+                "https://h.example.test:8317",
+            ],
+            vec!["switchgear", "peer", "export-psk"],
+            vec!["switchgear", "peer", "status", "--json"],
+            vec!["switchgear", "peer", "failback"],
+            vec![
+                "switchgear",
+                "service",
+                "install",
+                "--role",
+                "hub",
+                "--dry-run",
+            ],
+            vec!["switchgear", "service", "stop"],
+            vec!["switchgear", "service", "status", "--role", "edge"],
+            vec!["switchgear", "skill", "install", "--dest", "/tmp/x"],
+        ] {
+            Cli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        }
+        assert!(Cli::try_parse_from(["switchgear", "route", "policy", "random"]).is_err());
+        assert!(Cli::try_parse_from(["switchgear", "edge", "set-key"]).is_err());
     }
 }
