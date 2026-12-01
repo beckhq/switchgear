@@ -168,6 +168,24 @@ fn drain_expiring_falls_back_to_behind_pace_rate_with_5h_damping() {
 }
 
 #[test]
+fn bottleneck_boost_matches_its_documented_range() {
+    // Base alone (little weekly quota left): 1.0 at 48h up to 4.0 at 0h.
+    let (b0, w0) = bottleneck_boost(true, 0.0, 0.01, 1.0);
+    assert_eq!(w0, Some(0.0));
+    // At 0h no windows remain, so any quota left doubles the base: 4.0 * 2.0.
+    assert!(approx(b0, 8.0), "{b0}");
+    let (b1, _) = bottleneck_boost(true, 1.0, 0.01, 1.0);
+    assert!(approx(b1, 3.9375), "{b1}");
+    // Upper bound over the whole domain is 8.0; lower bound is 1.0.
+    for h in 0..=48 {
+        for wr in [0.0, 0.05, 0.3, 0.7, 1.0] {
+            let (b, _) = bottleneck_boost(true, f64::from(h), wr, 1.0);
+            assert!((1.0..=8.0).contains(&b), "boost {b} at {h}h, {wr} left");
+        }
+    }
+}
+
+#[test]
 fn bottleneck_boost_rises_toward_the_deadline() {
     // Outside the horizon or without a session cap: no boost.
     assert_eq!(bottleneck_boost(true, 49.0, 0.5, 1.0), (1.0, None));

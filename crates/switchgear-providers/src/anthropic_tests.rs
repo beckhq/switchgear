@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use switchgear_core::{
     AccountCredentials, OAuthTokens, ProviderAdapter, ProviderError, ProxyBodyStream, ProxyRequest,
-    SecretString, WindowStatus,
+    QuotaSnapshot, SecretString, WindowState, WindowStatus,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -244,6 +244,132 @@ fn no_ratelimit_headers_means_no_snapshot_and_api_key_headers_are_kept_raw() {
     assert_eq!(
         q.raw_signals["Anthropic-Ratelimit-Input-Tokens-Remaining"],
         "39000"
+    );
+}
+
+/// An account already known to be weekly-exhausted, with an exhausted opus bucket.
+fn exhausted_weekly_snapshot(observed: DateTime<Utc>) -> QuotaSnapshot {
+    let weekly = WindowState {
+        utilization: 1.0,
+        reset_at: ts(1_764_864_000),
+        status: WindowStatus::Rejected,
+        window_secs: WEEKLY_WINDOW_SECS,
+    };
+    QuotaSnapshot {
+        observed_at: Some(observed),
+        weekly_7d: Some(weekly.clone()),
+        model_buckets: [("opus".to_string(), weekly)].into_iter().collect(),
+        ..QuotaSnapshot::default()
+    }
+}
+
+#[test]
+fn five_hour_only_headers_leave_weekly_and_buckets_absent_and_merge_keeps_caps() {
+    let earlier = Utc.with_ymd_and_hms(2026, 11, 30, 11, 0, 0).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+    let headers = header_map(&[
+        ("Anthropic-Ratelimit-Unified-5h-Status", "allowed"),
+        ("Anthropic-Ratelimit-Unified-5h-Reset", "1764514800"),
+        ("Anthropic-Ratelimit-Unified-5h-Utilization", "0.12"),
+    ]);
+    let q = parse_quota_headers_at(&headers, Some("claude-opus-5-5"), now).unwrap();
+    assert_eq!(q.observed_at, Some(now));
+    assert!(q.session_5h.is_some());
+    assert!(q.weekly_7d.is_none(), "no 7d headers, no 7d window");
+    assert!(q.model_buckets.is_empty(), "no bucket headers, no buckets");
+    assert!(q.overage.is_none());
+
+    let mut merged = exhausted_weekly_snapshot(earlier);
+    assert!(merged.merge_observation(q));
+    assert_eq!(merged.observed_at, Some(now));
+    let weekly = merged.weekly_7d.as_ref().unwrap();
+    assert_eq!(weekly.status, WindowStatus::Rejected);
+    assert!((weekly.utilization - 1.0).abs() < 1e-9);
+    assert_eq!(merged.model_buckets["opus"].status, WindowStatus::Rejected);
+    assert!((merged.session_5h.as_ref().unwrap().utilization - 0.12).abs() < 1e-9);
+}
+
+#[test]
+fn unparseable_or_reset_only_window_headers_synthesize_no_window() {
+    let now = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+    let headers = header_map(&[
+        ("Anthropic-Ratelimit-Unified-5h-Utilization", "not-a-number"),
+        ("Anthropic-Ratelimit-Unified-7d-Reset", "1764864000"),
+        ("Anthropic-Ratelimit-Unified-7d-Opus-Utilization", "NaN"),
+        (
+            "Anthropic-Ratelimit-Unified-Representative-Claim",
+            "five_hour",
+        ),
+    ]);
+    let q = parse_quota_headers_at(&headers, Some("claude-opus-5-5"), now).unwrap();
+    // A phantom 0.0 session window would flip the inferred 5h cap on.
+    assert!(q.session_5h.is_none());
+    assert!(!q.inferred_has_session_limit());
+    assert!(q.weekly_7d.is_none());
+    assert!(q.model_buckets.is_empty());
+    // The raw headers are still kept for dashboards.
+    assert_eq!(q.raw_signals.len(), 4);
+
+    // Merging into a snapshot with no windows adds none.
+    let mut fresh = QuotaSnapshot::default();
+    fresh.merge_observation(q);
+    assert!(fresh.session_5h.is_none() && fresh.weekly_7d.is_none());
+    assert!(fresh.model_buckets.is_empty());
+}
+
+#[test]
+fn oauth_usage_keeps_observed_at_and_absent_buckets() {
+    let earlier = Utc.with_ymd_and_hms(2026, 11, 30, 11, 0, 0).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+    let usage = json!({
+        "five_hour": {"utilization": 20.0, "resets_at": "2026-11-30T15:00:00Z"},
+        "seven_day_sonnet": {"utilization": 10.0, "resets_at": "2026-12-04T16:00:00Z"},
+        "seven_day_opus": null,
+        "seven_day_mythos": {"utilization": null},
+    });
+    let q = crate::parse_oauth_usage(&usage, now);
+    assert_eq!(q.observed_at, Some(now));
+    assert!(q.weekly_7d.is_none());
+    assert_eq!(q.model_buckets.keys().collect::<Vec<_>>(), ["sonnet"]);
+
+    let mut merged = exhausted_weekly_snapshot(earlier);
+    merged.merge_observation(q);
+    assert_eq!(merged.observed_at, Some(now));
+    assert_eq!(
+        merged.weekly_7d.as_ref().unwrap().status,
+        WindowStatus::Rejected
+    );
+    assert_eq!(merged.model_buckets["opus"].status, WindowStatus::Rejected);
+    assert!((merged.model_buckets["sonnet"].utilization - 0.10).abs() < 1e-9);
+}
+
+#[test]
+fn providers_and_core_agree_on_model_families() {
+    for model in [
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-fable-5-2",
+        "claude-mythos-1",
+        "gpt-x",
+    ] {
+        assert_eq!(
+            crate::model_family(model),
+            switchgear_core::model_family(model)
+        );
+    }
+    assert_eq!(crate::model_family("claude-mythos-1"), Some("mythos"));
+
+    // A mythos bucket header is aliased under the requested mythos model id.
+    let now = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+    let headers = header_map(&[
+        ("Anthropic-Ratelimit-Unified-7d-Mythos-Status", "rejected"),
+        ("Anthropic-Ratelimit-Unified-7d-Mythos-Utilization", "1.0"),
+    ]);
+    let q = parse_quota_headers_at(&headers, Some("claude-mythos-1"), now).unwrap();
+    assert_eq!(
+        q.model_buckets["claude-mythos-1"],
+        q.model_buckets["mythos"]
     );
 }
 

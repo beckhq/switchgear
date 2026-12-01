@@ -265,3 +265,29 @@ fn no_eligible_account_yields_none_and_explains_why() {
     assert!(sched.select(&[], &request(), t0()).is_none());
     assert!(sched.recent_events().is_empty());
 }
+
+#[test]
+fn exhausted_mythos_bucket_excludes_mythos_requests() {
+    assert_eq!(model_family("claude-mythos-1"), Some("mythos"));
+    assert!(bucket_matches("mythos", "claude-mythos-1"));
+    assert!(bucket_matches("seven_day_mythos", "claude-mythos-1"));
+    assert!(!bucket_matches("mythos", "claude-opus-4-5"));
+
+    let sched = Scheduler::new(RoutingConfig::default());
+    let accounts = vec![
+        account("acct-a")
+            .weekly(0.3, 50.0)
+            .bucket("mythos", 1.0, 50.0)
+            .build(),
+    ];
+    let mut mythos = request();
+    mythos.model = "claude-mythos-1".to_string();
+    assert_eq!(
+        reason_for(&sched, &accounts, &mythos, "acct-a"),
+        Some(ExclusionReason::ModelBucketCapReached)
+    );
+    let mut sched = sched;
+    assert!(sched.select(&accounts, &mythos, t0()).is_none());
+    // Other families aren't limited by the mythos bucket.
+    assert_eq!(reason_for(&sched, &accounts, &request(), "acct-a"), None);
+}

@@ -493,17 +493,23 @@ struct WindowParts {
 }
 
 impl WindowParts {
-    fn into_window(self, window_secs: u64) -> WindowState {
+    /// The observed window, or `None` when neither a usable utilization nor a status was
+    /// parsed (absent, or only unparseable or reset-only headers). A synthesized `0.0`
+    /// window would otherwise read as a fresh cap, e.g. flip `inferred_has_session_limit`.
+    fn into_window(self, window_secs: u64) -> Option<WindowState> {
+        if self.utilization.is_none() && self.status.is_none() {
+            return None;
+        }
         let status = self.status.unwrap_or(WindowStatus::Unknown);
         let utilization = self
             .utilization
             .unwrap_or(if status.is_exhausted() { 1.0 } else { 0.0 });
-        WindowState {
+        Some(WindowState {
             utilization,
             reset_at: self.reset_at,
             status,
             window_secs,
-        }
+        })
     }
 }
 
@@ -572,10 +578,10 @@ pub fn parse_quota_headers_at(
 
     let session_5h = windows
         .remove("5h")
-        .map(|w| w.into_window(SESSION_WINDOW_SECS));
+        .and_then(|w| w.into_window(SESSION_WINDOW_SECS));
     let weekly_7d = windows
         .remove("7d")
-        .map(|w| w.into_window(WEEKLY_WINDOW_SECS));
+        .and_then(|w| w.into_window(WEEKLY_WINDOW_SECS));
 
     let overage_parts = windows.remove("overage");
     let overage = if overage_parts.is_some() || overage_disabled_reason.is_some() {
@@ -595,8 +601,10 @@ pub fn parse_quota_headers_at(
         let family = window
             .strip_prefix("7d-")
             .or_else(|| window.strip_prefix("7d_"));
-        if let Some(family) = family.filter(|f| !f.is_empty()) {
-            model_buckets.insert(family.to_string(), parts.into_window(WEEKLY_WINDOW_SECS));
+        if let Some(family) = family.filter(|f| !f.is_empty())
+            && let Some(window) = parts.into_window(WEEKLY_WINDOW_SECS)
+        {
+            model_buckets.insert(family.to_string(), window);
         }
     }
     alias_model_bucket(&mut model_buckets, model);
@@ -629,12 +637,10 @@ fn alias_model_bucket(buckets: &mut BTreeMap<String, WindowState>, model: Option
 }
 
 /// The model family (`opus`, `sonnet`, `haiku`, `fable`, `mythos`) a model id belongs to.
-pub fn model_family(model: &str) -> Option<&'static str> {
-    let model = model.to_ascii_lowercase();
-    ["opus", "sonnet", "haiku", "fable", "mythos"]
-        .into_iter()
-        .find(|family| model.contains(family))
-}
+///
+/// Re-exported from `switchgear_core` so the buckets recorded here match the ones the
+/// scheduler checks.
+pub use switchgear_core::model_family;
 
 /// Unix seconds (integer or fractional), or RFC 3339.
 fn parse_reset(value: &str) -> Option<DateTime<Utc>> {

@@ -71,17 +71,25 @@ Pick the simplest topology that fits the user's machines:
 
 Only the active Primary refreshes rotating OAuth tokens and pushes AEAD-encrypted, generation-fenced snapshots to Standby peers.
 
-1. On the **Primary**, initialize cluster mode (if not already) and emit a one-time pairing bundle over SSH stdin — never print it to the terminal:
+1. On the **Primary**, initialize cluster mode with the Standby peer registered, reload the hub service, and pipe the cluster PSK to the Standby over SSH stdin — never print the PSK to the terminal:
    ```bash
-   switchgear peer init --primary-url "https://<primary-host>.<tailnet>.ts.net:8317"
-   switchgear peer export-psk | ssh <standby-host> 'switchgear init --role standby --primary-url "https://<primary-host>.<tailnet>.ts.net:8317" --psk-stdin'
+   switchgear peer init \
+     --primary-url "https://<primary-host>.<tailnet>.ts.net:8317" \
+     --peer "<standby-host>=https://<standby-host>.<tailnet>.ts.net:8317"
+   switchgear service install --role hub
+   switchgear peer export-psk | ssh <standby-host> \
+     'switchgear init --role standby --node-id <standby-host> \
+       --primary-id <primary-host> \
+       --primary-url "https://<primary-host>.<tailnet>.ts.net:8317" \
+       --advertise-url "https://<standby-host>.<tailnet>.ts.net:8317" \
+       --psk-stdin'
    ```
 2. On the **Standby**, install the hub service and expose via Tailscale Serve:
    ```bash
    switchgear service install --role hub
    tailscale serve --bg --https=8317 http://127.0.0.1:8317
    ```
-3. Verify encrypted sync and matching generation counters:
+3. Verify bidirectional encrypted sync and matching generation counters:
    ```bash
    switchgear peer status --json
    ```

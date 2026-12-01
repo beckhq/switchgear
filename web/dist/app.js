@@ -59,7 +59,54 @@ const state = {
   authPrompted: false,
   explainedOnce: false,
   busy: new Set(),
+  mutations: 0, // in-flight mutations; periodic polls wait for them
 };
+
+// ---------------------------------------------------------------- request ordering
+//
+// Every refresh cycle takes a number from the monotonic `requestGen` and records it as its
+// kind's current generation; starting a newer cycle (or a mutation) aborts the old one and
+// supersedes its generation. `authEpoch` changes whenever the management key is set or
+// cleared. A response is applied only while both still match, so a slow poll that started
+// before a toggle/pin/pause can't overwrite its result, and an old key's 401 can't reopen
+// the key prompt after a newer key worked.
+
+let requestGen = 0;
+let authEpoch = 0;
+const currentGen = { core: 0, events: 0, explain: 0 };
+const inflight = { core: null, events: null, explain: null };
+
+function beginCycle(kind) {
+  inflight[kind]?.abort();
+  const controller = new AbortController();
+  inflight[kind] = controller;
+  const gen = ++requestGen;
+  currentGen[kind] = gen;
+  const epoch = authEpoch;
+  return {
+    opts: { signal: controller.signal, epoch },
+    isCurrent: () => currentGen[kind] === gen && epoch === authEpoch && !controller.signal.aborted,
+    done: () => {
+      if (inflight[kind] === controller) inflight[kind] = null;
+    },
+  };
+}
+
+/** Aborts and supersedes any in-flight cycle of `kind` without starting a new one. */
+function invalidate(kind) {
+  inflight[kind]?.abort();
+  inflight[kind] = null;
+  currentGen[kind] = ++requestGen;
+}
+
+function setKey(value) {
+  state.key = value;
+  storageSet(KEY_STORE, value);
+  authEpoch += 1;
+  state.authPrompted = false;
+  for (const kind of Object.keys(inflight)) invalidate(kind);
+  updateKeyButton();
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -142,17 +189,30 @@ function signed(fraction) {
 // ---------------------------------------------------------------- API
 
 class ApiError extends Error {
-  constructor(status, message) {
+  constructor(status, message, { aborted = false, stale = false } = {}) {
     super(message);
     this.status = status;
+    this.aborted = aborted; // cancelled by a newer cycle: never shown
+    this.stale = stale; // sent under a key that has since changed: never shown
+  }
+  get quiet() {
+    return this.aborted || this.stale;
   }
 }
 
-async function api(method, path, body) {
+const isAbort = (err, signal) => err?.name === "AbortError" || Boolean(signal?.aborted);
+
+/**
+ * Calls the hub. `epoch` is the `authEpoch` the request belongs to (the current one by
+ * default): once the key changes, its connection and auth outcomes no longer touch the UI.
+ */
+async function api(method, path, body, { signal, epoch = authEpoch } = {}) {
   const headers = { Accept: "application/json" };
   if (state.key) headers.Authorization = `Bearer ${state.key}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
+  const fresh = () => epoch === authEpoch && !signal?.aborted;
   let res;
+  let text;
   try {
     res = await fetch(`${API}${path}`, {
       method,
@@ -160,18 +220,22 @@ async function api(method, path, body) {
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: "no-store",
       credentials: "same-origin",
+      signal,
     });
-  } catch {
+    text = res.status === 401 ? "" : await res.text();
+  } catch (err) {
+    if (isAbort(err, signal)) throw new ApiError(0, "Request cancelled", { aborted: true });
+    if (!fresh()) throw new ApiError(0, "Hub unreachable", { stale: true });
     setConn("offline");
     throw new ApiError(0, "Hub unreachable");
   }
   if (res.status === 401) {
+    if (!fresh()) throw new ApiError(401, "Management key required", { stale: true });
     setConn("auth");
     requestKey(state.key ? "The hub rejected that key." : "This hub needs its management key.");
     throw new ApiError(401, "Management key required");
   }
-  setConn("online");
-  const text = await res.text();
+  if (fresh()) setConn("online");
   let data = null;
   if (text) {
     try {
@@ -249,9 +313,7 @@ function wireKeyDialog() {
   $("key-button").addEventListener("click", () => openKeyDialog());
   $("key-cancel").addEventListener("click", () => dialog.close());
   $("key-clear").addEventListener("click", () => {
-    state.key = "";
-    storageSet(KEY_STORE, "");
-    updateKeyButton();
+    setKey("");
     dialog.close();
     toast("Key forgotten for this tab");
   });
@@ -259,10 +321,7 @@ function wireKeyDialog() {
     e.preventDefault();
     const value = $("key-input").value.trim();
     if (!value) return;
-    state.key = value;
-    storageSet(KEY_STORE, value);
-    state.authPrompted = false;
-    updateKeyButton();
+    setKey(value);
     dialog.close();
     refreshAll();
   });
@@ -280,18 +339,39 @@ function toast(message, tone = "") {
   toastTimer = setTimeout(() => (el.hidden = true), 3200);
 }
 
+/**
+ * Runs a mutation. Polls already in flight are cancelled and superseded (they may carry
+ * pre-mutation state), periodic polls wait until it settles, and one fresh refresh follows.
+ */
+async function mutate(fn) {
+  state.mutations += 1;
+  invalidate("core");
+  try {
+    return await fn();
+  } finally {
+    state.mutations -= 1;
+    if (state.mutations === 0) refreshCore();
+    else invalidate("core");
+  }
+}
+
 async function act(busyKey, fn, okMessage) {
   if (state.busy.has(busyKey)) return;
   state.busy.add(busyKey);
   renderBoard();
   try {
-    await fn();
-    if (okMessage) toast(okMessage, "ok");
-  } catch (err) {
-    if (err.status !== 401) toast(err.message || "Request failed", "bad");
+    await mutate(async () => {
+      try {
+        await fn();
+        if (okMessage) toast(okMessage, "ok");
+      } catch (err) {
+        if (err.status !== 401 && !err.quiet) toast(err.message || "Request failed", "bad");
+      } finally {
+        state.busy.delete(busyKey);
+      }
+    });
   } finally {
-    state.busy.delete(busyKey);
-    await refreshCore();
+    renderBoard();
   }
 }
 
@@ -674,15 +754,17 @@ function wireRouting() {
     if (!btn || btn.getAttribute("aria-checked") === "true") return;
     const previous = state.status?.policy;
     renderPolicy(btn.dataset.policy);
-    try {
-      await api("PUT", "/route/policy", { policy: btn.dataset.policy });
-      state.status = { ...(state.status || {}), policy: btn.dataset.policy };
-      toast(`Policy: ${POLICY_LABELS[btn.dataset.policy]}`, "ok");
-      if ($("explain").childElementCount) runExplain();
-    } catch (err) {
-      renderPolicy(previous);
-      if (err.status !== 401) toast(err.message, "bad");
-    }
+    await mutate(async () => {
+      try {
+        await api("PUT", "/route/policy", { policy: btn.dataset.policy });
+        state.status = { ...(state.status || {}), policy: btn.dataset.policy };
+        toast(`Policy: ${POLICY_LABELS[btn.dataset.policy]}`, "ok");
+        if ($("explain").childElementCount) runExplain();
+      } catch (err) {
+        renderPolicy(previous);
+        if (err.status !== 401 && !err.quiet) toast(err.message, "bad");
+      }
+    });
   });
   group.addEventListener("keydown", (e) => {
     if (!["ArrowLeft", "ArrowRight"].includes(e.key)) return;
@@ -703,11 +785,16 @@ async function runExplain() {
   if (!model) return;
   const box = $("explain");
   box.replaceChildren(h("p", { class: "empty" }, "Scoring candidates…"));
+  const cycle = beginCycle("explain");
   try {
     const params = new URLSearchParams({ provider: "anthropic", model });
-    renderExplain(await api("GET", `/route/explain?${params}`));
+    const ex = await api("GET", `/route/explain?${params}`, undefined, cycle.opts);
+    if (cycle.isCurrent()) renderExplain(ex);
   } catch (err) {
+    if (err.quiet || !cycle.isCurrent()) return;
     box.replaceChildren(h("p", { class: "empty" }, err.status === 401 ? "Management key required." : err.message));
+  } finally {
+    cycle.done();
   }
 }
 
@@ -762,14 +849,14 @@ function wireCluster() {
     if (!confirm("Start a planned failback? The preferred hub takes the primary role back once it is in sync.")) return;
     const btn = $("failback");
     btn.disabled = true;
-    try {
-      const res = await api("POST", "/cluster/failback");
-      toast(res?.message || "Planned failback started", "ok");
-    } catch (err) {
-      if (err.status !== 401) toast(err.message, "bad");
-    } finally {
-      await refreshCore();
-    }
+    await mutate(async () => {
+      try {
+        const res = await api("POST", "/cluster/failback");
+        toast(res?.message || "Planned failback started", "ok");
+      } catch (err) {
+        if (err.status !== 401 && !err.quiet) toast(err.message, "bad");
+      }
+    });
   });
 }
 
@@ -803,8 +890,11 @@ function renderFeed(freshKeys = new Set()) {
 }
 
 async function refreshEvents() {
+  const cycle = beginCycle("events");
   try {
-    const events = listOf(await api("GET", "/events"), "events")
+    const data = await api("GET", "/events", undefined, cycle.opts);
+    if (!cycle.isCurrent()) return;
+    const events = listOf(data, "events")
       .map((ev) => ({ ...ev, _key: `${ev.timestamp}|${ev.selected}|${ev.model}` }))
       .sort((x, y) => Date.parse(y.timestamp) - Date.parse(x.timestamp))
       .slice(0, MAX_EVENTS);
@@ -814,7 +904,9 @@ async function refreshEvents() {
     state.events = events;
     renderFeed(fresh);
   } catch {
-    /* connection state and banner already reflect the failure */
+    /* aborted, stale, or already reflected in the connection state and banner */
+  } finally {
+    cycle.done();
   }
 }
 
@@ -830,16 +922,24 @@ function wireFeed() {
 
 // ---------------------------------------------------------------- polling
 
+/**
+ * Reloads status, accounts and peers. A newer refresh, a mutation or a key change aborts
+ * this one; its responses are then dropped rather than rendered.
+ */
 async function refreshCore() {
-  const [status, accounts, peers] = await Promise.allSettled([
-    api("GET", "/status"),
-    api("GET", "/accounts"),
-    api("GET", "/cluster/peers"),
+  const cycle = beginCycle("core");
+  const results = await Promise.allSettled([
+    api("GET", "/status", undefined, cycle.opts),
+    api("GET", "/accounts", undefined, cycle.opts),
+    api("GET", "/cluster/peers", undefined, cycle.opts),
   ]);
+  cycle.done();
+  if (!cycle.isCurrent()) return;
+  const [status, accounts, peers] = results;
   if (status.status === "fulfilled") state.status = status.value;
   if (accounts.status === "fulfilled") state.accounts = listOf(accounts.value, "accounts").map(normalizeAccount);
   if (peers.status === "fulfilled") state.peers = peers.value;
-  const connected = [status, accounts, peers].some((r) => r.status === "fulfilled");
+  const connected = results.some((r) => r.status === "fulfilled");
   if (connected) state.authPrompted = false;
   renderStatus();
   renderBoard();
@@ -856,7 +956,7 @@ async function refreshAll() {
 
 function startPolling() {
   setInterval(() => {
-    if (!document.hidden) refreshCore();
+    if (!document.hidden && state.mutations === 0) refreshCore();
   }, CORE_POLL_MS);
   setInterval(() => {
     if (!document.hidden && !state.eventsPaused) refreshEvents();
@@ -865,7 +965,7 @@ function startPolling() {
     if (!document.hidden) renderBoard(); // keep countdowns and pace ticks moving between polls
   }, TICK_MS);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) refreshAll();
+    if (!document.hidden && state.mutations === 0) refreshAll();
   });
 }
 

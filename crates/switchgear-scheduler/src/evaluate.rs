@@ -15,8 +15,9 @@ pub const SESSION_WINDOW_HOURS: f64 = 5.0;
 pub const WEEKLY_SHARE_PER_SESSION_WINDOW: f64 = 0.15;
 /// A session window with less headroom than this gets no bottleneck boost: it is about to cap.
 pub const MIN_SESSION_HEADROOM_FOR_BOOST: f64 = 0.10;
-/// Model families recognised when matching per-model quota buckets.
-pub const MODEL_FAMILIES: [&str; 4] = ["opus", "sonnet", "fable", "haiku"];
+/// Model-family matcher (`opus`, `sonnet`, `haiku`, `fable`, `mythos`), shared with the
+/// providers so the buckets they record and the buckets the scheduler checks always agree.
+pub use switchgear_core::model_family;
 
 /// A window's utilization and status as the scheduler should treat them at `now`.
 ///
@@ -43,15 +44,6 @@ pub fn effective_window(window: &WindowState, now: DateTime<Utc>) -> EffectiveWi
             reset: false,
         }
     }
-}
-
-/// Model family (`opus`, `sonnet`, `fable`, `haiku`) named in a model id or bucket key.
-pub fn model_family(name: &str) -> Option<&'static str> {
-    let lower = name.to_ascii_lowercase();
-    MODEL_FAMILIES
-        .iter()
-        .copied()
-        .find(|family| lower.contains(family))
 }
 
 /// True if a `model_buckets` key applies to `model`: an exact (case-insensitive) match,
@@ -224,9 +216,17 @@ pub fn pacing_metrics(account: &AccountRecord, now: DateTime<Utc>) -> PacingMetr
 /// Urgency boost for a session-capped account within 48h of its weekly reset.
 ///
 /// Each remaining 5h window can only burn a slice of the weekly quota, so as the deadline
-/// approaches, the account must be drained harder. The boost rises smoothly from `1.0` at 48h
-/// to `2.5` at 0h, and is scaled further when the weekly quota left exceeds what the remaining
-/// windows can plausibly drain. No boost when the current session window is nearly capped.
+/// approaches, the account must be drained harder. With `h = hours_left`:
+///
+/// * `base = 1.0 + (48 - h) / 24 * 1.5`, rising linearly from `1.0` at 48h to `4.0` at 0h
+///   (`pacing_metrics` floors `h` at 1h, so `3.9375` in practice).
+/// * `drainable = ceil(h / 5) * 0.15`, the weekly share the remaining 5h windows can burn.
+///   When `weekly_remaining > drainable`, `base` is multiplied by
+///   `1.0 + min((weekly_remaining - drainable) / weekly_remaining, 1.0)`, a factor in `(1, 2]`.
+///
+/// The result is clamped to at least `1.0`, so the multiplier lies in `[1.0, 8.0]`. Returns
+/// `(1.0, None)` outside the 48h horizon or without a session cap, and `(1.0, Some(windows))`
+/// when the current session window has `MIN_SESSION_HEADROOM_FOR_BOOST` or less headroom.
 pub fn bottleneck_boost(
     has_session_limit: bool,
     hours_left: f64,
