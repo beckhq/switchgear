@@ -14,7 +14,7 @@ pub enum ProviderError {
     #[error("rate limited by upstream (retry_after_secs={retry_after_secs:?})")]
     RateLimited {
         retry_after_secs: Option<u64>,
-        quota: Option<QuotaSnapshot>,
+        quota: Option<Box<QuotaSnapshot>>,
     },
     #[error("upstream overloaded (status={status})")]
     Overloaded { status: StatusCode },
@@ -75,7 +75,11 @@ pub trait ProviderAdapter: Send + Sync {
     fn kind(&self) -> ProviderKind;
 
     /// Parse rate-limit / quota headers passively from an upstream HTTP response.
-    fn parse_quota_headers(&self, headers: &HeaderMap, model: Option<&str>) -> Option<QuotaSnapshot>;
+    fn parse_quota_headers(
+        &self,
+        headers: &HeaderMap,
+        model: Option<&str>,
+    ) -> Option<QuotaSnapshot>;
 
     /// Refresh an expiring OAuth token bundle. Only invoked on the active Primary hub.
     async fn refresh_oauth(&self, current: &OAuthTokens) -> Result<OAuthTokens, ProviderError>;
@@ -91,5 +95,8 @@ pub trait ProviderAdapter: Send + Sync {
     ) -> Result<ProxyResponse, ProviderError>;
 
     /// Return models supported by this provider.
-    async fn list_models(&self, creds: &AccountCredentials) -> Result<Vec<ModelInfo>, ProviderError>;
+    async fn list_models(
+        &self,
+        creds: &AccountCredentials,
+    ) -> Result<Vec<ModelInfo>, ProviderError>;
 }
