@@ -103,66 +103,6 @@ fn failed_commit_of_mint_or_revoke_is_an_error_and_changes_nothing() {
 }
 
 #[test]
-fn legacy_client_keys_in_keys_file_migrate_into_versioned_registry() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("state");
-    let store = open(&dir, "node-a");
-    let v_before = store.cluster_version();
-    drop(store);
-
-    // Rewrite keys.enc the way the previous release did, with client keys inside it.
-    let local = VaultCrypto::from_psk(&load_or_create_master_key(&dir).unwrap()).unwrap();
-    let raw = fs::read(dir.join(KEYS_FILE)).unwrap();
-    let env = parse_envelope(&raw, KEYS_FILE).unwrap();
-    let mut stored: StoredKeyRing =
-        serde_json::from_slice(&local.decrypt(&env, KEYS_AAD).unwrap()).unwrap();
-    stored
-        .client_keys
-        .insert("laptop".into(), "sgk_legacy_laptop_value".into());
-    stored
-        .client_keys
-        .insert("ci".into(), "sgk_legacy_ci_value".into());
-    let plain = to_zeroizing_json(&stored).unwrap();
-    let env = local.encrypt(&plain, KEYS_AAD).unwrap();
-    atomic_write(&dir.join(KEYS_FILE), env.to_json().as_bytes()).unwrap();
-    let mgmt = stored.to_local_keys().management_key;
-    drop(stored);
-
-    let store = open(&dir, "node-a");
-    assert_eq!(
-        store.verify_client_key("sgk_legacy_laptop_value"),
-        Some("laptop".into())
-    );
-    assert_eq!(
-        store.verify_client_key("sgk_legacy_ci_value"),
-        Some("ci".into())
-    );
-    assert!(store.verify_management_key(mgmt.expose_secret()));
-    let registry = store.client_key_registry();
-    assert!(registry.values().all(|k| k.version > v_before));
-    assert_ne!(registry["ci"].version, registry["laptop"].version);
-    assert!(store.cluster_version() >= registry["laptop"].version);
-
-    // The migrated keys replicate like any other.
-    let crypto = cluster_crypto();
-    let peer_dir = tempfile::tempdir().unwrap();
-    let peer = open(peer_dir.path(), "node-b");
-    let snap = store
-        .export_replication_snapshot(&crypto, "node-a")
-        .unwrap();
-    let outcome = peer.apply_replication_snapshot(&crypto, &snap).unwrap();
-    assert_eq!(outcome.client_keys_updated, vec!["ci", "laptop"]);
-    assert!(peer.verify_client_key("sgk_legacy_ci_value").is_some());
-
-    // A revoke after migration survives reopening: the legacy copy is gone from keys.enc.
-    assert!(store.revoke_client_key("laptop").unwrap());
-    drop(store);
-    let store = open(&dir, "node-a");
-    assert!(store.verify_client_key("sgk_legacy_laptop_value").is_none());
-    assert!(store.verify_client_key("sgk_legacy_ci_value").is_some());
-}
-
-#[test]
 fn replicated_registry_merges_by_version_and_tombstones_win() {
     let crypto = cluster_crypto();
     let (ta, tb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

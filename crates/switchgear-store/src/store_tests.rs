@@ -446,62 +446,6 @@ fn equal_version_takes_fresher_quota_only() {
 }
 
 #[test]
-fn legacy_layout_migrates_into_state_file_and_mark_never_trails() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("state");
-    drop(open(&dir, "node-a"));
-    // Recreate the old three-file layout, including a cluster.json that lost its last
-    // write (the crash the old layout allowed).
-    fs::remove_file(dir.join(STATE_FILE)).unwrap();
-    let local = VaultCrypto::from_psk(&SecretString::new(
-        fs::read_to_string(dir.join(MASTER_KEY_FILE))
-            .unwrap()
-            .trim(),
-    ))
-    .unwrap();
-    let id = AccountId::new("acct-a");
-    let v = CredentialVersion::new(1, 3);
-    let mut vault = Vault::new();
-    vault.insert(id.clone(), (v, oauth(ACCESS_V1, REFRESH_V1)));
-    let env = local
-        .encrypt(&encode_vault(&vault).unwrap(), VAULT_AAD)
-        .unwrap();
-    fs::write(dir.join(VAULT_FILE), env.to_json()).unwrap();
-    let record = AccountRecord {
-        config: account("acct-a"),
-        quota: QuotaSnapshot::default(),
-        health: AccountHealth::default(),
-        version: CredentialVersion::new(1, 2),
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-        last_refresh: None,
-        auth_type: "oauth".into(),
-    };
-    fs::write(
-        dir.join(ACCOUNTS_FILE),
-        serde_json::to_vec(&vec![record]).unwrap(),
-    )
-    .unwrap();
-    let stale = ClusterState {
-        node_id: "node-a".into(),
-        version: CredentialVersion::new(1, 1),
-    };
-    fs::write(dir.join(CLUSTER_FILE), serde_json::to_vec(&stale).unwrap()).unwrap();
-
-    let store = open(&dir, "node-a");
-    assert_eq!(store.cluster_version(), v);
-    assert_eq!(refresh_of(&store, "acct-a"), REFRESH_V1);
-    assert!(store.get_account(&id).is_some());
-    for f in [ACCOUNTS_FILE, VAULT_FILE, CLUSTER_FILE] {
-        assert!(!dir.join(f).exists(), "{f} should have been migrated away");
-    }
-    drop(store);
-    let store = open(&dir, "node-a");
-    assert_eq!(store.cluster_version(), v);
-    assert_eq!(refresh_of(&store, "acct-a"), REFRESH_V1);
-}
-
-#[test]
 fn node_id_follows_configuration() {
     let tmp = tempfile::tempdir().unwrap();
     drop(open(tmp.path(), "node-a"));
@@ -535,9 +479,6 @@ fn credential_change_commits_accounts_vault_and_mark_in_one_rename() {
     assert_eq!(store.credentials_version(&id), Some(v));
     assert_eq!(store.get_account(&id).unwrap().version, v);
     assert_eq!(store.cluster_version(), v);
-    for legacy in [ACCOUNTS_FILE, VAULT_FILE, CLUSTER_FILE] {
-        assert!(!dir.join(legacy).exists(), "{legacy}");
-    }
 }
 
 #[test]

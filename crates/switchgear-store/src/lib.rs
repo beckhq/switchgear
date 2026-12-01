@@ -12,9 +12,7 @@
 //! | `keys.enc`     | encrypted local keys: management key and cluster PSK             |
 //!
 //! Every account, credential, client-key and cluster-version change commits with one
-//! rename of `state.enc`, so a crash can never leave them out of step. Older layouts
-//! (`accounts.json`, `vault.enc`, `cluster.json`, client keys in `keys.enc`) are migrated
-//! into `state.enc` on open.
+//! rename of `state.enc`, so a crash can never leave them out of step.
 
 mod crypto;
 mod error;
@@ -25,8 +23,7 @@ pub use crypto::{ENVELOPE_VERSION, EncryptedEnvelope, VAULT_SALT, VaultCrypto};
 pub use error::StoreError;
 pub use fsutil::{DIR_MODE, FILE_MODE, atomic_write, ensure_private_dir};
 pub use store::{
-    ACCOUNTS_FILE, CLUSTER_FILE, ClusterState, FileStore, KEYS_FILE, KeyRing, LOCK_FILE,
-    MASTER_KEY_FILE, ReconcileOutcome, ReplicatedSnapshot, STATE_FILE, VAULT_FILE,
-    VersionedClientKey, snapshot_aad,
+    ClusterState, FileStore, KEYS_FILE, KeyRing, LOCK_FILE, MASTER_KEY_FILE, ReconcileOutcome,
+    ReplicatedSnapshot, STATE_FILE, VersionedClientKey, snapshot_aad,
 };
 pub use switchgear_core::{AccountCredentials, AccountRecord, CredentialVersion, SecretString};

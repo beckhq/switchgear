@@ -26,15 +26,8 @@ pub const LOCK_FILE: &str = ".store.lock";
 pub const KEYS_FILE: &str = "keys.enc";
 /// Local at-rest key for `state.enc` and `keys.enc` (never replicated).
 pub const MASTER_KEY_FILE: &str = "master.key";
-/// Legacy layout, migrated into [`STATE_FILE`] on open and then removed.
-pub const ACCOUNTS_FILE: &str = "accounts.json";
-/// Legacy layout, migrated into [`STATE_FILE`] on open and then removed.
-pub const VAULT_FILE: &str = "vault.enc";
-/// Legacy layout, migrated into [`STATE_FILE`] on open and then removed.
-pub const CLUSTER_FILE: &str = "cluster.json";
 
 const STATE_AAD: &[u8] = b"switchgear-local:state.enc";
-const VAULT_AAD: &[u8] = b"switchgear-local:vault.enc";
 const KEYS_AAD: &[u8] = b"switchgear-local:keys.enc";
 const STATE_FORMAT: u32 = 1;
 const MANAGEMENT_KEY_PREFIX: &str = "sgm_";
@@ -227,49 +220,31 @@ impl FileStore {
             try_lock_file(&dir.join(LOCK_FILE))?.ok_or_else(|| StoreError::Locked(dir.clone()))?;
         let local = VaultCrypto::from_psk(&load_or_create_master_key(&dir)?)?;
 
-        // Before client keys joined the replicated registry they lived in keys.enc; any
-        // found there are moved into state.enc below.
-        let (keys, legacy_client_keys, keys_dirty) = match read_optional(&dir.join(KEYS_FILE))? {
+        let (keys, keys_dirty) = match read_optional(&dir.join(KEYS_FILE))? {
             Some(raw) => {
                 let env = parse_envelope(&raw, KEYS_FILE)?;
                 let plain = Zeroizing::new(local.decrypt(&env, KEYS_AAD)?);
-                let mut stored: StoredKeyRing = serde_json::from_slice(&plain)
+                let stored: StoredKeyRing = serde_json::from_slice(&plain)
                     .map_err(|_| StoreError::SecretPayload(KEYS_FILE))?;
-                let legacy: BTreeMap<String, SecretString> =
-                    std::mem::take(&mut stored.client_keys)
-                        .into_iter()
-                        .map(|(name, key)| (name, SecretString::new(key)))
-                        .collect();
-                let migrate = !legacy.is_empty();
-                (stored.to_local_keys(), legacy, migrate)
+                (stored.to_local_keys(), false)
             }
             None => (
                 LocalKeys {
                     management_key: prefixed_token(MANAGEMENT_KEY_PREFIX),
                     cluster_psk: None,
                 },
-                BTreeMap::new(),
                 true,
             ),
         };
 
-        let (loaded, mut state_dirty, legacy_present) = match read_optional(&dir.join(STATE_FILE))?
-        {
-            Some(raw) => (
-                decode_state(&local, &raw)?,
-                false,
-                legacy_files_present(&dir),
-            ),
-            None => {
-                let legacy = load_legacy(&dir, &local)?;
-                let present = legacy.is_some();
-                (legacy.unwrap_or_default(), true, present)
-            }
+        let (loaded, mut state_dirty) = match read_optional(&dir.join(STATE_FILE))? {
+            Some(raw) => (decode_state(&local, &raw)?, false),
+            None => (LoadedState::default(), true),
         };
         let LoadedState {
             accounts,
             vault,
-            mut client_keys,
+            client_keys,
             cluster,
             observation_rev,
         } = loaded;
@@ -278,8 +253,6 @@ impl FileStore {
             version: CredentialVersion::default(),
         });
 
-        // The high-water mark must never trail any version it has handed out (only
-        // reachable from a legacy layout, which committed these in separate writes).
         let floor = vault
             .values()
             .map(|(v, _)| *v)
@@ -293,22 +266,6 @@ impl FileStore {
         }
         if cluster.node_id != node_id {
             cluster.node_id = node_id.to_string();
-            state_dirty = true;
-        }
-        // Legacy client keys get a fresh version each, unless state.enc already has an
-        // entry (key or tombstone) for that name, which is authoritative.
-        for (name, key) in legacy_client_keys {
-            if client_keys.contains_key(&name) {
-                continue;
-            }
-            cluster.version = cluster.version.next_seq();
-            client_keys.insert(
-                name,
-                VersionedClientKey {
-                    version: cluster.version,
-                    key: Some(key),
-                },
-            );
             state_dirty = true;
         }
 
@@ -330,13 +287,7 @@ impl FileStore {
             keys: keys_dirty,
             state: state_dirty,
         };
-        // state.enc is written first, so a crash in between leaves the legacy client keys
-        // in keys.enc as well and the next open simply skips them.
         store.persist(&store.lock(), dirty)?;
-        if legacy_present {
-            // state.enc now holds everything; the old files would only mislead.
-            remove_legacy_files(&store.dir);
-        }
         Ok(store)
     }
 
@@ -1068,58 +1019,6 @@ fn decode_state(local: &VaultCrypto, raw: &[u8]) -> Result<LoadedState, StoreErr
     })
 }
 
-/// Reads the pre-`state.enc` layout, if any of its files exist.
-fn load_legacy(dir: &Path, local: &VaultCrypto) -> Result<Option<LoadedState>, StoreError> {
-    let accounts_raw = read_optional(&dir.join(ACCOUNTS_FILE))?;
-    let vault_raw = read_optional(&dir.join(VAULT_FILE))?;
-    let cluster_raw = read_optional(&dir.join(CLUSTER_FILE))?;
-    if accounts_raw.is_none() && vault_raw.is_none() && cluster_raw.is_none() {
-        return Ok(None);
-    }
-    let accounts = match accounts_raw {
-        Some(raw) => serde_json::from_slice::<Vec<AccountRecord>>(&raw)
-            .map_err(|e| malformed(ACCOUNTS_FILE, e))?
-            .into_iter()
-            .map(|r| (r.config.id.clone(), r))
-            .collect(),
-        None => BTreeMap::new(),
-    };
-    let vault = match vault_raw {
-        Some(raw) => decode_vault(local, &raw, VAULT_AAD, VAULT_FILE)?,
-        None => BTreeMap::new(),
-    };
-    let cluster = cluster_raw
-        .map(|raw| {
-            serde_json::from_slice::<ClusterState>(&raw).map_err(|e| malformed(CLUSTER_FILE, e))
-        })
-        .transpose()?;
-    tracing::info!("migrating legacy state files into {STATE_FILE}");
-    Ok(Some(LoadedState {
-        accounts,
-        vault,
-        client_keys: BTreeMap::new(),
-        cluster,
-        observation_rev: 0,
-    }))
-}
-
-fn legacy_files_present(dir: &Path) -> bool {
-    [ACCOUNTS_FILE, VAULT_FILE, CLUSTER_FILE]
-        .iter()
-        .any(|f| dir.join(f).exists())
-}
-
-/// Best effort: a leftover legacy file is ignored once `state.enc` exists.
-fn remove_legacy_files(dir: &Path) {
-    for f in [ACCOUNTS_FILE, VAULT_FILE, CLUSTER_FILE] {
-        match fs::remove_file(dir.join(f)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!(file = f, error = %e, "could not remove legacy state file"),
-        }
-    }
-}
-
 // ----- serialization mirrors (never leave this module) ---------------------
 
 /// Serializable mirror of `AccountCredentials`. Zeroized on drop; internal only.
@@ -1205,23 +1104,15 @@ struct StoredEntry {
 }
 
 /// Contents of `keys.enc`. Zeroized on drop; internal only.
-///
-/// `client_keys` is only read, from files written before client keys moved into the
-/// replicated registry in `state.enc`; it is never written again.
 #[derive(Serialize, Deserialize)]
 struct StoredKeyRing {
     management_key: String,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    client_keys: BTreeMap<String, String>,
     cluster_psk: Option<String>,
 }
 
 impl Drop for StoredKeyRing {
     fn drop(&mut self) {
         self.management_key.zeroize();
-        for value in self.client_keys.values_mut() {
-            value.zeroize();
-        }
         self.cluster_psk.zeroize();
     }
 }
@@ -1230,7 +1121,6 @@ impl StoredKeyRing {
     fn from_local_keys(keys: &LocalKeys) -> Self {
         Self {
             management_key: keys.management_key.expose_secret().to_string(),
-            client_keys: BTreeMap::new(),
             cluster_psk: keys
                 .cluster_psk
                 .as_ref()
@@ -1344,25 +1234,6 @@ fn decode_credentials(stored: &BTreeMap<String, StoredEntry>) -> Vault {
             )
         })
         .collect()
-}
-
-/// Legacy `vault.enc` plaintext (tests write it to exercise the migration).
-#[cfg(test)]
-fn encode_vault(vault: &Vault) -> Result<Zeroizing<Vec<u8>>, StoreError> {
-    to_zeroizing_json(&encode_credentials(vault))
-}
-
-fn decode_vault(
-    local: &VaultCrypto,
-    raw: &[u8],
-    aad: &[u8],
-    file: &'static str,
-) -> Result<Vault, StoreError> {
-    let env = parse_envelope(raw, file)?;
-    let plain = Zeroizing::new(local.decrypt(&env, aad)?);
-    let stored: BTreeMap<String, StoredEntry> =
-        serde_json::from_slice(&plain).map_err(|_| StoreError::SecretPayload(file))?;
-    Ok(decode_credentials(&stored))
 }
 
 /// Serializes into a pre-sized buffer that is wiped on drop.

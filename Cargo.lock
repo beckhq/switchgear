@@ -1709,7 +1709,6 @@ dependencies = [
  "futures-util",
  "http",
  "serde",
- "serde_json",
  "subtle",
  "thiserror",
  "toml",

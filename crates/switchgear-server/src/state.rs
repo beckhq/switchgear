@@ -17,9 +17,6 @@ use switchgear_store::{FileStore, VaultCrypto};
 pub(crate) const LOGIN_TTL_SECS: i64 = 15 * 60;
 /// At most this many logins may be pending at once.
 pub(crate) const MAX_PENDING_LOGINS: usize = 8;
-/// Left behind by releases that mirrored client keys outside the store; the replicated
-/// registry in `state.enc` replaces it.
-const LEGACY_KEY_MIRROR_FILE: &str = "client-keys.mirror.enc";
 
 pub(crate) struct PendingLogin {
     pub(crate) pkce: PkceChallenge,
@@ -78,11 +75,6 @@ impl HubState {
                 ));
             }
             (None, _) => {}
-        }
-        match std::fs::remove_file(store.state_dir().join(LEGACY_KEY_MIRROR_FILE)) {
-            Ok(()) => tracing::info!("removed legacy client key mirror; keys now replicate"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!(error = %e, "could not remove legacy client key mirror"),
         }
         let scheduler = Scheduler::with_event_capacity(
             config.routing.clone(),
