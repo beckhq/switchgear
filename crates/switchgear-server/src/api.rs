@@ -35,6 +35,7 @@ pub(crate) fn router(state: Arc<HubState>) -> Router {
     Router::new()
         .route("/api/v1/status", get(status))
         .route("/api/v1/accounts", get(accounts).post(create_account))
+        .route("/api/v1/accounts/{id}", delete(remove_account))
         .route("/api/v1/accounts/{id}/toggle", post(toggle_account))
         .route("/api/v1/route/explain", get(explain))
         .route("/api/v1/route/policy", put(set_policy))
@@ -171,6 +172,23 @@ async fn accounts(State(state): State<Arc<HubState>>) -> Json<Value> {
 #[derive(Deserialize)]
 struct ToggleBody {
     enabled: bool,
+}
+
+async fn remove_account(State(state): State<Arc<HubState>>, Path(id): Path<String>) -> Response {
+    if let Err(r) = require_active_writer(&state) {
+        return *r;
+    }
+    let account_id = AccountId::new(id);
+    match state.store.remove_account(&account_id) {
+        Ok(true) => {
+            state.scheduler().clear_override(&account_id);
+            tracing::info!(account = %account_id, "account removed");
+            state.push_snapshot_soon();
+            Json(json!({ "id": account_id, "removed": true })).into_response()
+        }
+        Ok(false) => not_found("account not found"),
+        Err(e) => store_error(e),
+    }
 }
 
 async fn toggle_account(
@@ -322,6 +340,9 @@ fn save_account(
         return store_error(e);
     }
     if let Err(e) = state.store.update_credentials(&id, credentials) {
+        return store_error(e);
+    }
+    if let Err(e) = state.store.reset_account_quota(&id) {
         return store_error(e);
     }
     state.push_snapshot_soon();

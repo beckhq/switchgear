@@ -385,6 +385,39 @@ impl FileStore {
         })
     }
 
+    /// Removes an account and its credentials from the store. Bumps the cluster `seq`.
+    pub fn remove_account(&self, id: &AccountId) -> Result<bool, StoreError> {
+        self.mutate(|s| {
+            let existed = s.accounts.remove(id).is_some();
+            let had_creds = s.vault.remove(id).is_some();
+            s.cooldown_set_at.remove(id);
+            if !existed && !had_creds {
+                return Ok((false, Dirty::NONE));
+            }
+            s.cluster.version = s.cluster.version.next_seq();
+            Ok((true, Dirty::STATE))
+        })
+    }
+
+    /// Clears cached quota and cooldown on an account (used on fresh re-authentication so
+    /// a different underlying login's reset timestamps are not rejected as stale).
+    pub fn reset_account_quota(&self, id: &AccountId) -> Result<(), StoreError> {
+        let now = Utc::now();
+        self.mutate(|s| {
+            let record = s
+                .accounts
+                .get_mut(id)
+                .ok_or_else(|| StoreError::AccountNotFound(id.clone()))?;
+            record.quota = QuotaSnapshot::default();
+            record.health.cooldown_until = None;
+            record.health.cooldown_reason = None;
+            s.cooldown_set_at.remove(id);
+            record.updated_at = now;
+            s.observation_rev = s.observation_rev.saturating_add(1);
+            Ok(((), Dirty::STATE))
+        })
+    }
+
     /// Merges an observed quota snapshot into the account's current one.
     ///
     /// Uses [`QuotaSnapshot::merge_observation`]: a partial observation keeps the windows

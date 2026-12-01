@@ -608,6 +608,15 @@ function controls(a, now) {
         act(`toggle:${a.id}`, () => api("POST", `/accounts/${enc}/toggle`, { enabled: !a.enabled }), `${a.enabled ? "Disabled" : "Enabled"} ${a.label}`),
       a.enabled ? "btn-danger" : "",
     ),
+    btn(
+      "Remove",
+      "remove",
+      () => {
+        if (!confirm(`Remove account "${a.label}" and delete its stored credentials from this hub?`)) return;
+        act(`remove:${a.id}`, () => api("DELETE", `/accounts/${enc}`), `Removed ${a.label}`);
+      },
+      "btn-danger",
+    ),
   );
 }
 
