@@ -68,6 +68,9 @@ enum Commands {
     },
     /// Run a hub (holds accounts; routes and proxies requests)
     Hub {
+        /// Enable Transparent Pass-Through Mode on loopback (observe local CLIs with zero stored credentials)
+        #[arg(long)]
+        passthrough: bool,
         #[command(flatten)]
         cfg: ConfigArg,
     },
@@ -130,7 +133,7 @@ enum Commands {
         #[command(flatten)]
         cfg: ConfigArg,
     },
-    /// Account settings (tags)
+    /// Account management (API keys, tags)
     Accounts {
         #[command(subcommand)]
         action: AccountsAction,
@@ -278,6 +281,26 @@ enum KeysAction {
 
 #[derive(Debug, Subcommand)]
 enum AccountsAction {
+    /// Add an official provider API-key account (reads key from stdin or interactive prompt)
+    AddKey {
+        /// Provider name (anthropic, openai, gemini, xai)
+        provider: String,
+        /// Human-readable label for this account
+        #[arg(long)]
+        label: String,
+        /// Relative plan/rate-limit capacity weight (default: 1.0)
+        #[arg(long)]
+        capacity: Option<f64>,
+        /// Allow routing into paid overage once subscription quota hits 100%
+        #[arg(long)]
+        allow_overage: bool,
+        /// Tag the account (repeatable or comma-separated, e.g. `--tag work`)
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Read the API key from stdin without prompting
+        #[arg(long)]
+        api_key_stdin: bool,
+    },
     /// Replace an account's tags (repeatable or comma-separated), or clear them
     Tag {
         id: String,
@@ -391,9 +414,12 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             )
             .await?;
         }
-        Commands::Hub { cfg } => {
+        Commands::Hub { passthrough, cfg } => {
             let path = config_path(cfg.config.as_deref())?;
-            let config = load_config(&path)?;
+            let mut config = load_config(&path)?;
+            if passthrough {
+                config.server.passthrough = true;
+            }
             daemon::run_hub(&path, config).await?;
         }
         Commands::Edge { action, cfg } => {
@@ -493,6 +519,28 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Commands::Accounts { action, cfg } => {
             let path = config_path(cfg.config.as_deref())?;
             match action {
+                AccountsAction::AddKey {
+                    provider,
+                    label,
+                    capacity,
+                    allow_overage,
+                    tags,
+                    api_key_stdin,
+                } => {
+                    let tags = ops::parse_tags(&tags, "--tag")?;
+                    ops::accounts_add_key(
+                        &path,
+                        ops::AddKeyArgs {
+                            provider,
+                            label,
+                            capacity,
+                            allow_overage,
+                            tags,
+                            api_key_stdin,
+                        },
+                    )
+                    .await?;
+                }
                 AccountsAction::Tag { id, tags, clear } => {
                     let tags = if clear {
                         Vec::new()
@@ -855,5 +903,86 @@ mod tests {
         ));
 
         assert!(Cli::try_parse_from(["switchgear", "peer", "promote"]).is_err());
+    }
+
+    #[test]
+    fn parses_v016_add_key_and_hub_passthrough() {
+        let cli = Cli::try_parse_from([
+            "switchgear",
+            "accounts",
+            "add-key",
+            "anthropic",
+            "--label",
+            "work-api",
+            "--capacity",
+            "5",
+            "--allow-overage",
+            "--tag",
+            "work",
+            "--tag",
+            "prod,ci",
+            "--api-key-stdin",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Accounts {
+                action:
+                    AccountsAction::AddKey {
+                        provider,
+                        label,
+                        capacity,
+                        allow_overage,
+                        tags,
+                        api_key_stdin,
+                    },
+                ..
+            } => {
+                assert_eq!(provider, "anthropic");
+                assert_eq!(label, "work-api");
+                assert_eq!(capacity, Some(5.0));
+                assert!(allow_overage);
+                assert!(api_key_stdin);
+                assert_eq!(
+                    ops::parse_tags(&tags, "--tag").unwrap(),
+                    vec!["ci", "prod", "work"]
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Raw API key must never be accepted as a CLI flag.
+        assert!(
+            Cli::try_parse_from([
+                "switchgear",
+                "accounts",
+                "add-key",
+                "anthropic",
+                "--label",
+                "work-api",
+                "--api-key",
+                "sk-ant-secret",
+            ])
+            .is_err()
+        );
+        // --label is required.
+        assert!(Cli::try_parse_from(["switchgear", "accounts", "add-key", "anthropic"]).is_err());
+
+        let cli = Cli::try_parse_from(["switchgear", "hub", "--passthrough"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Hub {
+                passthrough: true,
+                ..
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["switchgear", "hub"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Hub {
+                passthrough: false,
+                ..
+            }
+        ));
     }
 }

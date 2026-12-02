@@ -61,19 +61,35 @@ fn s256_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
+/// Ensures Anthropic OAuth has an explicitly configured `client_id`.
+pub fn require_oauth_client_id(config: &AnthropicConfig) -> Result<&str, ProviderError> {
+    let client_id = config.client_id.trim();
+    if client_id.is_empty() {
+        return Err(ProviderError::Protocol(
+            "Anthropic OAuth requires an explicit client_id: set `providers.anthropic.oauth_client_id` \
+             in config.toml or `SWITCHGEAR_ANTHROPIC_OAUTH_CLIENT_ID` in the environment. \
+             For official API keys use `switchgear accounts add-key`, or enable \
+             `server.passthrough = true` (`switchgear hub --passthrough`) for zero-vault local CLI telemetry."
+                .into(),
+        ));
+    }
+    Ok(client_id)
+}
+
 /// The URL to open in a browser to start the login.
 pub fn build_authorize_url(
     config: &AnthropicConfig,
     pkce: &PkceChallenge,
     redirect_uri: &str,
 ) -> Result<String, ProviderError> {
+    let client_id = require_oauth_client_id(config)?;
     let mut url = url::Url::parse(&config.authorize_url).map_err(|e| {
         ProviderError::Unsupported(format!("invalid OAuth authorize URL in config: {e}"))
     })?;
     url.query_pairs_mut()
         // Makes the callback page display the code for pasting back into the CLI.
         .append_pair("code", "true")
-        .append_pair("client_id", &config.client_id)
+        .append_pair("client_id", client_id)
         .append_pair("response_type", "code")
         .append_pair("redirect_uri", redirect_uri)
         .append_pair("scope", &config.scopes.join(" "))
@@ -101,6 +117,7 @@ pub async fn exchange_authorization_code(
     verifier: &SecretString,
     redirect_uri: &str,
 ) -> Result<OAuthTokens, ProviderError> {
+    let client_id = require_oauth_client_id(config)?;
     let (code, state) = split_pasted_code(code);
     if code.is_empty() {
         return Err(ProviderError::AuthFailed {
@@ -110,7 +127,7 @@ pub async fn exchange_authorization_code(
     let mut body = json!({
         "grant_type": "authorization_code",
         "code": code,
-        "client_id": config.client_id,
+        "client_id": client_id,
         "redirect_uri": redirect_uri,
         "code_verifier": verifier.expose_secret(),
     });
@@ -140,6 +157,7 @@ pub async fn refresh_oauth_tokens(
     config: &AnthropicConfig,
     current: &OAuthTokens,
 ) -> Result<OAuthTokens, ProviderError> {
+    let client_id = require_oauth_client_id(config)?;
     let refresh = current
         .refresh_token
         .as_ref()
@@ -150,7 +168,7 @@ pub async fn refresh_oauth_tokens(
     let body = json!({
         "grant_type": "refresh_token",
         "refresh_token": refresh.expose_secret(),
-        "client_id": config.client_id,
+        "client_id": client_id,
     });
     let secrets = [
         refresh.expose_secret(),
@@ -282,19 +300,41 @@ mod tests {
 
     #[test]
     fn authorize_url_carries_pkce_params() {
-        let config = AnthropicConfig::default();
+        let config = AnthropicConfig {
+            client_id: "test-client-id".into(),
+            ..AnthropicConfig::default()
+        };
         let pkce = PkceChallenge::from_verifier("verifier-value", "state-value");
         let url = build_authorize_url(&config, &pkce, "http://localhost:54545/callback").unwrap();
         let parsed = url::Url::parse(&url).unwrap();
         let params: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
         assert_eq!(params["response_type"], "code");
-        assert_eq!(params["client_id"], config.client_id);
+        assert_eq!(params["client_id"], "test-client-id");
         assert_eq!(params["redirect_uri"], "http://localhost:54545/callback");
         assert_eq!(params["code_challenge"], pkce.code_challenge);
         assert_eq!(params["code_challenge_method"], "S256");
         assert_eq!(params["state"], "state-value");
         assert_eq!(params["scope"], config.scopes.join(" "));
         assert!(!url.contains("verifier-value"));
+    }
+
+    #[test]
+    fn default_config_rejects_oauth_without_explicit_client_id() {
+        let config = AnthropicConfig::default();
+        assert!(config.client_id.is_empty());
+        let pkce = PkceChallenge::from_verifier("verifier-value", "state-value");
+        let err = build_authorize_url(&config, &pkce, "http://localhost:54545/callback")
+            .err()
+            .unwrap();
+        match err {
+            ProviderError::Protocol(msg) => {
+                assert!(msg.contains("providers.anthropic.oauth_client_id"));
+                assert!(msg.contains("SWITCHGEAR_ANTHROPIC_OAUTH_CLIENT_ID"));
+                assert!(msg.contains("switchgear accounts add-key"));
+                assert!(msg.contains("server.passthrough = true"));
+            }
+            other => panic!("expected ProviderError::Protocol, got {other:?}"),
+        }
     }
 
     #[test]

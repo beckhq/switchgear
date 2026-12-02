@@ -2,6 +2,7 @@
 
 use crate::state::HubState;
 use http::{HeaderMap, header};
+use std::net::{IpAddr, SocketAddr};
 use switchgear_core::ClientKeyScope;
 
 /// Who is calling a proxy route.
@@ -104,6 +105,67 @@ pub(crate) fn is_management(state: &HubState, headers: &HeaderMap) -> bool {
     bearer(headers).is_some_and(|key| state.store.verify_management_key(key))
 }
 
+/// True when `host` is a loopback address (`127.0.0.1`, `localhost`, `::1`, or any loopback IP).
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let stripped = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if stripped.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    stripped.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// True when the request carries an upstream provider auth header (`Authorization: Bearer …` or `x-api-key`).
+pub(crate) fn has_upstream_auth(headers: &HeaderMap) -> bool {
+    bearer(headers).is_some() || api_key(headers).is_some()
+}
+
+/// True if any presented `Authorization: Bearer` or `x-api-key` value matches a switchgear
+/// client key or the management key. Used so conflicting switchgear keys fail closed (401)
+/// instead of being forwarded to an upstream provider in passthrough mode.
+pub(crate) fn presents_switchgear_key(state: &HubState, headers: &HeaderMap) -> bool {
+    [bearer(headers), api_key(headers)]
+        .into_iter()
+        .flatten()
+        .any(|key| {
+            state.store.verify_client_key_scoped(key).is_some()
+                || state.store.verify_management_key(key)
+        })
+}
+
+/// Safety gate for Transparent Pass-Through Mode. Never permits a remote open proxy:
+/// - `server.passthrough` must be enabled,
+/// - configured `server.host` must be loopback (`127.0.0.1`, `localhost`, `::1`),
+/// - if peer `SocketAddr` is available, `peer.ip().is_loopback()` must hold,
+/// - the request must carry an upstream provider auth header (`Authorization: Bearer` or `x-api-key`),
+/// - and no presented token may be a switchgear key.
+pub(crate) fn can_passthrough(
+    state: &HubState,
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+) -> bool {
+    if !state.config.server.passthrough {
+        return false;
+    }
+    if !is_loopback_host(&state.config.server.host) {
+        return false;
+    }
+    if let Some(addr) = peer_addr
+        && !addr.ip().is_loopback()
+    {
+        return false;
+    }
+    // Reject reverse-proxied traffic (e.g. Tailscale Serve / nginx forwarding a remote caller
+    // onto 127.0.0.1) so passthrough remains strictly local-process-only.
+    if headers.contains_key("x-forwarded-for") || headers.contains_key("forwarded") {
+        return false;
+    }
+    has_upstream_auth(headers) && !presents_switchgear_key(state, headers)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,5 +186,29 @@ mod tests {
         assert!(bearer(&h).is_none());
         h.insert("x-api-key", HeaderValue::from_static(" k2 "));
         assert_eq!(api_key(&h), Some("k2"));
+    }
+
+    #[test]
+    fn loopback_host_detection() {
+        for ok in [
+            "127.0.0.1",
+            "127.0.1.1",
+            "localhost",
+            "LOCALHOST",
+            "::1",
+            "[::1]",
+        ] {
+            assert!(is_loopback_host(ok), "{ok:?} should be loopback");
+        }
+        for bad in [
+            "0.0.0.0",
+            "::",
+            "192.168.1.5",
+            "100.64.0.1",
+            "hub.ts.net",
+            "",
+        ] {
+            assert!(!is_loopback_host(bad), "{bad:?} must not be loopback");
+        }
     }
 }

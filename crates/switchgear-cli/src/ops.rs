@@ -4,7 +4,7 @@
 use crate::client::{Api, healthz, local_hub, open_existing_store, open_store, segment};
 use crate::util::{
     Result, err, load_config, local_url, parse_duration, prompt_secret_line, read_stdin_secret,
-    sanitize_id, stdout_is_terminal, take_secret_field, wipe_json,
+    sanitize_id, stdin_is_terminal, stdout_is_terminal, take_secret_field, wipe_json,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -165,8 +165,13 @@ pub async fn status(config_path: &Path, json_out: bool, url: Option<&str>) -> Re
     if json_out {
         return print_json(&json!({ "status": status, "accounts": accounts["accounts"] }));
     }
+    let passthrough_suffix = if status["passthrough"] == true {
+        "  passthrough ON"
+    } else {
+        ""
+    };
     println!(
-        "{} {} ({})  policy {}  gen:seq {}:{}  accounts {}/{} active  affinity {}",
+        "{} {} ({})  policy {}  gen:seq {}:{}  accounts {}/{} active  affinity {}{}",
         api.base(),
         status["node_id"].as_str().unwrap_or("?"),
         status["role"].as_str().unwrap_or("?"),
@@ -176,6 +181,7 @@ pub async fn status(config_path: &Path, json_out: bool, url: Option<&str>) -> Re
         status["accounts_active"],
         status["accounts_total"],
         status["affinity_count"],
+        passthrough_suffix,
     );
     println!(
         "{:<20} {:>6} {:>8} {:>8} {:<10} NOTE",
@@ -586,6 +592,103 @@ pub async fn keys_list(config_path: &Path, json_out: bool) -> Result<()> {
 
 /// Replaces an account's tags (`tags` empty clears them), through the running hub when
 /// there is one.
+pub struct AddKeyArgs {
+    pub provider: String,
+    pub label: String,
+    pub capacity: Option<f64>,
+    pub allow_overage: bool,
+    pub tags: Vec<String>,
+    pub api_key_stdin: bool,
+}
+
+fn parse_provider_arg(raw: &str) -> Result<ProviderKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "anthropic" | "claude" => Ok(ProviderKind::Anthropic),
+        "openai" | "codex" => Ok(ProviderKind::OpenAi),
+        "gemini" => Ok(ProviderKind::Gemini),
+        "xai" | "grok" => Ok(ProviderKind::Xai),
+        other => err(format!(
+            "unknown provider {other:?} (expected anthropic, openai, gemini, or xai)"
+        )),
+    }
+}
+
+pub async fn accounts_add_key(config_path: &Path, args: AddKeyArgs) -> Result<()> {
+    let config = load_config(config_path)?;
+    match config.cluster.role {
+        ClusterRole::Edge => {
+            return err("accounts live on hubs; run `switchgear accounts add-key` on the primary");
+        }
+        ClusterRole::Standby => {
+            return err("add accounts on the primary hub; it replicates them to this standby");
+        }
+        _ => {}
+    }
+    let provider = parse_provider_arg(&args.provider)?;
+    let label = args.label.trim();
+    if label.is_empty() {
+        return err("--label must not be empty");
+    }
+    let id = sanitize_id(label);
+    if id.is_empty() {
+        return err("--label must contain letters or digits");
+    }
+    let capacity = args.capacity.unwrap_or(1.0);
+    if !capacity.is_finite() || capacity <= 0.0 {
+        return err("--capacity must be a positive number");
+    }
+
+    let key = if args.api_key_stdin || !stdin_is_terminal() {
+        read_stdin_secret("API key")?
+    } else {
+        prompt_secret_line("Paste API key: ", "API key")?
+    };
+
+    let account_id = match hub_api(&config).await? {
+        Some(api) => {
+            let mut body = json!({
+                "provider": provider.as_str(),
+                "label": label,
+                "api_key": key.expose_secret(),
+                "capacity_weight": capacity,
+                "allow_overage": args.allow_overage,
+                "tags": args.tags,
+            });
+            let sent = api.post("/accounts/api-key", &body).await;
+            wipe_json(&mut body);
+            let record = sent?;
+            record["config"]["id"].as_str().unwrap_or(&id).to_string()
+        }
+        None => {
+            let store = open_store(&config)?;
+            let account_id = AccountId::new(id.clone());
+            if store.get_account(&account_id).is_some() {
+                return err(format!("account {id} already exists"));
+            }
+            let account = AccountConfig {
+                id: account_id.clone(),
+                provider,
+                label: label.to_string(),
+                email: None,
+                capacity_weight: capacity,
+                priority: 100,
+                allow_overage: args.allow_overage,
+                enabled: true,
+                has_session_limit: None,
+                tags: args.tags,
+            };
+            store.upsert_account(account)?;
+            store.update_credentials(&account_id, AccountCredentials::ApiKey(key))?;
+            id
+        }
+    };
+    println!(
+        "added API-key account {account_id} ({label}) [{}]",
+        provider.as_str()
+    );
+    Ok(())
+}
+
 pub async fn accounts_tag(config_path: &Path, id: &str, tags: Vec<String>) -> Result<()> {
     let config = load_config(config_path)?;
     let tags = match hub_api(&config).await? {
@@ -781,7 +884,7 @@ pub async fn login_claude(config_path: &Path, args: LoginArgs) -> Result<()> {
             sent?;
         }
         None => {
-            let provider = AnthropicProvider::new(Default::default())?;
+            let provider = AnthropicProvider::from_config(&config.providers.anthropic)?;
             let pkce = PkceChallenge::generate();
             let url = provider.authorize_url(&pkce)?;
             eprintln!("Sign in to Claude in a browser:\n\n  {url}\n");

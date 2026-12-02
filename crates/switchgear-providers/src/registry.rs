@@ -4,7 +4,7 @@ use crate::{AnthropicProvider, GeminiProvider, OpenAiProvider, XaiProvider};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
-use switchgear_core::{ProviderAdapter, ProviderError, ProviderKind};
+use switchgear_core::{ProviderAdapter, ProviderError, ProviderKind, ProvidersConfig};
 
 /// Holds one shared adapter per provider kind.
 #[derive(Clone, Default)]
@@ -26,6 +26,16 @@ impl ProviderRegistry {
         registry.register(Arc::new(GeminiProvider));
         registry.register(Arc::new(XaiProvider));
         registry
+    }
+
+    /// Builds a registry configured from `[providers]` (plus env var fallbacks).
+    pub fn from_config(cfg: &ProvidersConfig) -> Result<Self, ProviderError> {
+        let mut registry = Self::new();
+        registry.register(Arc::new(AnthropicProvider::from_config(&cfg.anthropic)?));
+        registry.register(Arc::new(OpenAiProvider));
+        registry.register(Arc::new(GeminiProvider));
+        registry.register(Arc::new(XaiProvider));
+        Ok(registry)
     }
 
     /// Registers `adapter` under its own [`ProviderAdapter::kind`], returning the adapter it replaced.

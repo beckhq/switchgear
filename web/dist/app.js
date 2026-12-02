@@ -1,8 +1,9 @@
 // switchgear management console — dependency-free ES module, served from web/dist by rust-embed.
 //
 // Native API (all under /api/v1, management key as `Authorization: Bearer …`):
-//   GET    status                     { role, node_id?, policy?, generation?, seq?, overrides?, overage_guard_pct? }
+//   GET    status                     { role, node_id?, policy?, generation?, seq?, overrides?, overage_guard_pct?, passthrough? }
 //   GET    accounts                   AccountRecord[] | { accounts: AccountRecord[] }  (+ optional `override`)
+//   POST   accounts/api-key           { provider?, label, api_key, capacity_weight?, allow_overage?, tags? }
 //   POST   accounts/:id/toggle        { enabled }
 //   POST   accounts/:id/tags          { tags }   (AccountRecord.config.tags, shown as pills)
 //   GET    route/explain?provider=&model=[&client=<key name>]   RouteExplanation
@@ -410,6 +411,103 @@ function wireKeyDialog() {
   });
 }
 
+function openApiKeyDialog() {
+  const dialog = $("api-key-dialog");
+  if (!dialog) return;
+  const errEl = $("api-key-error");
+  errEl.textContent = "";
+  errEl.hidden = true;
+  $("api-key-provider").value = "anthropic";
+  $("api-key-label").value = "";
+  $("api-key-secret").value = "";
+  $("api-key-capacity").value = "1";
+  $("api-key-tags").value = "";
+  $("api-key-overage-guard").checked = true;
+  $("api-key-submit").disabled = false;
+  if (!dialog.open) dialog.showModal();
+  $("api-key-label").focus();
+}
+
+function wireApiKeyDialog() {
+  const dialog = $("api-key-dialog");
+  const openBtn = $("add-api-key-btn");
+  if (!dialog || !openBtn) return;
+
+  const clearSecret = () => {
+    const input = $("api-key-secret");
+    if (input) input.value = "";
+  };
+
+  openBtn.addEventListener("click", () => openApiKeyDialog());
+  $("api-key-cancel").addEventListener("click", () => {
+    clearSecret();
+    dialog.close();
+  });
+  dialog.addEventListener("close", clearSecret);
+
+  $("api-key-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = $("api-key-error");
+    const submitBtn = $("api-key-submit");
+    const showErr = (msg) => {
+      errEl.textContent = msg;
+      errEl.hidden = false;
+    };
+
+    const provider = $("api-key-provider").value.trim() || "anthropic";
+    const label = $("api-key-label").value.trim();
+    const apiKey = $("api-key-secret").value.trim();
+    const capacityRaw = Number($("api-key-capacity").value);
+    const rawTags = $("api-key-tags").value;
+    const allowOverage = !$("api-key-overage-guard").checked;
+
+    if (!label) {
+      showErr("Account label is required.");
+      return;
+    }
+    if (!apiKey) {
+      showErr("API key is required.");
+      return;
+    }
+    if (!Number.isFinite(capacityRaw) || capacityRaw <= 0) {
+      showErr("Capacity weight must be a positive number.");
+      return;
+    }
+    const tags = rawTags
+      .split(",")
+      .map((t) => t.trim())
+      .filter(Boolean);
+
+    errEl.hidden = true;
+    submitBtn.disabled = true;
+    clearSecret();
+    try {
+      await mutate(async () => {
+        const created = await api("POST", "/accounts/api-key", {
+          provider,
+          label,
+          api_key: apiKey,
+          capacity_weight: capacityRaw,
+          allow_overage: allowOverage,
+          tags,
+        });
+        const shownLabel = created?.config?.label || label;
+        toast(`Added API key account ${shownLabel}`, "ok");
+      });
+      dialog.close();
+    } catch (err) {
+      if (err.status === 401) {
+        dialog.close();
+      } else if (!err.quiet) {
+        showErr(err.message || "Could not add API key account.");
+      }
+    } finally {
+      clearSecret();
+      submitBtn.disabled = false;
+    }
+  });
+}
+
 // ---------------------------------------------------------------- toast
 
 let toastTimer;
@@ -558,6 +656,16 @@ function renderStatus() {
   const badge = $("role-badge");
   badge.dataset.role = role;
   badge.textContent = role === "unknown" ? "—" : role.toUpperCase();
+  const passthroughBadge = $("passthrough-badge");
+  if (passthroughBadge) passthroughBadge.hidden = !s.passthrough;
+  const addKeyBtn = $("add-api-key-btn");
+  if (addKeyBtn) {
+    const isStandby = role === "standby";
+    addKeyBtn.disabled = isStandby;
+    addKeyBtn.title = isStandby
+      ? "Standby hub is read-only; add API keys on the active primary"
+      : "Add an official provider API key to this hub's encrypted vault";
+  }
   const node = s.node_id ?? s.node?.id ?? "";
   const version = s.version ? ` · v${s.version}` : "";
   $("node-id").textContent = node ? `${node}${version}` : version.replace(" · ", "");
@@ -965,9 +1073,13 @@ function renderBoard() {
   const board = $("board");
   const now = Date.now();
   if (!state.accounts.length) {
-    board.replaceChildren(
-      h("p", { class: "empty" }, state.conn === "online" ? "No accounts yet. Add one with `switchgear login`." : "Waiting for accounts…"),
-    );
+    const emptyText =
+      state.conn !== "online"
+        ? "Waiting for accounts…"
+        : state.status?.passthrough
+          ? "No vaulted accounts — Transparent Pass-Through Mode is active for local CLIs, or click “+ Add API Key” to build a managed pool."
+          : "No accounts yet. Click “+ Add API Key” or run `switchgear accounts add-key`.";
+    board.replaceChildren(h("p", { class: "empty" }, emptyText));
     $("board-note").textContent = "";
     return;
   }
@@ -2367,6 +2479,7 @@ function startPolling() {
 // ---------------------------------------------------------------- boot
 
 wireKeyDialog();
+wireApiKeyDialog();
 wireRouting();
 wireCluster();
 wireFeed();

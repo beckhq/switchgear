@@ -1005,3 +1005,107 @@ async fn lists_models_with_static_fallback() {
     let ids: Vec<_> = fallback.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids, crate::FALLBACK_MODELS);
 }
+
+#[tokio::test]
+async fn default_oauth_client_id_is_empty_and_oauth_ops_return_actionable_protocol_error() {
+    let cfg = AnthropicConfig::default();
+    assert!(cfg.client_id.is_empty());
+
+    let provider = AnthropicProvider::new(cfg).unwrap();
+    let pkce = PkceChallenge::from_verifier("test-verifier", "test-state");
+
+    let check_err = |err: ProviderError| match err {
+        ProviderError::Protocol(msg) => {
+            assert!(msg.contains("providers.anthropic.oauth_client_id"), "{msg}");
+            assert!(
+                msg.contains("SWITCHGEAR_ANTHROPIC_OAUTH_CLIENT_ID"),
+                "{msg}"
+            );
+            assert!(msg.contains("switchgear accounts add-key"), "{msg}");
+            assert!(msg.contains("server.passthrough = true"), "{msg}");
+        }
+        other => panic!("expected ProviderError::Protocol, got {other:?}"),
+    };
+
+    check_err(provider.authorize_url(&pkce).unwrap_err());
+    check_err(provider.exchange_code("code-123", &pkce).await.unwrap_err());
+    let tokens = OAuthTokens {
+        access_token: SecretString::new("a"),
+        refresh_token: Some(SecretString::new("r")),
+        expires_at: None,
+        scopes: vec![],
+        token_type: "Bearer".into(),
+        last_refresh: None,
+    };
+    check_err(provider.refresh_oauth(&tokens).await.unwrap_err());
+}
+
+#[test]
+fn from_config_applies_explicit_oauth_client_id_and_base_url() {
+    let cfg = switchgear_core::AnthropicProviderConfig {
+        oauth_client_id: Some("  custom-oauth-id  ".into()),
+        base_url: Some("https://anthropic.example.test/".into()),
+    };
+    let provider = AnthropicProvider::from_config(&cfg).unwrap();
+    assert_eq!(provider.config().client_id, "custom-oauth-id");
+    assert_eq!(provider.config().base_url, "https://anthropic.example.test");
+}
+
+#[tokio::test]
+async fn proxy_passthrough_forwards_caller_auth_headers_and_parses_quota() {
+    let (tx, rx) = mpsc::channel(8);
+    let mock = StreamMock {
+        captured: Arc::default(),
+        body_rx: Arc::new(Mutex::new(Some(rx))),
+    };
+    let router = Router::new()
+        .route("/v1/messages", post(streaming_messages))
+        .with_state(mock.clone());
+    let origin = spawn(router).await;
+    let provider = provider(&origin);
+
+    let caller_headers = header_map(&[
+        ("Host", "127.0.0.1:8317"),
+        ("Authorization", "Bearer cli-own-oauth-token"),
+        ("Anthropic-Version", "2023-06-01"),
+        ("Anthropic-Beta", "claude-code-20250219,oauth-2025-04-20"),
+        ("Content-Type", "application/json"),
+        ("Accept", "text/event-stream"),
+    ]);
+    let req = ProxyRequest {
+        method: Method::POST,
+        path_and_query: "/v1/messages?beta=true".into(),
+        headers: caller_headers.clone(),
+        body: Bytes::from_static(br#"{"model":"claude-opus-5-5","stream":true,"messages":[]}"#),
+        model: Some("claude-opus-5-5".into()),
+    };
+
+    let resp = provider
+        .proxy_passthrough(req, &caller_headers)
+        .await
+        .unwrap();
+    assert_eq!(resp.status, StatusCode::OK);
+    let quota = resp.observed_quota.clone().unwrap();
+    assert!((quota.session_5h.as_ref().unwrap().utilization - 0.12).abs() < 1e-9);
+    assert!((quota.weekly_7d.as_ref().unwrap().utilization - 0.34).abs() < 1e-9);
+
+    let (headers, _) = mock.captured.lock().unwrap().clone().unwrap();
+    assert_eq!(headers["authorization"], "Bearer cli-own-oauth-token");
+    assert!(headers.get("x-api-key").is_none());
+    assert_eq!(
+        headers["anthropic-beta"],
+        "claude-code-20250219,oauth-2025-04-20"
+    );
+    assert_eq!(headers["anthropic-version"], "2023-06-01");
+
+    let (mut body, usage) = tap_usage(resp.body);
+    for chunk in SSE_CHUNKS {
+        tx.send(Ok(Bytes::from_static(chunk.as_bytes())))
+            .await
+            .unwrap();
+        read_chunk(&mut body, chunk).await;
+    }
+    drop(tx);
+    assert!(body.next().await.is_none());
+    assert_eq!(usage.lock().usage().cache_read_input_tokens, 4096);
+}

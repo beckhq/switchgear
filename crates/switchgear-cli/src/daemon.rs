@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use switchgear_cluster::ClusterCoordinator;
 use switchgear_core::{ClusterRole, SecretString, SwitchgearConfig};
-use switchgear_providers::default_registry;
+use switchgear_providers::ProviderRegistry;
 use switchgear_server::{
-    HubState, build_edge_router_with_key, build_hub_router, edge_forwarder, serve, shutdown_signal,
-    spawn_hub_background_tasks,
+    HubState, build_edge_router_with_key, build_hub_router, edge_forwarder, is_loopback_host,
+    serve, shutdown_signal, spawn_hub_background_tasks,
 };
 use switchgear_store::{FileStore, VaultCrypto, ensure_private_dir};
 use tokio::net::TcpListener;
@@ -93,21 +93,37 @@ pub async fn run_hub(config_path: &Path, config: SwitchgearConfig) -> Result<()>
             )?))
         }
     };
+    let providers = Arc::new(ProviderRegistry::from_config(&config.providers)?);
     let state = Arc::new(HubState::new(
         config.clone(),
         store.clone(),
-        Arc::new(default_registry()),
+        providers,
         coordinator,
     )?);
     let listener = bind(&config).await?;
+    let local_addr = listener.local_addr()?;
     tracing::info!(
         node = %config.cluster.node_id,
         role = %state.role(),
-        addr = %listener.local_addr()?,
+        addr = %local_addr,
         accounts = store.list_accounts().len(),
+        passthrough = config.server.passthrough,
         state_dir = %dir.display(),
         "switchgear hub listening"
     );
+    if config.server.passthrough {
+        if is_loopback_host(&config.server.host) {
+            tracing::info!(
+                addr = %local_addr,
+                "Transparent Pass-Through Mode active on loopback (zero-vault local CLI telemetry)"
+            );
+        } else {
+            tracing::warn!(
+                host = %config.server.host,
+                "server.passthrough is enabled on a non-loopback bind host; passthrough requests will be refused (401) for safety"
+            );
+        }
+    }
     let _tasks = spawn_hub_background_tasks(state.clone());
     let router = build_hub_router(state);
     run_until_shutdown(&config, |shutdown| serve(listener, router, shutdown)).await

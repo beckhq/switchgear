@@ -8,6 +8,8 @@ pub struct SwitchgearConfig {
     #[serde(default)]
     pub server: ServerConfig,
     #[serde(default)]
+    pub providers: ProvidersConfig,
+    #[serde(default)]
     pub routing: RoutingConfig,
     #[serde(default)]
     pub cluster: ClusterConfig,
@@ -17,6 +19,23 @@ pub struct SwitchgearConfig {
     pub compat: CompatConfig,
     #[serde(default)]
     pub observability: ObservabilityConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProvidersConfig {
+    #[serde(default)]
+    pub anthropic: AnthropicProviderConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AnthropicProviderConfig {
+    /// Explicit OAuth client ID opt-in for Anthropic subscription OAuth flows.
+    /// Falls back to `SWITCHGEAR_ANTHROPIC_OAUTH_CLIENT_ID` when omitted.
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
+    /// Optional Anthropic API origin override (default: `https://api.anthropic.com`).
+    #[serde(default)]
+    pub base_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +48,10 @@ pub struct ServerConfig {
     pub state_dir: Option<PathBuf>,
     #[serde(default = "default_shutdown_timeout")]
     pub shutdown_timeout_secs: u64,
+    /// Enable Transparent Pass-Through Mode on loopback: unmodified local CLIs can route
+    /// through the hub using their own upstream credentials without vault storage.
+    #[serde(default)]
+    pub passthrough: bool,
 }
 
 impl Default for ServerConfig {
@@ -38,6 +61,7 @@ impl Default for ServerConfig {
             port: default_port(),
             state_dir: None,
             shutdown_timeout_secs: default_shutdown_timeout(),
+            passthrough: false,
         }
     }
 }
@@ -221,6 +245,43 @@ mod tests {
         let serialized = toml::to_string_pretty(&cfg).expect("serialize toml");
         let parsed: SwitchgearConfig = toml::from_str(&serialized).expect("parse toml");
         assert_eq!(parsed.server.port, 8317);
+        assert!(!parsed.server.passthrough);
+        assert_eq!(parsed.providers.anthropic.oauth_client_id, None);
+        assert_eq!(parsed.providers.anthropic.base_url, None);
         assert_eq!(parsed.routing.policy, RoutingPolicy::DrainExpiring);
+    }
+
+    #[test]
+    fn legacy_config_without_providers_or_passthrough_parses() {
+        let legacy = r#"
+[server]
+host = "127.0.0.1"
+port = 8317
+"#;
+        let parsed: SwitchgearConfig = toml::from_str(legacy).expect("parse legacy toml");
+        assert!(!parsed.server.passthrough);
+        assert!(parsed.providers.anthropic.oauth_client_id.is_none());
+        assert!(parsed.providers.anthropic.base_url.is_none());
+
+        let with_new = r#"
+[server]
+host = "127.0.0.1"
+port = 8317
+passthrough = true
+
+[providers.anthropic]
+oauth_client_id = "custom-client-id"
+base_url = "https://api.example.test"
+"#;
+        let parsed: SwitchgearConfig = toml::from_str(with_new).expect("parse new toml");
+        assert!(parsed.server.passthrough);
+        assert_eq!(
+            parsed.providers.anthropic.oauth_client_id.as_deref(),
+            Some("custom-client-id")
+        );
+        assert_eq!(
+            parsed.providers.anthropic.base_url.as_deref(),
+            Some("https://api.example.test")
+        );
     }
 }

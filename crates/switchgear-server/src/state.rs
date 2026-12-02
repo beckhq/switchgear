@@ -87,8 +87,8 @@ impl HubState {
             config.observability.routing_event_buffer,
         );
         let (flow_tx, _rx) = tokio::sync::broadcast::channel(256);
-        let login_provider = AnthropicProvider::new(Default::default())
-            .map_err(|e| ServerError::Config(format!("http client: {e}")))?;
+        let login_provider = AnthropicProvider::from_config(&config.providers.anthropic)
+            .map_err(|e| ServerError::Config(format!("anthropic provider: {e}")))?;
         Ok(Self {
             config,
             store,

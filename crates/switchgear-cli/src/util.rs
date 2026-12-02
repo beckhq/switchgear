@@ -195,6 +195,10 @@ pub fn take_secret_field(value: &mut serde_json::Value, field: &str) -> Option<S
     }
 }
 
+pub fn stdin_is_terminal() -> bool {
+    io::stdin().is_terminal()
+}
+
 pub fn stdout_is_terminal() -> bool {
     io::stdout().is_terminal()
 }

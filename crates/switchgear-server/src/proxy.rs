@@ -6,12 +6,13 @@ use crate::state::HubState;
 use crate::{FORWARDED_HEADER, NODE_HEADER, SESSION_HEADER};
 use axum::Json;
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
 use futures_util::Stream;
-use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -31,26 +32,125 @@ const MAX_COOLDOWN_SECS: i64 = 7 * 24 * 3600;
 /// Cap on buffered non-streaming JSON bytes inspected for usage telemetry.
 const MAX_JSON_TAP_BYTES: usize = 4 * 1024 * 1024;
 
+/// Synthetic account ID used for Transparent Pass-Through Mode telemetry.
+const PASSTHROUGH_ACCOUNT_ID: &str = "passthrough";
+/// Synthetic client name used for Transparent Pass-Through Mode telemetry.
+const PASSTHROUGH_CLIENT_NAME: &str = "local-cli";
+
 /// `POST /v1/messages`, `POST /v1/messages/count_tokens`.
 pub(crate) async fn proxy(
     State(state): State<Arc<HubState>>,
+    extensions: Extensions,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(caller) = auth::client_caller(&state, &headers) else {
-        return unauthorized();
-    };
     let path_and_query = uri
         .path_and_query()
         .map_or_else(|| uri.path().to_string(), |pq| pq.as_str().to_string());
 
-    if let Some(resp) = forward_to_primary(&state, &method, &path_and_query, &headers, &body).await
-    {
-        return resp;
+    if let Some(caller) = auth::client_caller(&state, &headers) {
+        if let Some(resp) =
+            forward_to_primary(&state, &method, &path_and_query, &headers, &body).await
+        {
+            return resp;
+        }
+        return serve_locally(&state, &caller, method, path_and_query, headers, body).await;
     }
-    serve_locally(&state, &caller, method, path_and_query, headers, body).await
+
+    let peer_addr = extensions.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0);
+    if auth::can_passthrough(&state, &headers, peer_addr) {
+        return serve_passthrough(&state, method, path_and_query, headers, body).await;
+    }
+
+    unauthorized()
+}
+
+/// Transparent Pass-Through Mode: forwards an unmodified local CLI request straight to the
+/// upstream provider using the caller's own `Authorization` / `x-api-key` headers without
+/// storing or logging them, while capturing full TTFT, prompt-cache, quota, and flow telemetry.
+async fn serve_passthrough(
+    state: &Arc<HubState>,
+    method: Method,
+    path_and_query: String,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let model = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default();
+
+    let Some(adapter) = state.providers.get(ProviderKind::Anthropic) else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider_unavailable",
+            "no adapter registered for this provider",
+        );
+    };
+
+    let req = ProxyRequest {
+        method,
+        path_and_query,
+        headers: headers.clone(),
+        body,
+        model: (!model.is_empty()).then(|| model.clone()),
+    };
+    let started_at_instant = Instant::now();
+    match adapter.proxy_passthrough(req, &headers).await {
+        Ok(resp) => {
+            let ttft_ms =
+                Some(u64::try_from(started_at_instant.elapsed().as_millis()).unwrap_or(u64::MAX));
+            let account_id = AccountId::new(PASSTHROUGH_ACCOUNT_ID);
+            if let Some(quota) = resp.observed_quota.as_ref() {
+                state
+                    .telemetry()
+                    .record_quota_observation(&account_id, quota, Utc::now());
+            }
+            if resp.status.is_success() {
+                let policy = state.scheduler().policy();
+                state.emit_flow(LiveFlowEvent::RequestFlow {
+                    timestamp: Utc::now(),
+                    client_name: PASSTHROUGH_CLIENT_NAME.to_string(),
+                    scope_restricted: false,
+                    hub_id: state.node_id().to_string(),
+                    account_id: account_id.clone(),
+                    account_label: PASSTHROUGH_ACCOUNT_ID.to_string(),
+                    model: model.clone(),
+                    policy,
+                    via_affinity: false,
+                    cache_bust: false,
+                    ttft_ms,
+                    cache_hit_rate: None,
+                });
+            }
+            tracing::info!(
+                mode = "passthrough",
+                model = %model,
+                status = %resp.status,
+                "proxied"
+            );
+            let ctx = TelemetryContext {
+                account_id,
+                client_name: PASSTHROUGH_CLIENT_NAME.to_string(),
+                scope_summary: PASSTHROUGH_ACCOUNT_ID.to_string(),
+                restricted: false,
+                model,
+                ttft_ms,
+                cache_bust: false,
+            };
+            into_response(state, ctx, resp)
+        }
+        Err(err) => {
+            tracing::warn!(mode = "passthrough", error = %err, "upstream passthrough request failed");
+            json_error(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                "the upstream provider request failed",
+            )
+        }
+    }
 }
 
 /// A Standby sends client traffic to the active Primary, which owns session affinity

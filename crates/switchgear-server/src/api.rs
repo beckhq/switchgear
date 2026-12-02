@@ -27,8 +27,8 @@ use std::time::{Duration as StdDuration, Instant};
 use switchgear_cluster::{CLUSTER_AUTH_HEADER, ClusterError};
 use switchgear_core::{
     AccountConfig, AccountCredentials, AccountId, ClientKeyScope, ClusterRole, LiveFlowEvent,
-    OverrideKind, ProviderKind, RoutingPolicy, RoutingRequest, SecretString, TelemetrySnapshot,
-    TemporaryOverride, normalize_tags,
+    OverrideKind, ProviderError, ProviderKind, RoutingPolicy, RoutingRequest, SecretString,
+    TelemetrySnapshot, TemporaryOverride, normalize_tags,
 };
 use switchgear_providers::anthropic_oauth::PkceChallenge;
 use switchgear_scheduler::compute_pool_forecast;
@@ -45,6 +45,7 @@ pub(crate) fn router(state: Arc<HubState>) -> Router {
     Router::new()
         .route("/api/v1/status", get(status))
         .route("/api/v1/accounts", get(accounts).post(create_account))
+        .route("/api/v1/accounts/api-key", post(create_api_key_account))
         .route("/api/v1/accounts/{id}", delete(remove_account))
         .route("/api/v1/accounts/{id}/toggle", post(toggle_account))
         .route("/api/v1/accounts/{id}/tags", post(set_account_tags))
@@ -159,6 +160,7 @@ async fn status(State(state): State<Arc<HubState>>) -> Json<Value> {
         "accounts_total": accounts.len(),
         "accounts_active": active,
         "compat_cliproxy": state.config.compat.cliproxy,
+        "passthrough": state.config.server.passthrough,
         "primary_url": primary_url,
         "started_at": state.started_at,
     }))
@@ -343,6 +345,88 @@ async fn create_account(State(state): State<Arc<HubState>>, body: Bytes) -> Resp
         Err(r) => return *r,
     };
     save_account(&state, config, tags, AccountCredentials::ApiKey(api_key))
+}
+
+#[derive(Deserialize)]
+struct CreateApiKeyAccountBody {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    label: String,
+    api_key: String,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default, alias = "capacity")]
+    capacity_weight: Option<f64>,
+    #[serde(default)]
+    priority: Option<i32>,
+    #[serde(default)]
+    allow_overage: Option<bool>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+}
+
+/// `POST /api/v1/accounts/api-key`: first-class official API-key onboarding.
+/// Rejects duplicate account IDs with `409 Conflict` and never echoes `api_key`.
+async fn create_api_key_account(State(state): State<Arc<HubState>>, body: Bytes) -> Response {
+    if let Err(r) = require_active_writer(&state) {
+        return *r;
+    }
+    let body: CreateApiKeyAccountBody = match parse_json(&body) {
+        Ok(b) => b,
+        Err(r) => return *r,
+    };
+    let provider = match parse_provider(body.provider.as_deref()) {
+        Ok(p) => p,
+        Err(r) => return *r,
+    };
+    let api_key = SecretString::new(body.api_key.trim());
+    if api_key.is_empty() {
+        return bad_request("api_key must not be empty");
+    }
+    let mut config = match account_config(
+        body.id.as_deref(),
+        provider,
+        &body.label,
+        body.email,
+        body.capacity_weight,
+        body.priority,
+    ) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if let Some(allow_overage) = body.allow_overage {
+        config.allow_overage = allow_overage;
+    }
+    let tags = match body.tags.map(|t| validate_tags(t, "tags")).transpose() {
+        Ok(t) => t.unwrap_or_default(),
+        Err(r) => return *r,
+    };
+    config.tags = tags;
+
+    let id = config.id.clone();
+    if state.store.get_account(&id).is_some() {
+        return conflict(format!("account {id} already exists"));
+    }
+    if let Err(e) = state.store.upsert_account(config) {
+        return store_error(e);
+    }
+    if let Err(e) = state
+        .store
+        .update_credentials(&id, AccountCredentials::ApiKey(api_key))
+    {
+        return store_error(e);
+    }
+    if let Err(e) = state.store.reset_account_quota(&id) {
+        return store_error(e);
+    }
+    tracing::info!(account = %id, provider = %provider, "API-key account added");
+    state.push_snapshot_soon();
+    match state.store.get_account(&id) {
+        Some(record) => (StatusCode::CREATED, Json(record)).into_response(),
+        None => not_found("account vanished after saving"),
+    }
 }
 
 pub(crate) fn account_config(
@@ -1286,6 +1370,10 @@ async fn login_start(State(state): State<Arc<HubState>>) -> Response {
     let pkce = PkceChallenge::generate();
     let url = match state.login_provider.authorize_url(&pkce) {
         Ok(url) => url,
+        Err(ProviderError::Protocol(msg)) => {
+            tracing::warn!(error = %msg, "Anthropic OAuth client_id is not configured");
+            return json_error(StatusCode::BAD_REQUEST, "oauth_not_configured", msg);
+        }
         Err(e) => {
             tracing::warn!(error = %e, "cannot build authorize URL");
             return json_error(
@@ -1385,6 +1473,10 @@ async fn login_finish(State(state): State<Arc<HubState>>, body: Bytes) -> Respon
                 });
             }
             resp
+        }
+        Err(ProviderError::Protocol(msg)) => {
+            tracing::warn!(error = %msg, "Anthropic OAuth client_id is not configured");
+            json_error(StatusCode::BAD_REQUEST, "oauth_not_configured", msg)
         }
         Err(e) => {
             tracing::warn!(error = %e, "OAuth code exchange failed");

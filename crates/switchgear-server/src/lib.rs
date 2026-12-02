@@ -24,6 +24,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
+pub use auth::is_loopback_host;
 pub use background::{BackgroundTasks, shutdown_signal, spawn_hub_background_tasks};
 pub use edge::{build_edge_router, build_edge_router_with_key, edge_forwarder};
 pub use error::ServerError;

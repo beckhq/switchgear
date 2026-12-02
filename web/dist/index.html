@@ -19,6 +19,7 @@
         </svg>
         <span class="brand-name">switchgear</span>
         <span class="role-badge" id="role-badge" data-role="unknown">—</span>
+        <span class="passthrough-badge" id="passthrough-badge" hidden title="Transparent Pass-Through Mode active on loopback">PASSTHROUGH</span>
       </div>
       <div class="masthead-meta">
         <span class="node-id" id="node-id"></span>
@@ -50,7 +51,10 @@
       <section class="panel board" aria-labelledby="board-title">
         <header class="panel-head">
           <h2 id="board-title"><span class="plate">01</span>Quota &amp; pacing</h2>
-          <span class="panel-note" id="board-note"></span>
+          <div class="board-head-actions">
+            <span class="panel-note" id="board-note"></span>
+            <button class="btn btn-small btn-copper" id="add-api-key-btn" type="button" aria-haspopup="dialog">+ Add API Key</button>
+          </div>
         </header>
         <div id="board" class="board-body">
           <p class="empty">Waiting for accounts…</p>
@@ -127,6 +131,49 @@
           <button class="btn btn-ghost" type="button" id="key-clear">Forget key</button>
           <button class="btn btn-ghost" type="button" id="key-cancel">Cancel</button>
           <button class="btn btn-copper" type="submit" value="save">Connect</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="api-key-dialog" class="key-dialog api-key-dialog">
+      <form method="dialog" id="api-key-form" autocomplete="off">
+        <h2>Add API key account</h2>
+        <p>Sent directly to this hub's encrypted vault (<code>POST /api/v1/accounts/api-key</code>). Never stored in browser storage.</p>
+        <p class="key-reason" id="api-key-error" hidden></p>
+        <div class="dialog-row">
+          <label class="dialog-field" for="api-key-provider">
+            <span>Provider</span>
+            <select id="api-key-provider" name="provider">
+              <option value="anthropic" selected>Anthropic (x-api-key)</option>
+              <option value="openai">OpenAI</option>
+              <option value="gemini">Gemini / Vertex</option>
+              <option value="xai">xAI</option>
+            </select>
+          </label>
+          <label class="dialog-field dialog-field-narrow" for="api-key-capacity">
+            <span>Capacity</span>
+            <input type="number" id="api-key-capacity" name="capacity_weight" min="0.1" step="0.1" value="1" required />
+          </label>
+        </div>
+        <label class="dialog-field" for="api-key-label">
+          <span>Account label</span>
+          <input type="text" id="api-key-label" name="label" required autocomplete="off" spellcheck="false" placeholder="e.g. anthropic-work" />
+        </label>
+        <label class="dialog-field" for="api-key-secret">
+          <span>API key</span>
+          <input type="password" id="api-key-secret" name="api_key" required autocomplete="off" spellcheck="false" placeholder="sk-ant-…" />
+        </label>
+        <label class="dialog-field" for="api-key-tags">
+          <span>Tags (optional, comma-separated)</span>
+          <input type="text" id="api-key-tags" name="tags" autocomplete="off" spellcheck="false" placeholder="work, prod" />
+        </label>
+        <label class="dialog-check" for="api-key-overage-guard">
+          <input type="checkbox" id="api-key-overage-guard" name="overage_guard" checked />
+          <span>Overage guard enabled (stop routing before paid overage)</span>
+        </label>
+        <div class="dialog-actions">
+          <button class="btn btn-ghost" type="button" id="api-key-cancel">Cancel</button>
+          <button class="btn btn-copper" type="submit" id="api-key-submit">Add API Key</button>
         </div>
       </form>
     </dialog>

@@ -24,6 +24,8 @@ pub enum ProviderError {
     UpstreamClientError { status: StatusCode, message: String },
     #[error("upstream transport error: {0}")]
     Transport(String),
+    #[error("provider protocol error: {0}")]
+    Protocol(String),
     #[error("provider operation not supported: {0}")]
     Unsupported(String),
 }
@@ -93,6 +95,19 @@ pub trait ProviderAdapter: Send + Sync {
         creds: &AccountCredentials,
         req: ProxyRequest,
     ) -> Result<ProxyResponse, ProviderError>;
+
+    /// Forward a native API request using the caller's own upstream auth headers untouched
+    /// (Transparent Pass-Through Mode). Never stores or logs the caller's auth headers.
+    async fn proxy_passthrough(
+        &self,
+        _req: ProxyRequest,
+        _upstream_auth: &HeaderMap,
+    ) -> Result<ProxyResponse, ProviderError> {
+        Err(ProviderError::Unsupported(format!(
+            "transparent pass-through is not supported for provider {}",
+            self.kind()
+        )))
+    }
 
     /// Return models supported by this provider.
     async fn list_models(

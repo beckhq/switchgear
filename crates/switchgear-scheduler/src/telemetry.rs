@@ -376,7 +376,7 @@ impl TelemetryTracker {
                 .min_by(f64::total_cmp)
         });
 
-        let account_views = accounts
+        let mut account_views: Vec<AccountTelemetry> = accounts
             .iter()
             .map(|acct| {
                 let metrics = self
@@ -409,6 +409,30 @@ impl TelemetryTracker {
                 }
             })
             .collect();
+
+        // Surface synthetic accounts recorded in telemetry (e.g. `passthrough`) that have no
+        // stored vault record so per-account metrics remain visible in `/api/v1/telemetry`.
+        for (id, metrics) in &self.by_account {
+            if accounts.iter().any(|acct| &acct.config.id == id) {
+                continue;
+            }
+            let calibration = match self.calibration.get(id) {
+                Some(cal) => CalibratedCapacity {
+                    observed_weight: None,
+                    tokens_per_pct: cal.tokens_per_pct,
+                    confidence_ticks: cal.confidence_ticks,
+                },
+                None => CalibratedCapacity::default(),
+            };
+            account_views.push(AccountTelemetry {
+                account_id: id.clone(),
+                label: id.to_string(),
+                configured_capacity: 1.0,
+                metrics: metrics.clone(),
+                cache_hit_rate: metrics.cache_hit_rate(),
+                calibration,
+            });
+        }
 
         let clients = self
             .clients

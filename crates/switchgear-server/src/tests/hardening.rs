@@ -325,6 +325,12 @@ async fn standby_rejects_mutating_management_calls_with_409() {
         ),
         send_json(
             "POST",
+            "/api/v1/accounts/api-key",
+            mgmt,
+            json!({"label": "Acct E", "api_key": "sk-test-d"}),
+        ),
+        send_json(
+            "POST",
             "/api/v1/accounts/acct-c/toggle",
             mgmt,
             json!({"enabled": false}),

@@ -13,9 +13,13 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::Duration;
 use switchgear_core::{
-    AccountCredentials, ModelInfo, OAuthTokens, OverageState, ProviderAdapter, ProviderError,
-    ProviderKind, ProxyRequest, ProxyResponse, QuotaSnapshot, WindowState, WindowStatus,
+    AccountCredentials, AnthropicProviderConfig, ModelInfo, OAuthTokens, OverageState,
+    ProviderAdapter, ProviderError, ProviderKind, ProxyRequest, ProxyResponse, QuotaSnapshot,
+    WindowState, WindowStatus,
 };
+
+/// Environment variable supplying an explicit Anthropic OAuth client ID when not set in config.
+pub const ANTHROPIC_OAUTH_CLIENT_ID_ENV: &str = "SWITCHGEAR_ANTHROPIC_OAUTH_CLIENT_ID";
 
 /// Length of the 5-hour session window, in seconds.
 pub const SESSION_WINDOW_SECS: u64 = 5 * 60 * 60;
@@ -80,7 +84,7 @@ impl Default for AnthropicConfig {
             authorize_url: "https://claude.ai/oauth/authorize".into(),
             token_url: "https://console.anthropic.com/v1/oauth/token".into(),
             usage_url: "https://api.anthropic.com/api/oauth/usage".into(),
-            client_id: "9d1c250a-e61b-44d9-88ed-5944d1962f5e".into(),
+            client_id: String::new(),
             scopes: ["org:create_api_key", "user:profile", "user:inference"]
                 .map(String::from)
                 .to_vec(),
@@ -95,6 +99,36 @@ impl Default for AnthropicConfig {
 }
 
 impl AnthropicConfig {
+    /// Builds an [`AnthropicConfig`] from user configuration, falling back to
+    /// [`ANTHROPIC_OAUTH_CLIENT_ID_ENV`] when `cfg.oauth_client_id` is unset or blank.
+    pub fn from_provider_config(cfg: &AnthropicProviderConfig) -> Self {
+        let mut out = Self::default();
+        if let Some(id) = cfg
+            .oauth_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var(ANTHROPIC_OAUTH_CLIENT_ID_ENV)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+        {
+            out.client_id = id;
+        }
+        if let Some(base) = cfg
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.base_url = base.trim_end_matches('/').to_string();
+        }
+        out
+    }
+
     /// Default settings with every endpoint served from one origin (a mock or test server):
     /// `{origin}/oauth/authorize`, `{origin}/v1/oauth/token`, `{origin}/api/oauth/usage`.
     pub fn single_origin(origin: &str) -> Self {
@@ -104,6 +138,7 @@ impl AnthropicConfig {
             authorize_url: format!("{origin}/oauth/authorize"),
             token_url: format!("{origin}/v1/oauth/token"),
             usage_url: format!("{origin}/api/oauth/usage"),
+            client_id: "test-client-id".into(),
             ..Self::default()
         }
     }
@@ -136,9 +171,84 @@ impl AnthropicProvider {
         Ok(Self { config, client })
     }
 
+    /// Builds a provider from `[providers.anthropic]` config plus `SWITCHGEAR_ANTHROPIC_OAUTH_CLIENT_ID`.
+    pub fn from_config(cfg: &AnthropicProviderConfig) -> Result<Self, ProviderError> {
+        Self::new(AnthropicConfig::from_provider_config(cfg))
+    }
+
     /// Uses a caller-supplied client (shared pools, custom TLS). It should not follow redirects.
     pub fn with_client(config: AnthropicConfig, client: reqwest::Client) -> Self {
         Self { config, client }
+    }
+
+    /// Transparent Pass-Through Mode: forwards the caller's request and exact upstream auth
+    /// headers (`authorization` / `x-api-key`) to `{base_url}{req.path_and_query}` without
+    /// storing or logging the caller's credentials. Preserves streaming SSE and non-streaming
+    /// responses and passively parses `Anthropic-Ratelimit-Unified-*` quota headers.
+    pub async fn proxy_passthrough(
+        &self,
+        req: ProxyRequest,
+        upstream_auth: &HeaderMap,
+    ) -> Result<ProxyResponse, ProviderError> {
+        let url = self.upstream_url(&req.path_and_query)?;
+        let mut headers = forward_request_headers(&req.headers);
+        if !headers.contains_key(&ANTHROPIC_VERSION) {
+            if let Some(version) = upstream_auth.get(&ANTHROPIC_VERSION) {
+                headers.insert(ANTHROPIC_VERSION, version.clone());
+            } else {
+                headers.insert(
+                    ANTHROPIC_VERSION,
+                    header_value(&self.config.anthropic_version)?,
+                );
+            }
+        }
+        if !headers.contains_key(&ANTHROPIC_BETA) {
+            for beta in upstream_auth.get_all(&ANTHROPIC_BETA) {
+                headers.append(ANTHROPIC_BETA, beta.clone());
+            }
+        }
+
+        let mut has_auth = false;
+        if let Some(auth) = upstream_auth.get(header::AUTHORIZATION) {
+            let mut sensitive = auth.clone();
+            sensitive.set_sensitive(true);
+            headers.insert(header::AUTHORIZATION, sensitive);
+            has_auth = true;
+        }
+        if let Some(key) = upstream_auth.get(&X_API_KEY) {
+            let mut sensitive = key.clone();
+            sensitive.set_sensitive(true);
+            headers.insert(X_API_KEY, sensitive);
+            has_auth = true;
+        }
+        if !has_auth {
+            return Err(ProviderError::AuthFailed {
+                message: "passthrough request is missing authorization or x-api-key header".into(),
+            });
+        }
+
+        let resp = self
+            .client
+            .request(req.method, url)
+            .headers(headers)
+            .body(req.body)
+            .send()
+            .await
+            .map_err(transport_err)?;
+
+        let quota = parse_quota_headers(resp.headers(), req.model.as_deref());
+        let status = resp.status();
+        let headers = forward_response_headers(resp.headers());
+        let body = resp
+            .bytes_stream()
+            .map(|chunk| chunk.map_err(transport_err))
+            .boxed();
+        Ok(ProxyResponse {
+            status,
+            headers,
+            body,
+            observed_quota: quota,
+        })
     }
 
     pub fn config(&self) -> &AnthropicConfig {
@@ -300,6 +410,14 @@ impl ProviderAdapter for AnthropicProvider {
             body,
             observed_quota: quota,
         })
+    }
+
+    async fn proxy_passthrough(
+        &self,
+        req: ProxyRequest,
+        upstream_auth: &HeaderMap,
+    ) -> Result<ProxyResponse, ProviderError> {
+        Self::proxy_passthrough(self, req, upstream_auth).await
     }
 
     async fn list_models(

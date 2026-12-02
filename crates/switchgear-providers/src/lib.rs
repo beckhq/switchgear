@@ -15,8 +15,8 @@ pub mod sse;
 pub mod xai;
 
 pub use anthropic::{
-    AnthropicConfig, AnthropicProvider, FALLBACK_MODELS, model_family, parse_oauth_usage,
-    parse_quota_headers,
+    ANTHROPIC_OAUTH_CLIENT_ID_ENV, AnthropicConfig, AnthropicProvider, FALLBACK_MODELS,
+    model_family, parse_oauth_usage, parse_quota_headers,
 };
 pub use anthropic_oauth::{
     PkceChallenge, build_authorize_url, exchange_authorization_code, refresh_oauth_tokens,
