@@ -262,15 +262,32 @@ pub fn install(role: ServiceRole, config: &Path, dry_run: bool) -> Result<()> {
         Platform::MacOs => {
             std::fs::create_dir_all(home()?.join("Library/Logs/switchgear"))?;
             let domain = format!("gui/{}", uid()?);
-            // Unload any previous instance; failure just means it was not loaded.
-            let _ = run(
-                "launchctl",
-                &["bootout", &format!("{domain}/{}", launchd_label(role))],
-            );
-            run_checked(
-                "launchctl",
-                &["bootstrap", &domain, &file.display().to_string()],
-            )?;
+            let service = format!("{domain}/{}", launchd_label(role));
+            if unchanged && run("launchctl", &["kickstart", "-k", &service]).is_ok() {
+                // Service was already loaded with identical plist; restarted in place.
+            } else {
+                // Unload any previous instance; failure just means it was not loaded.
+                let _ = run("launchctl", &["bootout", &service]);
+                let plist = file.display().to_string();
+                let mut last_err = None;
+                for attempt in 0..10 {
+                    match run_checked("launchctl", &["bootstrap", &domain, &plist]) {
+                        Ok(()) => {
+                            last_err = None;
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            if attempt < 9 {
+                                std::thread::sleep(std::time::Duration::from_millis(150));
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = last_err {
+                    return Err(e);
+                }
+            }
         }
         Platform::Linux => {
             run_checked("systemctl", &["--user", "daemon-reload"])?;
