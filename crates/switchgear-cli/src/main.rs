@@ -93,6 +93,29 @@ enum Commands {
         #[command(flatten)]
         cfg: ConfigArg,
     },
+    /// Pool fuel gauge, burn rate, runway, and expiry-waste forecast
+    Forecast {
+        /// Filter to a single provider (e.g. anthropic)
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        json: bool,
+        /// Hub base URL (default: the local daemon); key from $SWITCHGEAR_MANAGEMENT_KEY
+        #[arg(long)]
+        url: Option<String>,
+        #[command(flatten)]
+        cfg: ConfigArg,
+    },
+    /// Rolling token telemetry, prompt-cache savings, TTFT, and empirical capacity
+    Telemetry {
+        #[arg(long)]
+        json: bool,
+        /// Hub base URL (default: the local daemon); key from $SWITCHGEAR_MANAGEMENT_KEY
+        #[arg(long)]
+        url: Option<String>,
+        #[command(flatten)]
+        cfg: ConfigArg,
+    },
     /// Preflight checks: config, permissions, daemon, Tailscale, accounts, overage guard
     Doctor {
         #[arg(long)]
@@ -285,6 +308,13 @@ enum PeerAction {
     },
     /// Planned failback: run on the standby that should become primary
     Failback,
+    /// Transfer primary leadership to a specific hub
+    Promote { hub_id: String },
+    /// Run a live step-down + failback round-trip failover drill
+    Drill {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -404,6 +434,19 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             let path = config_path(cfg.config.as_deref())?;
             ops::status(&path, json, url.as_deref()).await?;
         }
+        Commands::Forecast {
+            provider,
+            json,
+            url,
+            cfg,
+        } => {
+            let path = config_path(cfg.config.as_deref())?;
+            ops::forecast(&path, provider.as_deref(), json, url.as_deref()).await?;
+        }
+        Commands::Telemetry { json, url, cfg } => {
+            let path = config_path(cfg.config.as_deref())?;
+            ops::telemetry(&path, json, url.as_deref()).await?;
+        }
         Commands::Doctor { json, cfg } => {
             let path = config_path(cfg.config.as_deref())?;
             if !doctor::doctor(&path, json).await? {
@@ -469,6 +512,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 PeerAction::ExportPsk => setup::export_psk(&path)?,
                 PeerAction::Status { json } => ops::peer_status(&path, json).await?,
                 PeerAction::Failback => ops::peer_failback(&path).await?,
+                PeerAction::Promote { hub_id } => ops::peer_promote(&path, &hub_id).await?,
+                PeerAction::Drill { json } => ops::peer_drill(&path, json).await?,
             }
         }
         Commands::Service { action, cfg } => {
@@ -585,6 +630,16 @@ mod tests {
                 "k",
             ],
             vec!["switchgear", "status", "--json"],
+            vec!["switchgear", "forecast"],
+            vec![
+                "switchgear",
+                "forecast",
+                "--provider",
+                "anthropic",
+                "--json",
+            ],
+            vec!["switchgear", "telemetry"],
+            vec!["switchgear", "telemetry", "--json"],
             vec!["switchgear", "doctor", "--json"],
             vec![
                 "switchgear",
@@ -610,6 +665,9 @@ mod tests {
             vec!["switchgear", "peer", "export-psk"],
             vec!["switchgear", "peer", "status", "--json"],
             vec!["switchgear", "peer", "failback"],
+            vec!["switchgear", "peer", "promote", "hub-b"],
+            vec!["switchgear", "peer", "drill"],
+            vec!["switchgear", "peer", "drill", "--json"],
             vec![
                 "switchgear",
                 "service",
@@ -742,5 +800,60 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         assert!(Cli::try_parse_from(["switchgear", "edge", "set-key"]).is_err());
+    }
+
+    #[test]
+    fn parses_v015_forecast_telemetry_and_peer_commands() {
+        let cli = Cli::try_parse_from([
+            "switchgear",
+            "forecast",
+            "--provider",
+            "anthropic",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Forecast {
+                provider,
+                json,
+                url,
+                ..
+            } => {
+                assert_eq!(provider.as_deref(), Some("anthropic"));
+                assert!(json);
+                assert!(url.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["switchgear", "telemetry", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Telemetry {
+                json: true,
+                url: None,
+                ..
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["switchgear", "peer", "promote", "hub-2"]).unwrap();
+        match cli.command {
+            Commands::Peer {
+                action: PeerAction::Promote { hub_id },
+                ..
+            } => assert_eq!(hub_id, "hub-2"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["switchgear", "peer", "drill", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Peer {
+                action: PeerAction::Drill { json: true },
+                ..
+            }
+        ));
+
+        assert!(Cli::try_parse_from(["switchgear", "peer", "promote"]).is_err());
     }
 }

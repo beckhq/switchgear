@@ -221,3 +221,46 @@ fn pin_on_another_account_beats_affinity() {
     assert!(d.via_override);
     assert!(!d.via_affinity);
 }
+
+#[test]
+fn bound_account_returns_active_binding_and_none_after_ttl_expiry() {
+    let mut sched = Scheduler::new(config(RoutingPolicy::DrainExpiring));
+    let accounts = pool();
+    let req = session_request("conv-cache");
+
+    // Unbound initially.
+    assert_eq!(sched.bound_account("conv-cache", t0()), None);
+
+    // First select binds to acct-a.
+    let first = sched.select(&accounts, &req, t0()).unwrap();
+    assert_eq!(first.account_id, id("acct-a"));
+    assert_eq!(sched.bound_account("conv-cache", t0()), Some(id("acct-a")));
+    assert_eq!(
+        sched.bound_account("conv-cache", t0() + minutes(59)),
+        Some(id("acct-a"))
+    );
+
+    // Non-mutating: checking at expiry does not delete the entry for earlier timestamps,
+    // and returns None at/after expiry (default TTL is 60m).
+    assert_eq!(sched.bound_account("conv-cache", t0() + minutes(60)), None);
+    assert_eq!(sched.bound_account("conv-cache", t0() + minutes(61)), None);
+    assert_eq!(
+        sched.bound_account("conv-cache", t0() + minutes(30)),
+        Some(id("acct-a")),
+        "bound_account must not mutate affinity state"
+    );
+
+    // Failover switches away from warm session: caller can detect cache_bust by comparing
+    // bound_account before select vs. selected account_id.
+    let prev = sched.bound_account("conv-cache", t0() + minutes(5));
+    let mut retry = req.clone();
+    retry.exclude.push(id("acct-a"));
+    let second = sched.select(&accounts, &retry, t0() + minutes(5)).unwrap();
+    assert_eq!(prev, Some(id("acct-a")));
+    assert_eq!(second.account_id, id("acct-b"));
+    assert_ne!(prev, Some(second.account_id));
+    assert_eq!(
+        sched.bound_account("conv-cache", t0() + minutes(6)),
+        Some(id("acct-b"))
+    );
+}

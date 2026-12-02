@@ -36,6 +36,17 @@
     <div class="banner" id="banner" hidden></div>
 
     <main class="console">
+      <section class="panel telemetry-panel" aria-labelledby="telemetry-title">
+        <header class="panel-head">
+          <h2 id="telemetry-title"><span class="plate">00</span>Pool telemetry &amp; fuel gauge</h2>
+          <span class="panel-note" id="telemetry-note"></span>
+        </header>
+        <div id="waste-banner" class="waste-banner" role="alert" hidden></div>
+        <div id="telemetry-strip" class="telemetry-grid">
+          <p class="empty">Waiting for pool telemetry…</p>
+        </div>
+      </section>
+
       <section class="panel board" aria-labelledby="board-title">
         <header class="panel-head">
           <h2 id="board-title"><span class="plate">01</span>Quota &amp; pacing</h2>
@@ -70,17 +81,28 @@
           </form>
           <div id="explain" class="explain"></div>
         </section>
-
-        <section class="panel" aria-labelledby="cluster-title">
-          <header class="panel-head">
-            <h2 id="cluster-title"><span class="plate">03</span>Cluster</h2>
-            <button class="btn btn-small" id="failback" type="button">Planned failback</button>
-          </header>
-          <div id="cluster" class="cluster">
-            <p class="empty">No cluster data yet.</p>
-          </div>
-        </section>
       </div>
+
+      <section class="panel topology-panel" aria-labelledby="cluster-title">
+        <header class="panel-head topology-head">
+          <div class="topology-title-group">
+            <h2 id="cluster-title"><span class="plate">03</span>Live topology &amp; cluster flow</h2>
+            <span class="stream-badge" id="stream-badge" data-state="idle" title="Live SSE request &amp; topology stream">
+              <span class="lamp" aria-hidden="true"></span>
+              <span class="stream-badge-text">stream idle</span>
+            </span>
+          </div>
+          <div class="topology-actions">
+            <button class="btn btn-small" id="failover-drill" type="button">Failover drill</button>
+            <button class="btn btn-small" id="failback" type="button">Planned failback</button>
+          </div>
+        </header>
+        <div id="topology-wrap" class="topology-wrap"></div>
+        <div id="flow-ticker" class="flow-ticker" aria-live="polite" hidden></div>
+        <div id="cluster" class="cluster cluster-grid">
+          <p class="empty">No cluster data yet.</p>
+        </div>
+      </section>
 
       <section class="panel feed-panel" aria-labelledby="feed-title">
         <header class="panel-head">

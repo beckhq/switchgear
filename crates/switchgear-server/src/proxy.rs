@@ -9,21 +9,27 @@ use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
-use futures_util::StreamExt;
+use futures_util::Stream;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use serde_json::{Value, json};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Instant;
 use switchgear_core::{
-    AccountCredentials, AccountId, ClusterRole, ModelInfo, ProviderAdapter, ProviderError,
-    ProviderKind, ProxyBodyStream, ProxyRequest, ProxyResponse, QuotaSnapshot, RoutingRequest,
-    WindowStatus,
+    AccountCredentials, AccountId, ClusterRole, LiveFlowEvent, ModelInfo, ProviderAdapter,
+    ProviderError, ProviderKind, ProxyBodyStream, ProxyRequest, ProxyResponse, QuotaSnapshot,
+    RoutingRequest, WindowStatus,
 };
-use switchgear_providers::{FALLBACK_MODELS, tap_usage};
+use switchgear_providers::{FALLBACK_MODELS, UsageHandle, tap_usage, usage_from_message_json};
+use switchgear_scheduler::RequestTelemetryInput;
 
 /// Refresh OAuth access tokens this close to expiry.
 const REFRESH_MARGIN_SECS: i64 = 5 * 60;
 /// Longest cooldown applied from a single rate-limit answer.
 const MAX_COOLDOWN_SECS: i64 = 7 * 24 * 3600;
+/// Cap on buffered non-streaming JSON bytes inspected for usage telemetry.
+const MAX_JSON_TAP_BYTES: usize = 4 * 1024 * 1024;
 
 /// `POST /v1/messages`, `POST /v1/messages/count_tokens`.
 pub(crate) async fn proxy(
@@ -126,6 +132,11 @@ async fn serve_locally(
         );
     };
 
+    let (client_name, scope_summary, restricted) = caller.telemetry_identity();
+    let prev_bound = session_key
+        .as_deref()
+        .and_then(|sk| state.scheduler().bound_account(sk, Utc::now()));
+
     let attempts = state.config.routing.max_failover_attempts.max(1);
     let mut exclude: Vec<AccountId> = Vec::new();
     let mut tried = 0usize;
@@ -142,8 +153,15 @@ async fn serve_locally(
         let Some(decision) = state.scheduler().select(&accounts, &request, now) else {
             break;
         };
+        let cache_bust = prev_bound
+            .as_ref()
+            .is_some_and(|prev| prev != &decision.account_id);
         tried += 1;
         let id = decision.account_id;
+        let account_label = accounts
+            .iter()
+            .find(|a| a.config.id == id)
+            .map_or_else(|| id.to_string(), |a| a.config.label.clone());
 
         let Some(creds) = state.store.get_credentials(&id) else {
             tracing::warn!(account = %id, "account has no credentials; skipping");
@@ -178,11 +196,40 @@ async fn serve_locally(
         // Taken before the request goes out: a cooldown recorded after this instant (by a
         // concurrent request) is newer than this request's outcome and must survive it.
         let started_at = Utc::now();
+        let started_at_instant = Instant::now();
         match adapter.proxy_request(&creds, req).await {
             Ok(resp) => {
+                let ttft_ms = Some(
+                    u64::try_from(started_at_instant.elapsed().as_millis()).unwrap_or(u64::MAX),
+                );
                 record_success(state, &id, started_at, resp.observed_quota.clone());
+                if resp.status.is_success() {
+                    state.emit_flow(LiveFlowEvent::RequestFlow {
+                        timestamp: Utc::now(),
+                        client_name: client_name.clone(),
+                        scope_restricted: restricted,
+                        hub_id: state.node_id().to_string(),
+                        account_id: id.clone(),
+                        account_label,
+                        model: model.clone(),
+                        policy: decision.policy,
+                        via_affinity: decision.via_affinity,
+                        cache_bust,
+                        ttft_ms,
+                        cache_hit_rate: None,
+                    });
+                }
                 tracing::info!(account = %id, model = %model, status = %resp.status, "proxied");
-                return into_response(state, id, &model, resp);
+                let ctx = TelemetryContext {
+                    account_id: id,
+                    client_name,
+                    scope_summary,
+                    restricted,
+                    model,
+                    ttft_ms,
+                    cache_bust,
+                };
+                return into_response(state, ctx, resp);
             }
             Err(err) if err.is_retryable_failover() => {
                 tracing::warn!(account = %id, error = %err, "pre-stream failure; failing over");
@@ -359,10 +406,13 @@ fn record_success(
     started_at: DateTime<Utc>,
     quota: Option<QuotaSnapshot>,
 ) {
-    if let Some(quota) = quota
-        && let Err(e) = state.store.update_quota(id, quota)
-    {
-        tracing::warn!(account = %id, error = %e, "failed to record quota");
+    if let Some(quota) = quota {
+        state
+            .telemetry()
+            .record_quota_observation(id, &quota, Utc::now());
+        if let Err(e) = state.store.update_quota(id, quota) {
+            tracing::warn!(account = %id, error = %e, "failed to record quota");
+        }
     }
     if let Err(e) = state
         .store
@@ -405,10 +455,11 @@ fn handle_retryable(state: &HubState, id: &AccountId, err: ProviderError, now: D
             quota,
         } => {
             let until = cooldown_until(state, retry_after_secs, quota.as_deref(), now);
-            if let Some(quota) = quota
-                && let Err(e) = state.store.update_quota(id, *quota)
-            {
-                tracing::warn!(account = %id, error = %e, "failed to record quota");
+            if let Some(quota) = quota {
+                state.telemetry().record_quota_observation(id, &quota, now);
+                if let Err(e) = state.store.update_quota(id, *quota) {
+                    tracing::warn!(account = %id, error = %e, "failed to record quota");
+                }
             }
             record_failure(state, id, "rate limited by upstream (429)", Some(until));
         }
@@ -456,29 +507,178 @@ pub(crate) fn cooldown_until(
     }
 }
 
-fn into_response(state: &HubState, id: AccountId, model: &str, resp: ProxyResponse) -> Response {
-    let streaming = resp
+struct TelemetryContext {
+    account_id: AccountId,
+    client_name: String,
+    scope_summary: String,
+    restricted: bool,
+    model: String,
+    ttft_ms: Option<u64>,
+    cache_bust: bool,
+}
+
+struct SseTelemetryStream {
+    inner: ProxyBodyStream,
+    usage: UsageHandle,
+    state: Arc<HubState>,
+    ctx: Option<TelemetryContext>,
+    record_usage: bool,
+}
+
+impl SseTelemetryStream {
+    fn record_once(&mut self) {
+        let Some(ctx) = self.ctx.take() else {
+            return;
+        };
+        let event = {
+            let mut tap = self.usage.lock();
+            tap.finish();
+            tap.event()
+        };
+        let model = event
+            .model
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| ctx.model.clone());
+        tracing::debug!(
+            account = %ctx.account_id,
+            model = %model,
+            input_tokens = event.usage.input_tokens,
+            output_tokens = event.usage.output_tokens,
+            cache_read_input_tokens = event.usage.cache_read_input_tokens,
+            cache_creation_input_tokens = event.usage.cache_creation_input_tokens,
+            "stream finished"
+        );
+        if self.record_usage {
+            self.state
+                .telemetry()
+                .record_request(RequestTelemetryInput {
+                    timestamp: Utc::now(),
+                    account_id: ctx.account_id,
+                    client_name: ctx.client_name,
+                    scope_summary: ctx.scope_summary,
+                    restricted: ctx.restricted,
+                    model,
+                    usage: event.usage,
+                    ttft_ms: ctx.ttft_ms,
+                    cache_bust: ctx.cache_bust,
+                });
+        }
+    }
+}
+
+impl Stream for SseTelemetryStream {
+    type Item = Result<Bytes, ProviderError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let poll = self.inner.as_mut().poll_next(cx);
+        if matches!(poll, Poll::Ready(None)) {
+            self.record_once();
+        }
+        poll
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for SseTelemetryStream {
+    fn drop(&mut self) {
+        self.record_once();
+    }
+}
+
+struct JsonUsageTapStream {
+    inner: ProxyBodyStream,
+    buf: Vec<u8>,
+    overflowed: bool,
+    state: Arc<HubState>,
+    ctx: Option<TelemetryContext>,
+}
+
+impl JsonUsageTapStream {
+    fn record_once(&mut self) {
+        let Some(ctx) = self.ctx.take() else {
+            return;
+        };
+        if self.overflowed {
+            return;
+        }
+        if let Some(event) = usage_from_message_json(&self.buf) {
+            let model = event
+                .model
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| ctx.model.clone());
+            self.state
+                .telemetry()
+                .record_request(RequestTelemetryInput {
+                    timestamp: Utc::now(),
+                    account_id: ctx.account_id,
+                    client_name: ctx.client_name,
+                    scope_summary: ctx.scope_summary,
+                    restricted: ctx.restricted,
+                    model,
+                    usage: event.usage,
+                    ttft_ms: ctx.ttft_ms,
+                    cache_bust: ctx.cache_bust,
+                });
+        }
+    }
+}
+
+impl Stream for JsonUsageTapStream {
+    type Item = Result<Bytes, ProviderError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let poll = self.inner.as_mut().poll_next(cx);
+        match &poll {
+            Poll::Ready(Some(Ok(chunk))) => {
+                if !self.overflowed {
+                    if self.buf.len().saturating_add(chunk.len()) <= MAX_JSON_TAP_BYTES {
+                        self.buf.extend_from_slice(chunk);
+                    } else {
+                        self.overflowed = true;
+                        self.buf.clear();
+                    }
+                }
+            }
+            Poll::Ready(None) => {
+                self.record_once();
+            }
+            _ => {}
+        }
+        poll
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+fn into_response(state: &Arc<HubState>, ctx: TelemetryContext, resp: ProxyResponse) -> Response {
+    let content_type = resp
         .headers
         .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim_start().starts_with("text/event-stream"));
+        .and_then(|v| v.to_str().ok());
+    let streaming = content_type.is_some_and(|v| v.trim_start().starts_with("text/event-stream"));
+    let is_json = content_type.is_some_and(|v| v.to_ascii_lowercase().contains("json"));
     let body: ProxyBodyStream = if streaming {
         let (tapped, usage) = tap_usage(resp.body);
-        let model = model.to_string();
-        let tail = futures_util::stream::once(async move {
-            let event = usage.snapshot();
-            tracing::debug!(
-                account = %id,
-                model = %event.model.unwrap_or(model),
-                input_tokens = event.usage.input_tokens,
-                output_tokens = event.usage.output_tokens,
-                cache_read_input_tokens = event.usage.cache_read_input_tokens,
-                cache_creation_input_tokens = event.usage.cache_creation_input_tokens,
-                "stream finished"
-            );
+        Box::pin(SseTelemetryStream {
+            inner: tapped,
+            usage,
+            state: Arc::clone(state),
+            ctx: Some(ctx),
+            record_usage: resp.status.is_success(),
         })
-        .filter_map(|()| async { None });
-        Box::pin(tapped.chain(tail))
+    } else if resp.status.is_success() && is_json {
+        Box::pin(JsonUsageTapStream {
+            inner: resp.body,
+            buf: Vec::new(),
+            overflowed: false,
+            state: Arc::clone(state),
+            ctx: Some(ctx),
+        })
     } else {
         resp.body
     };

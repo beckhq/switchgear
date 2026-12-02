@@ -12,24 +12,34 @@ use crate::state::{HubState, MAX_PENDING_LOGINS, PendingLogin};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
 use axum::middleware::Next;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
-use http::StatusCode;
+use futures_util::StreamExt;
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::convert::Infallible;
 use std::sync::Arc;
-use switchgear_cluster::ClusterError;
+use std::time::{Duration as StdDuration, Instant};
+use switchgear_cluster::{CLUSTER_AUTH_HEADER, ClusterError};
 use switchgear_core::{
-    AccountConfig, AccountCredentials, AccountId, ClientKeyScope, OverrideKind, ProviderKind,
-    RoutingPolicy, RoutingRequest, SecretString, TemporaryOverride, normalize_tags,
+    AccountConfig, AccountCredentials, AccountId, ClientKeyScope, ClusterRole, LiveFlowEvent,
+    OverrideKind, ProviderKind, RoutingPolicy, RoutingRequest, SecretString, TelemetrySnapshot,
+    TemporaryOverride, normalize_tags,
 };
 use switchgear_providers::anthropic_oauth::PkceChallenge;
+use switchgear_scheduler::compute_pool_forecast;
 use switchgear_store::VaultCrypto;
 
 /// Longest operator override accepted (30 days).
 const MAX_OVERRIDE_SECS: u64 = 30 * 24 * 3600;
+/// Internal peer-to-peer promote endpoint behind `X-Switchgear-Cluster-Auth`.
+pub(crate) const PATH_INTERNAL_PROMOTE: &str = "/internal/cluster/promote";
+/// Max response bytes read from an internal peer promote call.
+const MAX_INTERNAL_RESP_BYTES: usize = 64 * 1024;
 
 pub(crate) fn router(state: Arc<HubState>) -> Router {
     Router::new()
@@ -46,8 +56,13 @@ pub(crate) fn router(state: Arc<HubState>) -> Router {
             delete(clear_override),
         )
         .route("/api/v1/events", get(events))
+        .route("/api/v1/telemetry", get(telemetry))
+        .route("/api/v1/forecast", get(forecast))
+        .route("/api/v1/stream", get(stream))
         .route("/api/v1/cluster/peers", get(peers))
         .route("/api/v1/cluster/failback", post(failback))
+        .route("/api/v1/cluster/transfer", post(transfer))
+        .route("/api/v1/cluster/drill", post(drill))
         .route("/api/v1/cluster/psk", post(ensure_psk))
         .route("/api/v1/keys", get(list_keys).post(mint_key))
         .route("/api/v1/keys/{name}", delete(revoke_key))
@@ -546,7 +561,77 @@ async fn events(State(state): State<Arc<HubState>>) -> Json<Value> {
     Json(json!({ "events": state.scheduler().recent_events() }))
 }
 
+// ----- telemetry, forecast, live stream ------------------------------------------
+
+async fn telemetry(State(state): State<Arc<HubState>>) -> Json<TelemetrySnapshot> {
+    let accounts = state.store.list_accounts();
+    Json(state.telemetry().snapshot(&accounts, Utc::now()))
+}
+
+#[derive(Deserialize)]
+struct ForecastQuery {
+    #[serde(default)]
+    provider: Option<String>,
+}
+
+async fn forecast(State(state): State<Arc<HubState>>, Query(q): Query<ForecastQuery>) -> Response {
+    let provider = match q
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => match parse_provider(Some(raw)) {
+            Ok(p) => Some(p),
+            Err(r) => return *r,
+        },
+    };
+    let accounts = state.store.list_accounts();
+    let tracker = state.telemetry();
+    Json(compute_pool_forecast(
+        &accounts,
+        &tracker,
+        provider,
+        Utc::now(),
+    ))
+    .into_response()
+}
+
+async fn stream(
+    State(state): State<Arc<HubState>>,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.flow_tx.subscribe();
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(event) => match serde_json::to_string(&event) {
+                    Ok(data) => return Some((Ok(Event::default().data(data)), rx)),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to serialize live flow event");
+                    }
+                },
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::debug!(skipped, "live flow stream lagged; continuing");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(StdDuration::from_secs(15))
+            .text("keep-alive"),
+    )
+}
+
 // ----- cluster -------------------------------------------------------------------
+
+pub(crate) fn internal_cluster_router(state: Arc<HubState>) -> Router {
+    Router::new()
+        .route(PATH_INTERNAL_PROMOTE, post(internal_promote))
+        .with_state(state)
+}
 
 async fn peers(State(state): State<Arc<HubState>>) -> Json<Value> {
     let version = state.store.cluster_version();
@@ -572,6 +657,13 @@ async fn failback(State(state): State<Arc<HubState>>) -> Response {
     match coordinator.request_failback().await {
         Ok(version) => {
             state.push_snapshot_soon();
+            state.emit_flow(LiveFlowEvent::TopologyChanged {
+                timestamp: Utc::now(),
+                active_primary: state.node_id().to_string(),
+                role: coordinator.role().to_string(),
+                generation: version.generation,
+                seq: version.seq,
+            });
             Json(json!({
                 "message": format!("{} is now primary", state.node_id()),
                 "role": coordinator.role(),
@@ -597,6 +689,492 @@ async fn failback(State(state): State<Arc<HubState>>) -> Response {
             )
         }
     }
+}
+
+/// `POST /internal/cluster/promote`: PSK-authenticated peer trigger to promote this standby.
+async fn internal_promote(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
+    let authorized = state
+        .cluster_auth_token
+        .as_ref()
+        .zip(
+            headers
+                .get(CLUSTER_AUTH_HEADER)
+                .and_then(|v| v.to_str().ok()),
+        )
+        .is_some_and(|(expected, presented)| expected.ct_eq(presented));
+    if !authorized {
+        return unauthorized();
+    }
+    let Some(coordinator) = state.coordinator.clone() else {
+        return bad_request("cluster transfer requires a multi-hub cluster");
+    };
+    if coordinator.role() == ClusterRole::Primary {
+        let version = state.store.cluster_version();
+        return Json(json!({
+            "transferred": false,
+            "active_primary": state.node_id(),
+            "generation": version.generation,
+            "seq": version.seq,
+            "message": "already primary",
+        }))
+        .into_response();
+    }
+    let from_hub = coordinator.status().primary_id.unwrap_or_default();
+    match coordinator.request_failback().await {
+        Ok(version) => {
+            state.push_snapshot_soon();
+            state.emit_flow(LiveFlowEvent::TopologyChanged {
+                timestamp: Utc::now(),
+                active_primary: state.node_id().to_string(),
+                role: coordinator.role().to_string(),
+                generation: version.generation,
+                seq: version.seq,
+            });
+            Json(json!({
+                "transferred": true,
+                "from_hub": from_hub,
+                "to_hub": state.node_id(),
+                "active_primary": state.node_id(),
+                "generation": version.generation,
+                "seq": version.seq,
+                "message": format!("{} is now primary", state.node_id()),
+            }))
+            .into_response()
+        }
+        Err(ClusterError::NotStandby(role)) => conflict(format!(
+            "promotion requires standby role; this hub is {role}"
+        )),
+        Err(ClusterError::NoPrimary) => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_primary",
+            "no primary hub is reachable to hand over",
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "internal peer promotion failed");
+            json_error(
+                StatusCode::BAD_GATEWAY,
+                "promote_failed",
+                "promotion failed; see the hub log",
+            )
+        }
+    }
+}
+
+/// Sends an authenticated `POST /internal/cluster/promote` to a peer hub.
+async fn request_peer_promote(state: &Arc<HubState>, peer_url: &str) -> Result<Value, String> {
+    let token = state
+        .cluster_auth_token
+        .as_ref()
+        .ok_or_else(|| "cluster auth token unavailable".to_string())?;
+    let forwarder = state
+        .forwarder_for(peer_url)
+        .ok_or_else(|| "cannot build peer client".to_string())?;
+    let mut headers = HeaderMap::new();
+    let auth_val = HeaderValue::from_str(token.expose_secret())
+        .map_err(|_| "invalid cluster auth header".to_string())?;
+    headers.insert(CLUSTER_AUTH_HEADER, auth_val);
+
+    let mut resp = forwarder
+        .forward(Method::POST, PATH_INTERNAL_PROMOTE, &headers, Bytes::new())
+        .await
+        .map_err(|e| format!("peer unreachable: {e}"))?;
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.body.next().await {
+        let chunk = chunk.map_err(|e| format!("failed reading peer response: {e}"))?;
+        if buf.len().saturating_add(chunk.len()) > MAX_INTERNAL_RESP_BYTES {
+            return Err("peer response too large".to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let body: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+    if !resp.status.is_success() {
+        let msg = body["message"]
+            .as_str()
+            .or_else(|| body["error"].as_str())
+            .unwrap_or("peer rejected promotion");
+        return Err(format!("peer answered {}: {msg}", resp.status));
+    }
+    Ok(body)
+}
+
+#[derive(Deserialize)]
+struct TransferBody {
+    target_hub_id: String,
+}
+
+/// `POST /api/v1/cluster/transfer`: one-click Primary transfer to `target_hub_id`.
+async fn transfer(State(state): State<Arc<HubState>>, body: Bytes) -> Response {
+    let Some(coordinator) = state.coordinator.clone() else {
+        return bad_request("cluster transfer requires a multi-hub cluster");
+    };
+    let body: TransferBody = match parse_json(&body) {
+        Ok(b) => b,
+        Err(r) => return *r,
+    };
+    let target_hub_id = body.target_hub_id.trim().to_string();
+    if target_hub_id.is_empty() {
+        return bad_request("target_hub_id must not be empty");
+    }
+
+    if target_hub_id == state.node_id() {
+        if coordinator.role() == ClusterRole::Primary {
+            let version = state.store.cluster_version();
+            return Json(json!({
+                "transferred": false,
+                "active_primary": target_hub_id,
+                "generation": version.generation,
+                "seq": version.seq,
+                "message": "already primary",
+            }))
+            .into_response();
+        }
+        let from_hub = coordinator.status().primary_id.unwrap_or_default();
+        return match coordinator.request_failback().await {
+            Ok(version) => {
+                state.push_snapshot_soon();
+                state.emit_flow(LiveFlowEvent::TopologyChanged {
+                    timestamp: Utc::now(),
+                    active_primary: state.node_id().to_string(),
+                    role: coordinator.role().to_string(),
+                    generation: version.generation,
+                    seq: version.seq,
+                });
+                Json(json!({
+                    "transferred": true,
+                    "from_hub": from_hub,
+                    "to_hub": state.node_id(),
+                    "active_primary": state.node_id(),
+                    "generation": version.generation,
+                    "seq": version.seq,
+                    "message": format!("{} is now primary", state.node_id()),
+                }))
+                .into_response()
+            }
+            Err(ClusterError::NotStandby(role)) => conflict(format!(
+                "transfer requires standby role; this hub is {role}"
+            )),
+            Err(ClusterError::NoPrimary) => json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no_primary",
+                "no primary hub is reachable to hand over",
+            ),
+            Err(e) => {
+                tracing::warn!(error = %e, "cluster transfer failed");
+                json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "transfer_failed",
+                    "cluster transfer failed; see the hub log",
+                )
+            }
+        };
+    }
+
+    let Some(peer) = state
+        .config
+        .cluster
+        .peers
+        .iter()
+        .find(|p| p.id == target_hub_id)
+        .cloned()
+    else {
+        return not_found(format!("unknown hub {target_hub_id:?}"));
+    };
+
+    let from_hub = if coordinator.role() == ClusterRole::Primary {
+        if let Err(e) = coordinator.push_snapshot_to_peers().await {
+            tracing::debug!(error = %e, "pre-transfer snapshot push skipped");
+        }
+        state.node_id().to_string()
+    } else {
+        coordinator.status().primary_id.unwrap_or_default()
+    };
+
+    match request_peer_promote(&state, &peer.url).await {
+        Ok(peer_resp) => {
+            let transferred = peer_resp["transferred"].as_bool().unwrap_or(false);
+            let generation = peer_resp["generation"]
+                .as_u64()
+                .unwrap_or_else(|| state.store.cluster_version().generation);
+            let seq = peer_resp["seq"]
+                .as_u64()
+                .unwrap_or_else(|| state.store.cluster_version().seq);
+            if transferred {
+                state.emit_flow(LiveFlowEvent::TopologyChanged {
+                    timestamp: Utc::now(),
+                    active_primary: target_hub_id.clone(),
+                    role: coordinator.role().to_string(),
+                    generation,
+                    seq,
+                });
+                Json(json!({
+                    "transferred": true,
+                    "from_hub": from_hub,
+                    "to_hub": target_hub_id,
+                    "active_primary": target_hub_id,
+                    "generation": generation,
+                    "seq": seq,
+                    "message": format!("{target_hub_id} is now primary"),
+                }))
+                .into_response()
+            } else {
+                Json(json!({
+                    "transferred": false,
+                    "active_primary": target_hub_id,
+                    "generation": generation,
+                    "seq": seq,
+                    "message": peer_resp["message"].as_str().unwrap_or("already primary"),
+                }))
+                .into_response()
+            }
+        }
+        Err(detail) => {
+            tracing::warn!(target = %target_hub_id, error = %detail, "peer transfer failed");
+            json_error(
+                StatusCode::BAD_GATEWAY,
+                "transfer_failed",
+                format!("could not promote peer {target_hub_id}: {detail}"),
+            )
+        }
+    }
+}
+
+/// `POST /api/v1/cluster/drill`: runs a live step-down + failback round-trip failover drill.
+async fn drill(State(state): State<Arc<HubState>>) -> Response {
+    let Some(coordinator) = state.coordinator.clone() else {
+        return bad_request("failover drill requires a multi-hub cluster");
+    };
+    let started = Instant::now();
+    let hb_results = coordinator.send_heartbeat().await;
+    let reachable_peer = state.config.cluster.peers.iter().find(|peer| {
+        hb_results
+            .iter()
+            .any(|r| r.peer_id == peer.id && r.result.is_ok())
+    });
+
+    let Some(peer) = reachable_peer.cloned() else {
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let timestamp = Utc::now();
+        let from_hub = state.node_id().to_string();
+        let to_hub = state
+            .config
+            .cluster
+            .peers
+            .first()
+            .map(|p| p.id.clone())
+            .unwrap_or_default();
+        let detail = "no reachable peer hub for failover drill".to_string();
+        state.emit_flow(LiveFlowEvent::DrillResult {
+            timestamp,
+            ok: false,
+            from_hub: from_hub.clone(),
+            to_hub: to_hub.clone(),
+            elapsed_ms,
+            detail: detail.clone(),
+        });
+        return Json(json!({
+            "timestamp": timestamp,
+            "ok": false,
+            "from_hub": from_hub,
+            "to_hub": to_hub,
+            "elapsed_ms": elapsed_ms,
+            "detail": detail,
+        }))
+        .into_response();
+    };
+
+    let initial_gen = state.store.cluster_version().generation;
+    let initial_role = coordinator.role();
+
+    let (ok, from_hub, to_hub, detail, final_gen, final_seq) = match initial_role {
+        ClusterRole::Primary => {
+            let from_hub = state.node_id().to_string();
+            let to_hub = peer.id.clone();
+            if let Err(e) = coordinator.push_snapshot_to_peers().await {
+                tracing::debug!(error = %e, "pre-drill snapshot push skipped");
+            }
+            match request_peer_promote(&state, &peer.url).await {
+                Ok(peer_resp) => {
+                    let gen1 = peer_resp["generation"].as_u64().unwrap_or(0);
+                    if gen1 <= initial_gen || coordinator.role() != ClusterRole::Standby {
+                        let v = state.store.cluster_version();
+                        (
+                            false,
+                            from_hub,
+                            to_hub,
+                            format!(
+                                "step-down verification failed (gen {initial_gen} -> {gen1}, role {})",
+                                coordinator.role()
+                            ),
+                            v.generation,
+                            v.seq,
+                        )
+                    } else {
+                        match coordinator.request_failback().await {
+                            Ok(ver2) => {
+                                state.push_snapshot_soon();
+                                state.emit_flow(LiveFlowEvent::TopologyChanged {
+                                    timestamp: Utc::now(),
+                                    active_primary: state.node_id().to_string(),
+                                    role: coordinator.role().to_string(),
+                                    generation: ver2.generation,
+                                    seq: ver2.seq,
+                                });
+                                let elapsed_ms = u64::try_from(started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX);
+                                let ok = ver2.generation > gen1
+                                    && coordinator.role() == ClusterRole::Primary;
+                                let detail = if ok {
+                                    format!(
+                                        "step-down to {to_hub} (gen {gen1}) and failback to {from_hub} (gen {}) verified in {elapsed_ms}ms",
+                                        ver2.generation
+                                    )
+                                } else {
+                                    format!(
+                                        "failback verification failed (gen {gen1} -> {}, role {})",
+                                        ver2.generation,
+                                        coordinator.role()
+                                    )
+                                };
+                                (ok, from_hub, to_hub, detail, ver2.generation, ver2.seq)
+                            }
+                            Err(e) => {
+                                let v = state.store.cluster_version();
+                                (
+                                    false,
+                                    from_hub,
+                                    to_hub,
+                                    format!("failback step failed after step-down: {e}"),
+                                    v.generation,
+                                    v.seq,
+                                )
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let v = state.store.cluster_version();
+                    (
+                        false,
+                        from_hub,
+                        to_hub,
+                        format!("step-down to peer failed: {e}"),
+                        v.generation,
+                        v.seq,
+                    )
+                }
+            }
+        }
+        ClusterRole::Standby => {
+            let from_hub = peer.id.clone();
+            let to_hub = state.node_id().to_string();
+            match coordinator.request_failback().await {
+                Ok(ver1) => {
+                    let gen1 = ver1.generation;
+                    if gen1 <= initial_gen || coordinator.role() != ClusterRole::Primary {
+                        let v = state.store.cluster_version();
+                        (
+                            false,
+                            from_hub,
+                            to_hub,
+                            format!(
+                                "standby promotion verification failed (gen {initial_gen} -> {gen1}, role {})",
+                                coordinator.role()
+                            ),
+                            v.generation,
+                            v.seq,
+                        )
+                    } else {
+                        if let Err(e) = coordinator.push_snapshot_to_peers().await {
+                            tracing::debug!(error = %e, "mid-drill snapshot push skipped");
+                        }
+                        match request_peer_promote(&state, &peer.url).await {
+                            Ok(peer_resp) => {
+                                let gen2 = peer_resp["generation"].as_u64().unwrap_or(0);
+                                let seq2 = peer_resp["seq"].as_u64().unwrap_or(0);
+                                state.emit_flow(LiveFlowEvent::TopologyChanged {
+                                    timestamp: Utc::now(),
+                                    active_primary: peer.id.clone(),
+                                    role: coordinator.role().to_string(),
+                                    generation: gen2,
+                                    seq: seq2,
+                                });
+                                let elapsed_ms = u64::try_from(started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX);
+                                let ok = gen2 > gen1 && coordinator.role() == ClusterRole::Standby;
+                                let detail = if ok {
+                                    format!(
+                                        "failover to {to_hub} (gen {gen1}) and failback to {from_hub} (gen {gen2}) verified in {elapsed_ms}ms"
+                                    )
+                                } else {
+                                    format!(
+                                        "failback verification failed (gen {gen1} -> {gen2}, role {})",
+                                        coordinator.role()
+                                    )
+                                };
+                                (ok, from_hub, to_hub, detail, gen2, seq2)
+                            }
+                            Err(e) => {
+                                let v = state.store.cluster_version();
+                                (
+                                    false,
+                                    from_hub,
+                                    to_hub,
+                                    format!("failback to peer failed: {e}"),
+                                    v.generation,
+                                    v.seq,
+                                )
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let v = state.store.cluster_version();
+                    (
+                        false,
+                        from_hub,
+                        to_hub,
+                        format!("failover promotion failed: {e}"),
+                        v.generation,
+                        v.seq,
+                    )
+                }
+            }
+        }
+        other => {
+            let v = state.store.cluster_version();
+            (
+                false,
+                state.node_id().to_string(),
+                peer.id,
+                format!("failover drill requires primary or standby role; this hub is {other}"),
+                v.generation,
+                v.seq,
+            )
+        }
+    };
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let timestamp = Utc::now();
+    state.emit_flow(LiveFlowEvent::DrillResult {
+        timestamp,
+        ok,
+        from_hub: from_hub.clone(),
+        to_hub: to_hub.clone(),
+        elapsed_ms,
+        detail: detail.clone(),
+    });
+    Json(json!({
+        "timestamp": timestamp,
+        "ok": ok,
+        "from_hub": from_hub,
+        "to_hub": to_hub,
+        "elapsed_ms": elapsed_ms,
+        "detail": detail,
+        "generation": final_gen,
+        "seq": final_seq,
+    }))
+    .into_response()
 }
 
 /// `POST /api/v1/cluster/psk`: creates the cluster PSK if none exists. Never returns it.

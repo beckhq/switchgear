@@ -151,6 +151,14 @@ impl Scheduler {
         self.affinity.remove(session_key);
     }
 
+    /// Currently bound non-expired account for `session_key`, without mutating state.
+    pub fn bound_account(&self, session_key: &str, now: DateTime<Utc>) -> Option<AccountId> {
+        self.affinity
+            .get(session_key)
+            .filter(|e| e.expires_at > now)
+            .map(|e| e.account_id.clone())
+    }
+
     /// Number of session bindings still live at `now`.
     pub fn affinity_count(&self, now: DateTime<Utc>) -> usize {
         self.affinity

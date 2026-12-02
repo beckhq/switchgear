@@ -1,4 +1,5 @@
-//! Day-2 commands: `status`, `route`, `keys`, `accounts`, `login`, `peer status|failback`.
+//! Day-2 commands: `status`, `forecast`, `telemetry`, `route`, `keys`, `accounts`, `login`,
+//! `peer status|failback|promote|drill`.
 
 use crate::client::{Api, healthz, local_hub, open_existing_store, open_store, segment};
 use crate::util::{
@@ -75,6 +76,56 @@ fn tags_of(value: &Value) -> Vec<String> {
 fn pct(v: &Value) -> String {
     v.as_f64()
         .map_or_else(|| "—".to_string(), |u| format!("{:.0}%", u * 100.0))
+}
+
+fn fmt_hours(hours: f64) -> String {
+    let h = hours.max(0.0);
+    if h >= 24.0 {
+        format!("{:.1}d", h / 24.0)
+    } else {
+        format!("{h:.1}h")
+    }
+}
+
+fn fmt_secs(secs: i64) -> String {
+    let secs = secs.max(0);
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    if days > 0 {
+        if hours > 0 {
+            format!("{days}d {hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if hours > 0 {
+        if mins > 0 {
+            format!("{hours}h {mins}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else {
+        format!("{}m", mins.max(1))
+    }
+}
+
+fn fmt_ratio_pct(v: &Value) -> String {
+    v.as_f64()
+        .map_or_else(|| "—".to_string(), |r| format!("{:.1}%", r * 100.0))
+}
+
+fn fmt_usd(v: &Value) -> String {
+    format!("${:.2}", v.as_f64().unwrap_or(0.0))
+}
+
+fn fmt_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
 }
 
 // ----- status -------------------------------------------------------------------------
@@ -164,6 +215,161 @@ pub async fn status(config_path: &Path, json_out: bool, url: Option<&str>) -> Re
             state,
             note
         );
+    }
+    Ok(())
+}
+
+// ----- forecast & telemetry -----------------------------------------------------------
+
+pub async fn forecast(
+    config_path: &Path,
+    provider: Option<&str>,
+    json_out: bool,
+    url: Option<&str>,
+) -> Result<()> {
+    let config = load_config(config_path)?;
+    let api = Api::new(&config, url)?;
+    let path = match provider.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => format!("/forecast?provider={}", segment(p)),
+        None => "/forecast".to_string(),
+    };
+    let f = api.get(&path).await?;
+    if json_out {
+        return print_json(&f);
+    }
+
+    let remaining = f["overall_remaining_pct"]
+        .as_f64()
+        .map_or_else(|| "—".to_string(), |r| format!("{r:.1}%"));
+    let status = match f["status"].as_str().unwrap_or("healthy") {
+        "will_run_dry" => "WILL RUN DRY",
+        "tight" => "TIGHT",
+        _ => "HEALTHY",
+    };
+    let runway = f["runway_hours"]
+        .as_f64()
+        .map_or_else(|| "idle".to_string(), fmt_hours);
+    let burn = f["pool_burn_pct_per_hour"].as_f64().unwrap_or(0.0);
+
+    println!(
+        "Pool fuel gauge: {remaining} remaining  [{status}]  burn {burn:.2}%/h  runway {runway}"
+    );
+    if let Some(summary) = f["summary"].as_str() {
+        println!("  {summary}");
+    }
+    if let (Some(label), Some(secs)) = (
+        f["next_refill_label"].as_str(),
+        f["next_refill_in_secs"].as_i64(),
+    ) {
+        let gain = f["next_refill_gain_pct"]
+            .as_f64()
+            .map(|g| format!(" (+{g:.1}%)"))
+            .unwrap_or_default();
+        println!("  Next refill: {label} in {}{gain}", fmt_secs(secs));
+    }
+
+    let accounts = f["accounts"].as_array().cloned().unwrap_or_default();
+    if !accounts.is_empty() {
+        println!();
+        println!(
+            "{:<20} {:>6} {:>8} {:>9} {:>8} {:>11} WARNING",
+            "ACCOUNT", "CAP", "REM", "BURN/H", "RESET", "PROJ UNUSED"
+        );
+        for a in &accounts {
+            let rem = a["weekly_remaining_pct"]
+                .as_f64()
+                .map_or_else(|| "—".to_string(), |r| format!("{r:.1}%"));
+            let reset = a["hours_until_reset"]
+                .as_f64()
+                .map_or_else(|| "—".to_string(), fmt_hours);
+            let proj = a["projected_unused_at_reset_pct"]
+                .as_f64()
+                .map_or_else(|| "—".to_string(), |p| format!("{p:.1}%"));
+            let warn = if a["expiry_waste_warning"] == true {
+                "expiring unused quota"
+            } else {
+                ""
+            };
+            println!(
+                "{:<20} {:>6.1} {:>8} {:>8.2}% {:>8} {:>11} {warn}",
+                a["account_id"].as_str().unwrap_or("?"),
+                a["capacity_weight"].as_f64().unwrap_or(0.0),
+                rem,
+                a["burn_pct_per_hour"].as_f64().unwrap_or(0.0),
+                reset,
+                proj
+            );
+        }
+    }
+    Ok(())
+}
+
+pub async fn telemetry(config_path: &Path, json_out: bool, url: Option<&str>) -> Result<()> {
+    let config = load_config(config_path)?;
+    let api = Api::new(&config, url)?;
+    let t = api.get("/telemetry").await?;
+    if json_out {
+        return print_json(&t);
+    }
+
+    let totals = &t["totals"];
+    let ttft = totals["ttft_ms_ewma"]
+        .as_f64()
+        .map_or_else(|| "—".to_string(), |ms| format!("{ms:.0}ms"));
+    println!(
+        "Requests: {}  Cache hit: {}  Cache savings: {}  API-equiv cost: {}  Cache busts: {}  TTFT: {}",
+        totals["requests_total"].as_u64().unwrap_or(0),
+        fmt_ratio_pct(&t["cache_hit_rate"]),
+        fmt_usd(&totals["estimated_cache_savings_usd"]),
+        fmt_usd(&totals["estimated_api_cost_usd"]),
+        totals["cache_busts"].as_u64().unwrap_or(0),
+        ttft,
+    );
+
+    let accounts = t["accounts"].as_array().cloned().unwrap_or_default();
+    if !accounts.is_empty() {
+        println!();
+        println!(
+            "{:<20} {:>7} {:>10} {:>6} {:>10} {:>9} {:>9}",
+            "ACCOUNT", "CFG CAP", "OBS CAP", "REQS", "CACHE HIT", "SAVINGS", "COST"
+        );
+        for a in &accounts {
+            let obs = a["calibration"]["observed_weight"]
+                .as_f64()
+                .map_or_else(|| "—".to_string(), |w| format!("obs {w:.1}×"));
+            let m = &a["metrics"];
+            println!(
+                "{:<20} {:>6.1}× {:>10} {:>6} {:>10} {:>9} {:>9}",
+                a["account_id"].as_str().unwrap_or("?"),
+                a["configured_capacity"].as_f64().unwrap_or(0.0),
+                obs,
+                m["requests_total"].as_u64().unwrap_or(0),
+                fmt_ratio_pct(&a["cache_hit_rate"]),
+                fmt_usd(&m["estimated_cache_savings_usd"]),
+                fmt_usd(&m["estimated_api_cost_usd"]),
+            );
+        }
+    }
+
+    let clients = t["clients"].as_array().cloned().unwrap_or_default();
+    if !clients.is_empty() {
+        println!();
+        println!(
+            "{:<18} {:<20} {:>6} {:>9} {:>10} {:>9} LAST ACCOUNT",
+            "CLIENT", "SCOPE", "REQS", "TOKENS", "CACHE HIT", "COST"
+        );
+        for c in &clients {
+            println!(
+                "{:<18} {:<20} {:>6} {:>9} {:>10} {:>9} {}",
+                c["client_name"].as_str().unwrap_or("?"),
+                c["scope_summary"].as_str().unwrap_or("all"),
+                c["requests_total"].as_u64().unwrap_or(0),
+                fmt_tokens(c["tokens_total"].as_u64().unwrap_or(0)),
+                fmt_ratio_pct(&c["cache_hit_rate"]),
+                fmt_usd(&c["estimated_api_cost_usd"]),
+                c["last_account"].as_str().unwrap_or("—"),
+            );
+        }
     }
     Ok(())
 }
@@ -656,6 +862,56 @@ pub async fn peer_failback(config_path: &Path) -> Result<()> {
         r["message"].as_str().unwrap_or("failback complete"),
         r["generation"]
     );
+    Ok(())
+}
+
+pub async fn peer_promote(config_path: &Path, hub_id: &str) -> Result<()> {
+    let config = load_config(config_path)?;
+    let r = Api::new(&config, None)?
+        .post("/cluster/transfer", &json!({ "target_hub_id": hub_id }))
+        .await?;
+    if r["transferred"] == true {
+        println!(
+            "promoted {} to primary (from {}, generation {})",
+            r["to_hub"].as_str().unwrap_or(hub_id),
+            r["from_hub"].as_str().unwrap_or("?"),
+            r["generation"]
+        );
+    } else {
+        println!(
+            "{}: {}",
+            r["active_primary"].as_str().unwrap_or(hub_id),
+            r["message"].as_str().unwrap_or("already primary")
+        );
+    }
+    Ok(())
+}
+
+pub async fn peer_drill(config_path: &Path, json_out: bool) -> Result<()> {
+    let config = load_config(config_path)?;
+    let r = Api::new(&config, None)?
+        .post("/cluster/drill", &json!({}))
+        .await?;
+    if json_out {
+        return print_json(&r);
+    }
+    let ok = r["ok"] == true;
+    let status = if ok { "PASS" } else { "FAIL" };
+    let from = r["from_hub"].as_str().unwrap_or("?");
+    let to = r["to_hub"].as_str().unwrap_or("?");
+    let elapsed = r["elapsed_ms"].as_u64().unwrap_or(0);
+    let detail = r["detail"].as_str().unwrap_or_default();
+    println!("Failover drill [{status}]  {from} <-> {to}  {elapsed}ms");
+    if !detail.is_empty() {
+        println!("  {detail}");
+    }
+    if !ok {
+        return err(if detail.is_empty() {
+            "failover drill failed"
+        } else {
+            detail
+        });
+    }
     Ok(())
 }
 

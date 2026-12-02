@@ -5,7 +5,7 @@ use chrono::Utc;
 use std::sync::Arc;
 use std::time::Duration;
 use switchgear_cluster::ClusterAction;
-use switchgear_core::{AccountCredentials, AccountId};
+use switchgear_core::{AccountCredentials, AccountId, LiveFlowEvent};
 use tokio::task::JoinHandle;
 
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(30);
@@ -34,9 +34,12 @@ pub async fn poll_account_quota(state: &Arc<HubState>, id: &AccountId) {
     };
     match adapter.poll_quota(&creds).await {
         Ok(snapshot) => {
-            if let Err(e) = state.store.update_quota(id, snapshot) {
+            if let Err(e) = state.store.update_quota(id, snapshot.clone()) {
                 tracing::warn!(account = %id, error = %e, "could not store polled quota");
             } else {
+                state
+                    .telemetry()
+                    .record_quota_observation(id, &snapshot, Utc::now());
                 state.push_snapshot_soon();
             }
         }
@@ -121,6 +124,13 @@ pub fn spawn_hub_background_tasks(state: Arc<HubState>) -> BackgroundTasks {
                     }
                     ClusterAction::Promoted { version } => {
                         tracing::warn!(?version, "promoted to primary");
+                        state.emit_flow(LiveFlowEvent::TopologyChanged {
+                            timestamp: Utc::now(),
+                            active_primary: state.node_id().to_string(),
+                            role: coordinator.role().to_string(),
+                            generation: version.generation,
+                            seq: version.seq,
+                        });
                         coordinator.send_heartbeat().await;
                     }
                     ClusterAction::PromotionFailed { error } => {

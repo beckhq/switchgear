@@ -30,6 +30,16 @@ impl Caller {
         }
     }
 
+    /// `(client_name, scope_summary, restricted)` for telemetry and live flow events.
+    pub(crate) fn telemetry_identity(&self) -> (String, String, bool) {
+        match self {
+            Self::Management => ("management".to_string(), "all".to_string(), false),
+            Self::Client { name, scope } => {
+                (name.clone(), scope.summary(), !scope.is_unrestricted())
+            }
+        }
+    }
+
     fn is_scoped(&self) -> bool {
         self.routing_scope().is_some()
     }

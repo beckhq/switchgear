@@ -7,10 +7,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use switchgear_cluster::{ClusterCoordinator, EdgeForwarder};
-use switchgear_core::{AccountId, ClusterRole, EdgeConfig, SwitchgearConfig};
+use switchgear_core::{
+    AccountId, ClusterRole, EdgeConfig, LiveFlowEvent, SecretString, SwitchgearConfig,
+};
 use switchgear_providers::anthropic_oauth::PkceChallenge;
 use switchgear_providers::{AnthropicProvider, ProviderRegistry};
-use switchgear_scheduler::Scheduler;
+use switchgear_scheduler::{Scheduler, TelemetryTracker};
 use switchgear_store::{FileStore, VaultCrypto};
 
 /// Pending browser logins are dropped after this long.
@@ -28,8 +30,12 @@ pub struct HubState {
     pub config: SwitchgearConfig,
     pub store: Arc<FileStore>,
     pub scheduler: Arc<Mutex<Scheduler>>,
+    pub telemetry: Arc<Mutex<TelemetryTracker>>,
+    pub flow_tx: tokio::sync::broadcast::Sender<LiveFlowEvent>,
     pub providers: Arc<ProviderRegistry>,
     pub coordinator: Option<Arc<ClusterCoordinator>>,
+    /// Derived from the cluster PSK when `coordinator` is present, for peer-to-peer internal calls.
+    pub(crate) cluster_auth_token: Option<SecretString>,
     /// One lock per account serializes its OAuth refreshes: refresh tokens are single-use.
     refresh_locks: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
     forwarders: Mutex<HashMap<String, Arc<EdgeForwarder>>>,
@@ -65,29 +71,33 @@ impl HubState {
                 config.cluster.role
             )));
         }
-        match (&coordinator, store.key_ring().cluster_psk) {
+        let cluster_auth_token = match (&coordinator, store.key_ring().cluster_psk) {
             // Fail at startup, not on first replication, if the stored PSK is unusable.
-            (Some(_), Some(psk)) => drop(VaultCrypto::from_psk(&psk)?),
+            (Some(_), Some(psk)) => Some(VaultCrypto::from_psk(&psk)?.derive_auth_token()),
             (Some(_), None) => {
                 return Err(ServerError::Config(
                     "cluster mode needs a cluster PSK (run `switchgear peer init` or `init --psk-stdin`)"
                         .into(),
                 ));
             }
-            (None, _) => {}
-        }
+            (None, _) => None,
+        };
         let scheduler = Scheduler::with_event_capacity(
             config.routing.clone(),
             config.observability.routing_event_buffer,
         );
+        let (flow_tx, _rx) = tokio::sync::broadcast::channel(256);
         let login_provider = AnthropicProvider::new(Default::default())
             .map_err(|e| ServerError::Config(format!("http client: {e}")))?;
         Ok(Self {
             config,
             store,
             scheduler: Arc::new(Mutex::new(scheduler)),
+            telemetry: Arc::new(Mutex::new(TelemetryTracker::new())),
+            flow_tx,
             providers,
             coordinator,
+            cluster_auth_token,
             refresh_locks: Mutex::new(HashMap::new()),
             forwarders: Mutex::new(HashMap::new()),
             logins: Mutex::new(HashMap::new()),
@@ -151,6 +161,14 @@ impl HubState {
 
     pub(crate) fn scheduler(&self) -> MutexGuard<'_, Scheduler> {
         self.scheduler.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn telemetry(&self) -> MutexGuard<'_, TelemetryTracker> {
+        self.telemetry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn emit_flow(&self, event: LiveFlowEvent) {
+        let _ = self.flow_tx.send(event);
     }
 
     /// Cached single-hub forwarder for a peer URL (Standby → Primary), waiting up to

@@ -36,7 +36,9 @@ pub fn build_hub_router(state: Arc<HubState>) -> Router {
         ))));
     }
     if let Some(coordinator) = &state.coordinator {
-        app = app.merge(switchgear_cluster::cluster_router(coordinator.clone()));
+        app = app
+            .merge(switchgear_cluster::cluster_router(coordinator.clone()))
+            .merge(api::internal_cluster_router(state.clone()));
     }
     app.fallback(assets::fallback)
 }

@@ -12,6 +12,12 @@
 //   GET    events                     RoutingEvent[] | { events: RoutingEvent[] }
 //   GET    cluster/peers              PeerStatus[] | { local?, peers: PeerStatus[] }
 //   POST   cluster/failback
+//   POST   cluster/transfer           { target_hub_id }
+//   POST   cluster/drill              {}
+//   GET    telemetry                  TelemetrySnapshot
+//   GET    forecast                   PoolForecast
+//   GET    keys                       { keys: string[], entries: { name, scope }[] }
+//   GET    stream                     SSE LiveFlowEvent (request_flow | topology_changed | drill_result)
 
 const API = "/api/v1";
 const KEY_STORE = "switchgear.managementKey";
@@ -22,6 +28,9 @@ const PIN_SECS = 6 * 3600;
 const PAUSE_SECS = 12 * 3600;
 const DEFAULT_GUARD_PCT = 98;
 const MAX_EVENTS = 120;
+const SVG_NS = "http://www.w3.org/2000/svg";
+const STREAM_MIN_BACKOFF_MS = 1_000;
+const STREAM_MAX_BACKOFF_MS = 30_000;
 
 const POLICY_LABELS = {
   "drain-expiring": "Drain expiring",
@@ -56,6 +65,15 @@ const state = {
   accounts: [],
   peers: null,
   events: [],
+  forecast: null,
+  forecastFetchedAt: 0,
+  telemetry: null,
+  keys: [],
+  liveClients: new Map(),
+  lastFlow: null,
+  selectedClient: null,
+  hoveredClient: null,
+  streamState: "idle",
   seenEvents: new Set(),
   eventsPaused: false,
   authPrompted: false,
@@ -107,6 +125,7 @@ function setKey(value) {
   authEpoch += 1;
   state.authPrompted = false;
   for (const kind of Object.keys(inflight)) invalidate(kind);
+  stopStream();
   updateKeyButton();
 }
 
@@ -154,6 +173,22 @@ function h(tag, props = {}, ...children) {
 const pill = (text, tone = "", title) => h("span", { class: `pill ${tone}`.trim(), title }, text);
 const lamp = (tone) => h("span", { class: `lamp ${tone}`, "aria-hidden": "true" });
 
+/** Creates an SVG element safely via createElementNS + textContent/createTextNode. */
+function svgEl(tag, attrs = {}, ...children) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === "data") for (const [dk, dv] of Object.entries(v)) el.dataset[dk] = String(dv);
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v === true ? "" : String(v));
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child === undefined || child === null || child === false) continue;
+    el.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return el;
+}
+
 // ---------------------------------------------------------------- formatting
 
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
@@ -186,6 +221,52 @@ function clock(ts) {
 function signed(fraction) {
   const v = Math.round(fraction * 100);
   return `${v >= 0 ? "+" : "−"}${Math.abs(v)}%`;
+}
+
+const USD_FMT = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+function formatUsd(value) {
+  if (value == null || !Number.isFinite(Number(value))) return "—";
+  return USD_FMT.format(Number(value));
+}
+
+function compactNum(value) {
+  if (value == null || !Number.isFinite(Number(value))) return "—";
+  const n = Number(value);
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+function formatRunway(hours) {
+  if (hours == null || !Number.isFinite(Number(hours))) return "Idle";
+  const hVal = Math.max(0, Number(hours));
+  if (hVal >= 24) return `${(hVal / 24).toFixed(1)}d runway`;
+  if (hVal >= 1) return `${hVal.toFixed(1)}h runway`;
+  return `${Math.max(1, Math.round(hVal * 60))}m runway`;
+}
+
+function formatTtft(ms) {
+  if (ms == null || !Number.isFinite(Number(ms))) return "—";
+  const n = Math.max(0, Number(ms));
+  if (n >= 10_000) return `${(n / 1000).toFixed(2)}s`;
+  return `${Math.round(n)}ms`;
+}
+
+function shortModel(model) {
+  if (!model) return "";
+  return String(model).replace(/^claude-/, "");
+}
+
+function truncate(str, max) {
+  const s = String(str ?? "");
+  return s.length <= max ? s : `${s.slice(0, Math.max(1, max - 1))}…`;
 }
 
 // ---------------------------------------------------------------- API
@@ -481,10 +562,17 @@ function renderStatus() {
   const version = s.version ? ` · v${s.version}` : "";
   $("node-id").textContent = node ? `${node}${version}` : version.replace(" · ", "");
   renderPolicy(s.policy);
+  const canCluster = role === "primary" || role === "standby";
   const failback = $("failback");
-  const canFailback = role === "primary" || role === "standby";
-  failback.disabled = !canFailback;
-  failback.title = canFailback ? "Hand the primary role back to the preferred hub" : "Only hubs in a cluster can fail back";
+  failback.disabled = !canCluster || state.busy.has("failback");
+  failback.title = canCluster ? "Hand the primary role back to the preferred hub" : "Only hubs in a cluster can fail back";
+  const drill = $("failover-drill");
+  if (drill) {
+    drill.disabled = !canCluster || state.busy.has("drill");
+    drill.title = canCluster
+      ? "Run a live failover drill and measure standby promotion latency"
+      : "Only hubs in a cluster can run a failover drill";
+  }
 }
 
 function renderPolicy(policy) {
@@ -492,6 +580,194 @@ function renderPolicy(policy) {
     btn.setAttribute("aria-checked", String(btn.dataset.policy === policy));
     btn.tabIndex = btn.dataset.policy === policy || (!policy && btn.dataset.policy === "drain-expiring") ? 0 : -1;
   }
+}
+
+// ---------------------------------------------------------------- rendering: pool telemetry & fuel gauge
+
+const RUNWAY_STATUS_META = {
+  healthy: { label: "Healthy", pillTone: "ok", meterLevel: "ok", etaTone: "ok" },
+  tight: { label: "Tight", pillTone: "warn", meterLevel: "warn", etaTone: "warn" },
+  will_run_dry: { label: "Will Run Dry", pillTone: "bad", meterLevel: "bad", etaTone: "bad" },
+};
+
+function telemetryAccountById(id) {
+  const list = state.telemetry?.accounts;
+  if (!Array.isArray(list)) return null;
+  return list.find((a) => String(a.account_id) === String(id)) ?? null;
+}
+
+function renderTelemetry() {
+  const strip = $("telemetry-strip");
+  const wasteBanner = $("waste-banner");
+  const note = $("telemetry-note");
+  const f = state.forecast;
+  const t = state.telemetry;
+  const now = Date.now();
+
+  // Expiry waste alert banner (only shown when any account has expiry_waste_warning: true)
+  const wasteAccounts = Array.isArray(f?.accounts) ? f.accounts.filter((a) => a.expiry_waste_warning) : [];
+  if (wasteAccounts.length) {
+    const items = wasteAccounts.map((a) => {
+      const unused = a.projected_unused_at_reset_pct != null ? `${Math.round(a.projected_unused_at_reset_pct)}% unused` : "unused quota";
+      const hrs = a.hours_until_reset != null ? ` · ↻ ${duration(a.hours_until_reset * 3600)}` : "";
+      return pill(`${a.label || a.account_id} (${unused}${hrs})`, "warn", "Projected unused weekly quota at reset");
+    });
+    wasteBanner.replaceChildren(
+      h("strong", {}, "Expiry waste alert"),
+      h("span", {}, "Projected unused weekly quota at reset:"),
+      h("div", { class: "waste-items" }, items),
+    );
+    wasteBanner.hidden = false;
+  } else {
+    wasteBanner.replaceChildren();
+    wasteBanner.hidden = true;
+  }
+
+  if (!f && !t) {
+    strip.replaceChildren(
+      h("p", { class: "empty" }, state.conn === "online" ? "No telemetry or forecast data reported by this hub yet." : "Waiting for pool telemetry…"),
+    );
+    note.textContent = "";
+    return;
+  }
+
+  // Card 1: Pool Runway / Fuel Gauge
+  const statusKey = String(f?.status || "healthy").toLowerCase();
+  const sm = f ? (RUNWAY_STATUS_META[statusKey] ?? RUNWAY_STATUS_META.healthy) : { label: "No data", pillTone: "muted", meterLevel: "off", etaTone: "muted" };
+  const remPct = f?.overall_remaining_pct != null ? clamp(Number(f.overall_remaining_pct), 0, 100) : null;
+  const fuelLevel = remPct == null ? "off" : sm.meterLevel !== "ok" ? sm.meterLevel : remPct <= 15 ? "bad" : remPct <= 30 ? "warn" : "ok";
+  const fuelMeter = h(
+    "div",
+    {
+      class: "meter meter-tall",
+      data: { level: fuelLevel },
+      role: "meter",
+      "aria-label": "Pool weekly quota remaining",
+      "aria-valuemin": "0",
+      "aria-valuemax": "100",
+      "aria-valuenow": remPct != null ? String(Math.round(remPct)) : "0",
+    },
+    h("span", { class: "meter-fill", style: { "--pct": `${remPct != null ? remPct.toFixed(1) : 0}%` } }),
+  );
+
+  const etaText = f ? formatRunway(f.runway_hours) : "—";
+  const etaTone = !f || f.runway_hours == null ? "muted" : sm.etaTone;
+
+  const elapsedSinceFetch = state.forecastFetchedAt ? Math.max(0, (now - state.forecastFetchedAt) / 1000) : 0;
+  const refillSecs = f?.next_refill_in_secs != null ? Math.max(0, Number(f.next_refill_in_secs) - elapsedSinceFetch) : null;
+  const refillGain = f?.next_refill_gain_pct != null ? `+${Math.round(Number(f.next_refill_gain_pct))}%` : "";
+  const refillTarget = f?.next_refill_label || f?.next_refill_account || "";
+  const refillText =
+    refillSecs != null
+      ? `↻ ${refillGain ? `${refillGain} ` : ""}in ${duration(refillSecs)}${refillTarget ? ` · ${refillTarget}` : ""}`
+      : "No upcoming refill scheduled";
+
+  const burnRate = f && Number(f.pool_burn_pct_per_hour) > 0 ? `${Number(f.pool_burn_pct_per_hour).toFixed(2)}%/h burn` : "0%/h burn";
+
+  const fuelCard = h(
+    "div",
+    { class: "telem-card fuel-card" },
+    h("div", { class: "telem-head" }, h("span", { class: "telem-title" }, "Pool runway · fuel gauge"), pill(sm.label, sm.pillTone)),
+    h(
+      "div",
+      { class: "fuel-hero" },
+      h(
+        "span",
+        { class: "fuel-pct" },
+        remPct != null ? `${Math.round(remPct)}%` : "—",
+        h("small", {}, f?.total_capacity > 0 ? `remaining · ${capacity(f.total_capacity)} pool` : "weekly remaining"),
+      ),
+      h("span", { class: "fuel-eta", data: { tone: etaTone } }, etaText),
+    ),
+    fuelMeter,
+    h(
+      "div",
+      { class: "fuel-meta" },
+      h("span", { class: "fuel-refill", title: "Next weekly quota refill" }, refillText),
+      h("span", { class: "fuel-burn" }, burnRate),
+    ),
+    f?.summary ? h("p", { class: "fuel-summary" }, f.summary) : null,
+  );
+
+  // Card 2: Prompt Cache Efficiency
+  const totals = t?.totals ?? null;
+  const hitRate = t?.cache_hit_rate ?? null;
+  const busts = Number(totals?.cache_busts ?? 0);
+  const hitText = hitRate != null ? pct(clamp(Number(hitRate), 0, 1), 1) : "—";
+  const hitClass = hitRate == null ? "" : hitRate >= 0.8 ? "ok" : hitRate >= 0.5 ? "info" : "warn";
+  const savingsText = totals ? formatUsd(totals.estimated_cache_savings_usd) : "—";
+  const spendText = totals ? formatUsd(totals.estimated_api_cost_usd) : "—";
+  const bustsLabel = `${busts} ${busts === 1 ? "bust" : "busts"}`;
+  const ttftText = formatTtft(totals?.ttft_ms_ewma);
+  const totalTokens = totals
+    ? Number(totals.input_tokens || 0) +
+      Number(totals.output_tokens || 0) +
+      Number(totals.cache_creation_input_tokens || 0) +
+      Number(totals.cache_read_input_tokens || 0)
+    : 0;
+  const modelCount = t?.by_model && typeof t.by_model === "object" ? Object.keys(t.by_model).length : 0;
+
+  const cacheHeadPill = !t
+    ? pill("No data", "muted")
+    : busts > 0
+      ? pill(bustsLabel, "warn", "Sessions forced to switch accounts mid-TTL")
+      : pill("0 busts", "ok", "Zero mid-TTL session account switches");
+
+  const metricBox = (label, value, { tone = "", valClass = "", sub = "", title = "" } = {}) =>
+    h(
+      "div",
+      { class: "metric-box", data: tone ? { tone } : undefined, title },
+      h("span", { class: "metric-label" }, label),
+      h("span", { class: `metric-val ${valClass}`.trim() }, value),
+      sub ? h("span", { class: "metric-sub" }, sub) : null,
+    );
+
+  const cacheCard = h(
+    "div",
+    { class: "telem-card cache-card" },
+    h("div", { class: "telem-head" }, h("span", { class: "telem-title" }, "Prompt cache efficiency"), cacheHeadPill),
+    h(
+      "div",
+      { class: "cache-metrics" },
+      metricBox("Cache hit", hitText, {
+        valClass: hitClass,
+        sub: totals?.cache_read_input_tokens ? `${compactNum(totals.cache_read_input_tokens)} read` : "prompt input",
+        title: "cache_read_input_tokens / total prompt input tokens",
+      }),
+      metricBox("Cache savings", savingsText, {
+        tone: totals?.estimated_cache_savings_usd > 0 ? "ok" : "",
+        valClass: totals?.estimated_cache_savings_usd > 0 ? "ok" : "",
+        sub: "saved",
+        title: "Estimated API-equivalent USD saved by prompt cache reads",
+      }),
+      metricBox("API-equiv spend", spendText, {
+        sub: "observed",
+        title: "Estimated API-equivalent USD across observed tokens",
+      }),
+      metricBox("Cache busts", bustsLabel, {
+        tone: busts > 0 ? "warn" : "ok",
+        valClass: busts > 0 ? "warn" : "ok",
+        sub: busts > 0 ? "mid-TTL switch" : "clean",
+        title: "Active sessions forced to switch accounts mid-TTL",
+      }),
+      metricBox("TTFT EWMA", ttftText, {
+        valClass: totals?.ttft_ms_ewma != null ? "info" : "",
+        sub: "first token",
+        title: "Exponentially weighted time-to-first-token",
+      }),
+    ),
+    totals && Number(totals.requests_total) > 0
+      ? h(
+          "div",
+          { class: "cache-foot" },
+          h("span", {}, `${Number(totals.requests_total).toLocaleString()} requests · ${compactNum(totalTokens)} tokens`),
+          modelCount > 0 ? h("span", {}, `${modelCount} ${modelCount === 1 ? "model" : "models"} observed`) : null,
+        )
+      : h("div", { class: "cache-foot" }, h("span", {}, "Metrics populate automatically as proxied requests stream through the hub.")),
+  );
+
+  strip.replaceChildren(fuelCard, cacheCard);
+  note.textContent = `updated ${clock(now)}`;
 }
 
 // ---------------------------------------------------------------- rendering: quota board
@@ -626,8 +902,37 @@ function controls(a, now) {
 function accountRow(a, now) {
   const status = accountStatus(a, now);
   const ov = overrideInfo(a, now);
+  const tel = telemetryAccountById(a.id);
   const lampTone = status === "active" ? "ok" : status === "cooldown" ? "warn" : "";
-  const badges = [pill(capacity(a.capacity), "cap", "Plan capacity")];
+  const badges = [pill(capacity(a.capacity), "cap", "Configured plan capacity")];
+  const cal = tel?.calibration;
+  if (cal?.observed_weight != null && Number(cal.confidence_ticks ?? 0) >= 1) {
+    const tokPart = cal.tokens_per_pct != null ? `${compactNum(cal.tokens_per_pct)} tok/1%, ` : "";
+    const ticks = Number(cal.confidence_ticks);
+    badges.push(
+      pill(
+        `obs ${capacity(cal.observed_weight)}`,
+        "obs",
+        `Empirical observed capacity (${tokPart}${ticks} ${ticks === 1 ? "tick" : "ticks"})`,
+      ),
+    );
+  }
+  if (tel?.cache_hit_rate != null && Number.isFinite(Number(tel.cache_hit_rate))) {
+    const rate = clamp(Number(tel.cache_hit_rate), 0, 1);
+    const hitPct = Math.round(rate * 100);
+    const savingsTip =
+      tel.metrics?.estimated_cache_savings_usd > 0
+        ? ` · ${formatUsd(tel.metrics.estimated_cache_savings_usd)} saved`
+        : "";
+    const bustsTip = tel.metrics?.cache_busts > 0 ? ` · ${tel.metrics.cache_busts} busts` : "";
+    badges.push(
+      pill(
+        `${hitPct}% cache`,
+        rate >= 0.7 ? "cache" : "cache warn",
+        `Prompt cache hit rate: ${pct(rate, 1)}${savingsTip}${bustsTip}`,
+      ),
+    );
+  }
   badges.push(
     a.allowOverage
       ? pill("Overage ON", "warn", "May spill into paid overage at 100%")
@@ -813,10 +1118,18 @@ async function runExplain() {
   }
 }
 
-// ---------------------------------------------------------------- rendering: cluster
+// ---------------------------------------------------------------- rendering: live topology & cluster
 
-function renderCluster() {
-  const box = $("cluster");
+const topologyLayout = {
+  curves: new Map(), // "c:<name>|h:<id>" or "h:<id>|a:<id>" -> { p0, p1, p2, p3 }
+  activePrimaryId: null,
+  clientNames: new Set(),
+  hubIds: new Set(),
+  accountIds: new Set(),
+  activePulses: 0,
+};
+
+function clusterNodes() {
   const data = state.peers;
   const s = state.status || {};
   const peers = listOf(data, "peers");
@@ -828,6 +1141,806 @@ function renderCluster() {
   const nodes = [];
   if (local) nodes.push({ ...local, isLocal: true, reachable: true });
   for (const p of peers) if (!local || p.id !== local.id) nodes.push(p);
+  return nodes;
+}
+
+function isUnrestrictedScope(scope) {
+  if (!scope || typeof scope !== "object") return true;
+  const accts = Array.isArray(scope.allowed_accounts) ? scope.allowed_accounts : [];
+  const tags = Array.isArray(scope.allowed_tags) ? scope.allowed_tags : [];
+  return accts.length === 0 && tags.length === 0;
+}
+
+function formatScopeSummary(scope) {
+  if (!scope || isUnrestrictedScope(scope)) return "all";
+  const parts = [];
+  if (Array.isArray(scope.allowed_tags) && scope.allowed_tags.length) {
+    parts.push(`tags: ${scope.allowed_tags.join(", ")}`);
+  }
+  if (Array.isArray(scope.allowed_accounts) && scope.allowed_accounts.length) {
+    parts.push(`accts: ${scope.allowed_accounts.join(", ")}`);
+  }
+  return parts.join(" · ") || "scoped";
+}
+
+function mergedClients() {
+  const map = new Map();
+  const keyScopes = new Map();
+  for (const entry of state.keys) {
+    if (!entry?.name) continue;
+    keyScopes.set(String(entry.name), entry.scope || null);
+  }
+  const telClients = Array.isArray(state.telemetry?.clients) ? state.telemetry.clients : [];
+  for (const c of telClients) {
+    const name = String(c.client_name || "");
+    if (!name) continue;
+    const scope = keyScopes.get(name) ?? null;
+    map.set(name, {
+      client_name: name,
+      scope_summary: c.scope_summary || formatScopeSummary(scope),
+      restricted: Boolean(c.restricted) || (scope != null && !isUnrestrictedScope(scope)),
+      scope,
+      last_seen: c.last_seen ?? null,
+      last_model: c.last_model ?? null,
+      last_account: c.last_account ?? null,
+      requests_total: Number(c.requests_total || 0),
+      cache_hit_rate: c.cache_hit_rate ?? null,
+      idle: false,
+    });
+  }
+  for (const [name, live] of state.liveClients.entries()) {
+    const scope = keyScopes.get(name) ?? null;
+    if (map.has(name)) {
+      const existing = map.get(name);
+      if (live.last_seen && (!existing.last_seen || Date.parse(live.last_seen) > Date.parse(existing.last_seen))) {
+        existing.last_seen = live.last_seen;
+        existing.last_model = live.last_model || existing.last_model;
+        existing.last_account = live.last_account || existing.last_account;
+      }
+      if (live.restricted) existing.restricted = true;
+    } else {
+      map.set(name, {
+        client_name: name,
+        scope_summary: live.scope_summary || formatScopeSummary(scope),
+        restricted: Boolean(live.restricted) || (scope != null && !isUnrestrictedScope(scope)),
+        scope,
+        last_seen: live.last_seen ?? null,
+        last_model: live.last_model ?? null,
+        last_account: live.last_account ?? null,
+        requests_total: live.requests_total || 1,
+        cache_hit_rate: live.cache_hit_rate ?? null,
+        idle: false,
+      });
+    }
+  }
+  for (const entry of state.keys) {
+    const name = String(entry?.name || "");
+    if (!name || map.has(name)) continue;
+    const scope = entry.scope || null;
+    map.set(name, {
+      client_name: name,
+      scope_summary: formatScopeSummary(scope),
+      restricted: !isUnrestrictedScope(scope),
+      scope,
+      last_seen: null,
+      last_model: null,
+      last_account: null,
+      requests_total: 0,
+      cache_hit_rate: null,
+      idle: true,
+    });
+  }
+  return [...map.values()].sort((a, b) => {
+    const aActive = a.idle ? 0 : 1;
+    const bActive = b.idle ? 0 : 1;
+    return bActive - aActive || (b.requests_total || 0) - (a.requests_total || 0) || a.client_name.localeCompare(b.client_name);
+  });
+}
+
+function clientAllowsAccount(client, acct) {
+  if (!client || !client.restricted) return true;
+  const scope = client.scope;
+  if (scope && !isUnrestrictedScope(scope)) {
+    const allowedAccounts = Array.isArray(scope.allowed_accounts) ? scope.allowed_accounts.map(String) : [];
+    const allowedTags = Array.isArray(scope.allowed_tags) ? scope.allowed_tags.map((t) => String(t).trim().toLowerCase()) : [];
+    if (allowedAccounts.includes(String(acct.id))) return true;
+    if (acct.tags.some((t) => allowedTags.includes(String(t).trim().toLowerCase()))) return true;
+    return false;
+  }
+  const summary = String(client.scope_summary || "").toLowerCase();
+  if (summary && summary !== "all" && summary !== "unrestricted") {
+    const tagMatch = summary.match(/tags?:\s*([^;·]+)/);
+    const acctMatch = summary.match(/(?:accts?|accounts?):\s*([^;·]+)/);
+    let parsedAny = false;
+    if (tagMatch) {
+      parsedAny = true;
+      const tags = tagMatch[1].split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+      if (acct.tags.some((t) => tags.includes(String(t).trim().toLowerCase()))) return true;
+    }
+    if (acctMatch) {
+      parsedAny = true;
+      const ids = acctMatch[1].split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+      if (ids.includes(String(acct.id).toLowerCase()) || ids.includes(String(acct.label).toLowerCase())) return true;
+    }
+    if (parsedAny) return false;
+  }
+  return client.last_account ? String(client.last_account) === String(acct.id) : true;
+}
+
+function ensureTopologySvg() {
+  const wrap = $("topology-wrap");
+  let svg = $("topology-svg");
+  if (svg) return svg;
+
+  const defs = svgEl(
+    "defs",
+    {},
+    svgEl(
+      "pattern",
+      { id: "topo-grid", width: 20, height: 20, patternUnits: "userSpaceOnUse" },
+      svgEl("circle", { cx: 10, cy: 10, r: 0.85, fill: "#1e2730" }),
+    ),
+    svgEl(
+      "filter",
+      { id: "glow-ok", x: "-80%", y: "-80%", width: "260%", height: "260%" },
+      svgEl("feGaussianBlur", { stdDeviation: 2.8, result: "blur" }),
+      svgEl("feMerge", {}, svgEl("feMergeNode", { in: "blur" }), svgEl("feMergeNode", { in: "SourceGraphic" })),
+    ),
+    svgEl(
+      "filter",
+      { id: "glow-warn", x: "-80%", y: "-80%", width: "260%", height: "260%" },
+      svgEl("feGaussianBlur", { stdDeviation: 3, result: "blur" }),
+      svgEl("feMerge", {}, svgEl("feMergeNode", { in: "blur" }), svgEl("feMergeNode", { in: "SourceGraphic" })),
+    ),
+  );
+
+  svg = svgEl(
+    "svg",
+    {
+      id: "topology-svg",
+      class: "topology-svg",
+      viewBox: "0 0 920 260",
+      role: "img",
+      "aria-label": "Live cluster topology showing clients, hubs, and accounts",
+      onclick: (e) => {
+        if (!e.target.closest?.(".topo-node")) {
+          if (state.selectedClient) {
+            state.selectedClient = null;
+            applyTopologyFocus();
+          }
+        }
+      },
+    },
+    defs,
+    svgEl("rect", { id: "topo-bg", x: 0, y: 0, width: 920, height: 260, fill: "url(#topo-grid)" }),
+    svgEl("g", { id: "topo-edges" }),
+    svgEl("g", { id: "topo-nodes" }),
+    svgEl("g", { id: "topo-pulses" }),
+  );
+  wrap.replaceChildren(svg);
+  return svg;
+}
+
+function cubicPath(x0, y0, x1, y1) {
+  const midX = (x0 + x1) / 2;
+  return {
+    d: `M ${x0} ${y0} C ${midX} ${y0}, ${midX} ${y1}, ${x1} ${y1}`,
+    p0: { x: x0, y: y0 },
+    p1: { x: midX, y: y0 },
+    p2: { x: midX, y: y1 },
+    p3: { x: x1, y: y1 },
+  };
+}
+
+function cubicPoint(c, t) {
+  const u = 1 - t;
+  const uu = u * u;
+  const tt = t * t;
+  const uuu = uu * u;
+  const ttt = tt * t;
+  return {
+    x: uuu * c.p0.x + 3 * uu * t * c.p1.x + 3 * u * tt * c.p2.x + ttt * c.p3.x,
+    y: uuu * c.p0.y + 3 * uu * t * c.p1.y + 3 * u * tt * c.p2.y + ttt * c.p3.y,
+  };
+}
+
+function applyTopologyFocus() {
+  const svg = $("topology-svg");
+  if (!svg) return;
+  const clients = mergedClients();
+  const focusName = state.hoveredClient || state.selectedClient;
+  const focusClient = focusName ? clients.find((c) => c.client_name === focusName) : null;
+  const accountsById = new Map(state.accounts.map((a) => [String(a.id), a]));
+
+  for (const node of svg.querySelectorAll(".topo-node[data-kind='client']")) {
+    const name = node.dataset.id;
+    node.classList.toggle("selected", state.selectedClient === name);
+    node.classList.toggle("dimmed", Boolean(focusClient && name !== focusClient.client_name));
+  }
+  for (const node of svg.querySelectorAll(".topo-node[data-kind='account']")) {
+    const acct = accountsById.get(node.dataset.id);
+    const allowed = !focusClient || !acct ? true : clientAllowsAccount(focusClient, acct);
+    node.classList.toggle("dimmed", Boolean(focusClient && !allowed));
+  }
+  for (const edge of svg.querySelectorAll(".topo-edge")) {
+    const kind = edge.dataset.edgeKind;
+    if (!focusClient) {
+      edge.classList.remove("highlighted");
+      edge.classList.toggle("dimmed", edge.dataset.baseDim === "1");
+      continue;
+    }
+    if (kind === "c2h") {
+      const match = edge.dataset.client === focusClient.client_name && edge.dataset.hub === topologyLayout.activePrimaryId;
+      edge.classList.toggle("highlighted", match);
+      edge.classList.toggle("dimmed", !match);
+    } else if (kind === "h2a") {
+      const acct = accountsById.get(edge.dataset.account);
+      const allowed = acct && edge.dataset.hub === topologyLayout.activePrimaryId && clientAllowsAccount(focusClient, acct);
+      edge.classList.toggle("highlighted", Boolean(allowed));
+      edge.classList.toggle("dimmed", !allowed);
+    } else {
+      edge.classList.remove("highlighted");
+      edge.classList.add("dimmed");
+    }
+  }
+}
+
+function accountWeeklyRemainingPct(a, now) {
+  const fc = Array.isArray(state.forecast?.accounts)
+    ? state.forecast.accounts.find((x) => String(x.account_id) === String(a.id))
+    : null;
+  if (fc?.weekly_remaining_pct != null && Number.isFinite(Number(fc.weekly_remaining_pct))) {
+    return clamp(Math.round(Number(fc.weekly_remaining_pct)), 0, 100);
+  }
+  const info = windowInfo(a.weekly, now);
+  if (!info) return null;
+  return clamp(Math.round((1 - info.used) * 100), 0, 100);
+}
+
+function renderTopology() {
+  const svg = ensureTopologySvg();
+  const edgesGroup = $("topo-edges");
+  const nodesGroup = $("topo-nodes");
+  const now = Date.now();
+
+  const clients = mergedClients();
+  const hubs = clusterNodes();
+  const accounts = [...state.accounts].sort((x, y) => (y.priority ?? 0) - (x.priority ?? 0) || x.label.localeCompare(y.label));
+
+  const primaryHub =
+    hubs.find((hNode) => String(hNode.role || "").toLowerCase() === "primary") ||
+    hubs.find((hNode) => String(hNode.role || "").toLowerCase() === "standalone") ||
+    hubs.find((hNode) => hNode.isLocal) ||
+    hubs[0] ||
+    null;
+
+  topologyLayout.activePrimaryId = primaryHub ? String(primaryHub.id) : null;
+  topologyLayout.curves.clear();
+  topologyLayout.clientNames = new Set(clients.map((c) => c.client_name));
+  topologyLayout.hubIds = new Set(hubs.map((x) => String(x.id)));
+  topologyLayout.accountIds = new Set(accounts.map((a) => String(a.id)));
+
+  const nodeW = 220;
+  const maxRows = Math.max(clients.length, hubs.length, accounts.length, 1);
+  const nodeH = maxRows > 4 ? 50 : 56;
+  const gapY = maxRows > 4 ? 10 : 12;
+  const topY = 38;
+  const bottomPad = 18;
+  const contentH = maxRows * nodeH + Math.max(0, maxRows - 1) * gapY;
+  const viewH = Math.max(260, topY + contentH + bottomPad);
+
+  svg.setAttribute("viewBox", `0 0 920 ${viewH}`);
+  const bg = $("topo-bg");
+  if (bg) bg.setAttribute("height", String(viewH));
+
+  const colX = { client: 24, hub: 350, account: 676 };
+  const availH = viewH - topY - bottomPad;
+  const colPositions = (count) => {
+    const n = Math.max(1, count);
+    const total = n * nodeH + (n - 1) * gapY;
+    const start = topY + Math.max(0, (availH - total) / 2);
+    return Array.from({ length: n }, (_, i) => start + i * (nodeH + gapY));
+  };
+
+  const clientYs = colPositions(clients.length);
+  const hubYs = colPositions(hubs.length);
+  const accountYs = colPositions(accounts.length);
+
+  const clientPos = new Map();
+  const hubPos = new Map();
+  const accountPos = new Map();
+
+  clients.forEach((c, i) => clientPos.set(c.client_name, { x: colX.client, y: clientYs[i], cy: clientYs[i] + nodeH / 2 }));
+  hubs.forEach((hub, i) => hubPos.set(String(hub.id), { x: colX.hub, y: hubYs[i], cy: hubYs[i] + nodeH / 2 }));
+  accounts.forEach((a, i) => accountPos.set(String(a.id), { x: colX.account, y: accountYs[i], cy: accountYs[i] + nodeH / 2 }));
+
+  const edgeEls = [];
+  const nodeEls = [];
+
+  // Column headers
+  nodeEls.push(
+    svgEl("text", { x: colX.client, y: 22, class: "topo-col-title" }, `Clients / Machines (${clients.length})`),
+    svgEl("text", { x: colX.hub, y: 22, class: "topo-col-title" }, `Hubs (${hubs.length})`),
+    svgEl("text", { x: colX.account, y: 22, class: "topo-col-title" }, `Accounts (${accounts.length})`),
+  );
+
+  // Replication arc between Primary and Standby hubs
+  if (primaryHub && hubs.length > 1) {
+    const pPos = hubPos.get(String(primaryHub.id));
+    for (const hNode of hubs) {
+      if (String(hNode.id) === String(primaryHub.id)) continue;
+      const sPos = hubPos.get(String(hNode.id));
+      if (!pPos || !sPos) continue;
+      const arcX = colX.hub + nodeW / 2;
+      const y1 = pPos.cy < sPos.cy ? pPos.y + nodeH : pPos.y;
+      const y2 = pPos.cy < sPos.cy ? sPos.y : sPos.y + nodeH;
+      edgeEls.push(
+        svgEl("path", {
+          d: `M ${arcX} ${y1} L ${arcX} ${y2}`,
+          class: "topo-edge sync",
+          data: { edgeKind: "sync", baseDim: "0" },
+        }),
+      );
+    }
+  }
+
+  // Edges: Clients -> Hubs
+  for (const c of clients) {
+    const cp = clientPos.get(c.client_name);
+    for (const hNode of hubs) {
+      const hp = hubPos.get(String(hNode.id));
+      if (!cp || !hp) continue;
+      const isPrimary = primaryHub && String(hNode.id) === String(primaryHub.id);
+      const curve = cubicPath(cp.x + nodeW, cp.cy, hp.x, hp.cy);
+      const edgeKey = `c:${c.client_name}|h:${hNode.id}`;
+      topologyLayout.curves.set(edgeKey, curve);
+      const baseDim = !isPrimary && hNode.reachable === false ? "1" : "0";
+      edgeEls.push(
+        svgEl("path", {
+          d: curve.d,
+          class: `topo-edge ${isPrimary ? "primary" : "standby"}${baseDim === "1" ? " dimmed" : ""}`,
+          data: { edgeKey, edgeKind: "c2h", client: c.client_name, hub: String(hNode.id), baseDim },
+        }),
+      );
+    }
+  }
+
+  // Edges: Hubs -> Accounts
+  const anyUnrestricted = clients.length === 0 || clients.some((c) => !c.restricted);
+  for (const hNode of hubs) {
+    const hp = hubPos.get(String(hNode.id));
+    const isPrimary = primaryHub && String(hNode.id) === String(primaryHub.id);
+    for (const a of accounts) {
+      const ap = accountPos.get(String(a.id));
+      if (!hp || !ap) continue;
+      const reachableByAnyClient = anyUnrestricted || clients.some((c) => clientAllowsAccount(c, a));
+      const curve = cubicPath(hp.x + nodeW, hp.cy, ap.x, ap.cy);
+      const edgeKey = `h:${hNode.id}|a:${a.id}`;
+      topologyLayout.curves.set(edgeKey, curve);
+      // Only draw standby->account edges faintly when there are <= 4 accounts to keep the SVG clean
+      if (!isPrimary && accounts.length > 4) continue;
+      const isDim = !a.enabled || !reachableByAnyClient || !isPrimary;
+      edgeEls.push(
+        svgEl("path", {
+          d: curve.d,
+          class: `topo-edge ${isPrimary ? "primary" : "standby"}${isDim ? " dimmed" : ""}`,
+          data: { edgeKey, edgeKind: "h2a", hub: String(hNode.id), account: String(a.id), baseDim: isDim ? "1" : "0" },
+        }),
+      );
+    }
+  }
+
+  // Render Client nodes
+  if (!clients.length) {
+    const y = clientYs[0];
+    nodeEls.push(
+      svgEl(
+        "g",
+        { class: "topo-node placeholder" },
+        svgEl("rect", { x: colX.client, y, width: nodeW, height: nodeH, rx: 5, class: "topo-node-box" }),
+        svgEl("text", { x: colX.client + 14, y: y + 24, class: "topo-sub" }, "No active clients yet"),
+        svgEl("text", { x: colX.client + 14, y: y + 40, class: "topo-sub" }, "Traffic will appear live"),
+      ),
+    );
+  } else {
+    for (const c of clients) {
+      const pos = clientPos.get(c.client_name);
+      const dotColor = c.idle ? "#6b7783" : "#5fd38d";
+      const modelShort = c.last_model ? truncate(shortModel(c.last_model), 15) : c.idle ? "idle key" : "active";
+      const lockLabel = c.restricted ? truncate(`🔒 ${c.scope_summary || "scoped"}`, 17) : "";
+      const tipParts = [c.client_name];
+      if (c.restricted) tipParts.push(`Scope: ${c.scope_summary || "restricted"}`);
+      if (c.last_model) tipParts.push(`Last model: ${c.last_model}`);
+      if (c.requests_total > 0) tipParts.push(`${c.requests_total} reqs`);
+      if (c.cache_hit_rate != null) tipParts.push(`${Math.round(c.cache_hit_rate * 100)}% cache`);
+      tipParts.push("Click to pin scope highlight");
+
+      const children = [
+        svgEl("title", {}, tipParts.join(" · ")),
+        svgEl("rect", { x: pos.x, y: pos.y, width: nodeW, height: nodeH, rx: 5, class: "topo-node-box" }),
+        svgEl("circle", { cx: pos.x + 13, cy: pos.y + 19, r: 3.5, fill: dotColor }),
+        svgEl("text", { x: pos.x + 23, y: pos.y + 23, class: "topo-title" }, truncate(c.client_name, 20)),
+        svgEl("circle", { cx: pos.x + nodeW, cy: pos.cy, r: 3.2, class: `topo-port${c.idle ? "" : " active"}` }),
+      ];
+
+      if (c.restricted) {
+        const pillW = Math.min(138, Math.max(68, lockLabel.length * 6.3 + 18));
+        children.push(
+          svgEl("rect", { x: pos.x + 10, y: pos.y + nodeH - 22, width: pillW, height: 15, rx: 3, class: "topo-tag-box lock" }),
+          svgEl("text", { x: pos.x + 16, y: pos.y + nodeH - 11.5, class: "topo-tag-text lock" }, lockLabel),
+          svgEl("text", { x: pos.x + nodeW - 10, y: pos.y + nodeH - 11.5, "text-anchor": "end", class: "topo-sub" }, truncate(modelShort, 10)),
+        );
+      } else {
+        const subLeft = c.last_model ? truncate(shortModel(c.last_model), 18) : c.idle ? "idle key" : "unrestricted";
+        const subRight = c.requests_total > 0 ? `${compactNum(c.requests_total)} req` : "";
+        children.push(
+          svgEl("text", { x: pos.x + 12, y: pos.y + nodeH - 11, class: "topo-sub" }, subLeft),
+          subRight ? svgEl("text", { x: pos.x + nodeW - 10, y: pos.y + nodeH - 11, "text-anchor": "end", class: "topo-sub info" }, subRight) : null,
+        );
+      }
+
+      nodeEls.push(
+        svgEl(
+          "g",
+          {
+            class: "topo-node interactive",
+            data: { kind: "client", id: c.client_name },
+            onmouseenter: () => {
+              state.hoveredClient = c.client_name;
+              applyTopologyFocus();
+            },
+            onmouseleave: () => {
+              state.hoveredClient = null;
+              applyTopologyFocus();
+            },
+            onclick: (e) => {
+              e.stopPropagation();
+              state.selectedClient = state.selectedClient === c.client_name ? null : c.client_name;
+              applyTopologyFocus();
+            },
+          },
+          children,
+        ),
+      );
+    }
+  }
+
+  // Render Hub nodes
+  if (!hubs.length) {
+    const y = hubYs[0];
+    nodeEls.push(
+      svgEl(
+        "g",
+        { class: "topo-node placeholder" },
+        svgEl("rect", { x: colX.hub, y, width: nodeW, height: nodeH, rx: 5, class: "topo-node-box" }),
+        svgEl("text", { x: colX.hub + 14, y: y + 32, class: "topo-sub" }, "Waiting for hub status…"),
+      ),
+    );
+  } else {
+    for (const hNode of hubs) {
+      const id = String(hNode.id || "hub");
+      const pos = hubPos.get(id);
+      const role = String(hNode.role || "unknown").toLowerCase();
+      const isPrimary = role === "primary";
+      const isStandby = role === "standby";
+      const isStandalone = role === "standalone";
+      const reachable = hNode.reachable !== false;
+      const canPromote = isStandby && reachable && !state.busy.has(`transfer:${id}`);
+
+      const roleClass = !reachable ? "unreachable" : isPrimary ? "primary" : isStandby ? "standby" : isStandalone ? "standalone" : "";
+      const roleTagClass = isPrimary ? "role-primary" : isStandalone ? "role-standalone" : "role-standby";
+      const roleText = role === "unknown" ? "HUB" : role.toUpperCase();
+      const roleBadgeW = roleText.length * 5.8 + 12;
+
+      const genStr = hNode.generation != null ? `g${hNode.generation}:${hNode.seq ?? 0}` : "—";
+      const netStr = !reachable
+        ? "unreachable"
+        : hNode.isLocal
+          ? "local"
+          : [hNode.rtt_ms != null ? `${hNode.rtt_ms}ms` : null, hNode.sync_lag_ms != null ? `lag ${hNode.sync_lag_ms}ms` : null]
+              .filter(Boolean)
+              .join(" · ") || "reachable";
+
+      const tip = `${id} (${roleText})${hNode.isLocal ? " · this hub" : ""} · ${genStr} · ${netStr}`;
+
+      const children = [
+        svgEl("title", {}, tip),
+        svgEl("rect", { x: pos.x, y: pos.y, width: nodeW, height: nodeH, rx: 5, class: "topo-node-box" }),
+        svgEl("circle", { cx: pos.x, cy: pos.cy, r: 3.2, class: `topo-port${isPrimary || isStandalone ? " active" : ""}` }),
+        svgEl("circle", { cx: pos.x + nodeW, cy: pos.cy, r: 3.2, class: `topo-port${isPrimary || isStandalone ? " active" : ""}` }),
+      ];
+
+      // Primary crisp amber/gold crown dot or standard status lamp
+      if (isPrimary) {
+        children.push(
+          svgEl("circle", { cx: pos.x + 14, cy: pos.y + 19, r: 4.4, fill: "#f2b544", filter: "url(#glow-warn)" }),
+          svgEl("circle", { cx: pos.x + 14, cy: pos.y + 19, r: 1.8, fill: "#fff3c4" }),
+        );
+      } else {
+        const dotFill = !reachable ? "#ef5d5d" : isStandalone ? "#6cc4d9" : "#f2b544";
+        children.push(svgEl("circle", { cx: pos.x + 14, cy: pos.y + 19, r: 3.5, fill: dotFill }));
+      }
+
+      children.push(
+        svgEl("text", { x: pos.x + 25, y: pos.y + 23, class: "topo-title" }, truncate(id, 14)),
+        svgEl("rect", {
+          x: pos.x + nodeW - roleBadgeW - 8,
+          y: pos.y + 11,
+          width: roleBadgeW,
+          height: 15,
+          rx: 3,
+          class: `topo-tag-box ${roleTagClass}`,
+        }),
+        svgEl(
+          "text",
+          { x: pos.x + nodeW - roleBadgeW / 2 - 8, y: pos.y + 21.5, "text-anchor": "middle", class: `topo-tag-text ${roleTagClass}` },
+          roleText,
+        ),
+        svgEl("text", { x: pos.x + 12, y: pos.y + nodeH - 11, class: "topo-sub" }, genStr),
+      );
+
+      if (canPromote) {
+        const promoW = 74;
+        children.push(
+          svgEl(
+            "g",
+            {
+              class: "topo-promote-hit",
+              role: "button",
+              tabindex: "0",
+              "aria-label": `Make ${id} primary`,
+              onclick: (e) => {
+                e.stopPropagation();
+                transferPrimary(id);
+              },
+              onkeydown: (e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  transferPrimary(id);
+                }
+              },
+            },
+            svgEl("title", {}, `Promote ${id} to Primary`),
+            svgEl("rect", { x: pos.x + nodeW - promoW - 8, y: pos.y + nodeH - 22, width: promoW, height: 16, rx: 3, class: "topo-tag-box promote" }),
+            svgEl("text", { x: pos.x + nodeW - promoW / 2 - 8, y: pos.y + nodeH - 11, "text-anchor": "middle", class: "topo-tag-text promote" }, "Make Primary"),
+          ),
+        );
+      } else {
+        children.push(
+          svgEl(
+            "text",
+            { x: pos.x + nodeW - 10, y: pos.y + nodeH - 11, "text-anchor": "end", class: `topo-sub ${!reachable ? "bad" : ""}`.trim() },
+            truncate(netStr, 18),
+          ),
+        );
+      }
+
+      nodeEls.push(svgEl("g", { class: `topo-node ${roleClass}`.trim(), data: { kind: "hub", id } }, children));
+    }
+  }
+
+  // Render Account nodes
+  if (!accounts.length) {
+    const y = accountYs[0];
+    nodeEls.push(
+      svgEl(
+        "g",
+        { class: "topo-node placeholder" },
+        svgEl("rect", { x: colX.account, y, width: nodeW, height: nodeH, rx: 5, class: "topo-node-box" }),
+        svgEl("text", { x: colX.account + 14, y: y + 32, class: "topo-sub" }, "No accounts configured"),
+      ),
+    );
+  } else {
+    for (const a of accounts) {
+      const id = String(a.id);
+      const pos = accountPos.get(id);
+      const st = accountStatus(a, now);
+      const rem = accountWeeklyRemainingPct(a, now);
+      const dotColor = st === "active" ? "#5fd38d" : st === "cooldown" ? "#f2b544" : "#6b7783";
+      const remClass = rem == null ? "" : rem <= 15 ? "bad" : rem <= 30 ? "warn" : "ok";
+      const remText = rem != null ? `${rem}%` : "—";
+      const capText = capacity(a.capacity);
+
+      const children = [
+        svgEl("title", {}, `${a.label} (${capText}) · 7d left: ${remText}${a.tags.length ? ` · tags: ${a.tags.join(", ")}` : ""}`),
+        svgEl("rect", { x: pos.x, y: pos.y, width: nodeW, height: nodeH, rx: 5, class: "topo-node-box" }),
+        svgEl("circle", { cx: pos.x, cy: pos.cy, r: 3.2, class: `topo-port${a.enabled ? " active" : ""}` }),
+        svgEl("circle", { cx: pos.x + 13, cy: pos.y + 19, r: 3.5, fill: dotColor }),
+        svgEl("text", { x: pos.x + 23, y: pos.y + 23, class: "topo-title" }, truncate(a.label, 14)),
+        svgEl("text", { x: pos.x + nodeW - 44, y: pos.y + 22, "text-anchor": "end", class: "topo-sub copper" }, capText),
+        svgEl("text", { x: pos.x + nodeW - 10, y: pos.y + 22, "text-anchor": "end", class: `topo-sub ${remClass}`.trim() }, remText),
+      ];
+
+      // Bottom line: tag pills (up to 2) + overflow or status
+      let tagX = pos.x + 10;
+      const maxTagX = pos.x + nodeW - 10;
+      const displayTags = a.tags.slice(0, 3);
+      for (const tag of displayTags) {
+        const label = truncate(tag, 10);
+        const w = Math.max(28, label.length * 5.6 + 10);
+        if (tagX + w > maxTagX) break;
+        children.push(
+          svgEl("rect", { x: tagX, y: pos.y + nodeH - 22, width: w, height: 15, rx: 3, class: "topo-tag-box" }),
+          svgEl("text", { x: tagX + w / 2, y: pos.y + nodeH - 11.5, "text-anchor": "middle", class: "topo-tag-text" }, label),
+        );
+        tagX += w + 4;
+      }
+      if (!displayTags.length) {
+        const stText = st === "disabled" ? "disabled" : st === "cooldown" ? "cooldown" : "7d remaining";
+        children.push(svgEl("text", { x: pos.x + 12, y: pos.y + nodeH - 11, class: "topo-sub" }, stText));
+      } else if (a.tags.length > displayTags.length) {
+        children.push(svgEl("text", { x: maxTagX, y: pos.y + nodeH - 11.5, "text-anchor": "end", class: "topo-sub" }, `+${a.tags.length - displayTags.length}`));
+      }
+
+      nodeEls.push(
+        svgEl(
+          "g",
+          { class: `topo-node${!a.enabled ? " dimmed" : ""}`, data: { kind: "account", id } },
+          children,
+        ),
+      );
+    }
+  }
+
+  edgesGroup.replaceChildren(...edgeEls);
+  nodesGroup.replaceChildren(...nodeEls);
+  applyTopologyFocus();
+}
+
+function flashTopoElement(el, cls, ms = 950) {
+  if (!el) return;
+  el.classList.remove("pulse-ok", "pulse-bust");
+  el.classList.add(cls);
+  clearTimeout(el._pulseTimer);
+  el._pulseTimer = setTimeout(() => el.classList.remove(cls), ms);
+}
+
+function animateFlowPulse(ev) {
+  const svg = $("topology-svg");
+  const pulsesLayer = $("topo-pulses");
+  if (!svg || !pulsesLayer) return;
+
+  const clientName = String(ev.client_name || "");
+  const hubId = topologyLayout.hubIds.has(String(ev.hub_id || "")) ? String(ev.hub_id) : topologyLayout.activePrimaryId;
+  let acctId = String(ev.account_id || "");
+  if (!topologyLayout.accountIds.has(acctId) && ev.account_label) {
+    const byLabel = state.accounts.find((a) => a.label === ev.account_label);
+    if (byLabel) acctId = String(byLabel.id);
+  }
+
+  const isBust = Boolean(ev.cache_bust);
+  const pulseClass = isBust ? "pulse-bust" : "pulse-ok";
+  const color = isBust ? "#f2b544" : "#5fd38d";
+  const filter = isBust ? "url(#glow-warn)" : "url(#glow-ok)";
+
+  const leg1Key = `c:${clientName}|h:${hubId}`;
+  const leg2Key = `h:${hubId}|a:${acctId}`;
+  const curve1 = topologyLayout.curves.get(leg1Key);
+  const curve2 = topologyLayout.curves.get(leg2Key);
+
+  // Highlight edges and nodes briefly
+  const safeSel = (attr, val) => {
+    for (const el of svg.querySelectorAll(`[${attr}]`)) {
+      if (el.getAttribute(attr) === val) return el;
+    }
+    return null;
+  };
+  flashTopoElement(safeSel("data-edge-key", leg1Key), pulseClass, 950);
+  flashTopoElement(safeSel("data-edge-key", leg2Key), pulseClass, 950);
+  for (const node of svg.querySelectorAll(".topo-node")) {
+    const k = node.dataset.kind;
+    const id = node.dataset.id;
+    if ((k === "client" && id === clientName) || (k === "hub" && id === hubId) || (k === "account" && id === acctId)) {
+      flashTopoElement(node, pulseClass, 950);
+    }
+  }
+
+  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+  if (document.hidden || reducedMotion || (!curve1 && !curve2) || topologyLayout.activePulses >= 24) return;
+
+  const segments = [curve1, curve2].filter(Boolean);
+  const segMs = 430;
+  const totalMs = segments.length * segMs;
+  const startPoint = segments[0].p0;
+
+  const halo = svgEl("circle", { cx: startPoint.x, cy: startPoint.y, r: 7, fill: color, opacity: 0.28 });
+  const dot = svgEl("circle", { cx: startPoint.x, cy: startPoint.y, r: 4.2, fill: color, filter });
+  const group = svgEl("g", { class: "topo-pulse-group" }, halo, dot);
+  pulsesLayer.append(group);
+  topologyLayout.activePulses += 1;
+
+  let finished = false;
+  const cleanup = () => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(guardTimer);
+    group.remove();
+    topologyLayout.activePulses = Math.max(0, topologyLayout.activePulses - 1);
+  };
+  const guardTimer = setTimeout(cleanup, totalMs + 300);
+
+  const t0 = performance.now();
+  const ease = (x) => (x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2);
+
+  function step(nowMs) {
+    if (finished) return;
+    const elapsed = nowMs - t0;
+    if (elapsed >= totalMs) {
+      cleanup();
+      return;
+    }
+    const idx = Math.min(segments.length - 1, Math.floor(elapsed / segMs));
+    const localT = clamp((elapsed - idx * segMs) / segMs, 0, 1);
+    const pt = cubicPoint(segments[idx], ease(localT));
+    dot.setAttribute("cx", pt.x.toFixed(1));
+    dot.setAttribute("cy", pt.y.toFixed(1));
+    halo.setAttribute("cx", pt.x.toFixed(1));
+    halo.setAttribute("cy", pt.y.toFixed(1));
+    const fade = elapsed > totalMs - 140 ? clamp((totalMs - elapsed) / 140, 0, 1) : 1;
+    group.setAttribute("opacity", fade.toFixed(2));
+    requestAnimationFrame(step);
+  }
+  requestAnimationFrame(step);
+}
+
+function renderFlowTicker() {
+  const el = $("flow-ticker");
+  const ev = state.lastFlow;
+  if (!el) return;
+  if (!ev) {
+    el.replaceChildren();
+    el.hidden = true;
+    return;
+  }
+  const isBust = Boolean(ev.cache_bust);
+  el.dataset.tone = isBust ? "bust" : "ok";
+  const parts = [
+    lamp(isBust ? "warn" : "ok"),
+    h("span", {}, clock(ev.timestamp)),
+    h("b", {}, ev.client_name || "client"),
+    " → ",
+    h("span", {}, ev.hub_id || topologyLayout.activePrimaryId || "hub"),
+    " → ",
+    h("b", {}, ev.account_label || String(ev.account_id || "account")),
+    ev.model ? pill(shortModel(ev.model), "muted") : null,
+    isBust ? pill("cache bust", "warn") : null,
+    ev.via_affinity && !isBust ? pill("affinity", "info") : null,
+    ev.ttft_ms != null ? pill(formatTtft(ev.ttft_ms), "info") : null,
+    ev.cache_hit_rate != null ? pill(`${Math.round(clamp(Number(ev.cache_hit_rate), 0, 1) * 100)}% cache`, "cache") : null,
+  ];
+  el.replaceChildren(...parts.filter(Boolean));
+  el.hidden = false;
+}
+
+async function transferPrimary(targetHubId) {
+  const key = `transfer:${targetHubId}`;
+  if (state.busy.has(key)) return;
+  if (!confirm(`Transfer primary role to "${targetHubId}"? Traffic will reroute to it immediately.`)) return;
+  state.busy.add(key);
+  renderCluster();
+  renderTopology();
+  try {
+    await mutate(async () => {
+      try {
+        const res = await api("POST", "/cluster/transfer", { target_hub_id: targetHubId });
+        toast(res?.message || `Primary transferred to ${targetHubId}`, "ok");
+      } catch (err) {
+        if (err.status !== 401 && !err.quiet) toast(err.message || "Primary transfer failed", "bad");
+      } finally {
+        state.busy.delete(key);
+      }
+    });
+  } finally {
+    renderCluster();
+    renderTopology();
+  }
+}
+
+function renderCluster() {
+  const box = $("cluster");
+  const data = state.peers;
+  const nodes = clusterNodes();
   if (!nodes.length) {
     box.replaceChildren(h("p", { class: "empty" }, data ? "Standalone: no peers configured." : "No cluster data yet."));
     return;
@@ -835,15 +1948,20 @@ function renderCluster() {
   const now = Date.now();
   box.replaceChildren(
     ...nodes.map((n) => {
+      const id = String(n.id || "peer");
       const role = String(n.role || "unknown").toLowerCase();
-      const tone = !n.reachable ? "bad" : role === "primary" || role === "standalone" ? "ok" : "warn";
+      const reachable = n.reachable !== false;
+      const tone = !reachable ? "bad" : role === "primary" || role === "standalone" ? "ok" : "warn";
       const seen = n.last_seen ? duration((now - Date.parse(n.last_seen)) / 1000) : null;
       const stat = (label, value) => (value == null ? null : h("span", {}, `${label} `, h("b", {}, value)));
+      const showMakePrimary = role === "standby" && reachable;
+      const transferBusy = state.busy.has(`transfer:${id}`);
+
       return h(
         "div",
         { class: `node${n.isLocal ? " local" : ""}` },
         lamp(tone),
-        h("span", { class: "node-name", title: n.url || n.id }, n.id || "peer", n.isLocal ? h("small", {}, "this hub") : null),
+        h("span", { class: "node-name", title: n.url || id }, id, n.isLocal ? h("small", {}, "this hub") : null),
         h("span", { class: "role-badge", data: { role } }, role.toUpperCase()),
         h(
           "div",
@@ -852,8 +1970,25 @@ function renderCluster() {
           stat("rtt", n.rtt_ms != null ? `${n.rtt_ms}ms` : null),
           stat("lag", n.sync_lag_ms != null ? `${n.sync_lag_ms}ms` : null),
           stat("seen", seen ? `${seen} ago` : null),
-          n.reachable === false ? h("span", {}, h("b", {}, "unreachable")) : null,
+          !reachable ? h("span", {}, h("b", {}, "unreachable")) : null,
         ),
+        showMakePrimary
+          ? h(
+              "div",
+              { class: "node-actions" },
+              h(
+                "button",
+                {
+                  class: "btn btn-tiny btn-copper",
+                  type: "button",
+                  disabled: transferBusy,
+                  title: `Transfer primary role to ${id}`,
+                  onclick: () => transferPrimary(id),
+                },
+                transferBusy ? "Transferring…" : "Make Primary",
+              ),
+            )
+          : null,
       );
     }),
   );
@@ -861,18 +1996,229 @@ function renderCluster() {
 
 function wireCluster() {
   $("failback").addEventListener("click", async () => {
+    if (state.busy.has("failback")) return;
     if (!confirm("Start a planned failback? The preferred hub takes the primary role back once it is in sync.")) return;
-    const btn = $("failback");
-    btn.disabled = true;
-    await mutate(async () => {
-      try {
-        const res = await api("POST", "/cluster/failback");
-        toast(res?.message || "Planned failback started", "ok");
-      } catch (err) {
-        if (err.status !== 401 && !err.quiet) toast(err.message, "bad");
-      }
-    });
+    state.busy.add("failback");
+    renderStatus();
+    try {
+      await mutate(async () => {
+        try {
+          const res = await api("POST", "/cluster/failback");
+          toast(res?.message || "Planned failback started", "ok");
+        } catch (err) {
+          if (err.status !== 401 && !err.quiet) toast(err.message, "bad");
+        } finally {
+          state.busy.delete("failback");
+        }
+      });
+    } finally {
+      renderStatus();
+    }
   });
+
+  $("failover-drill").addEventListener("click", async () => {
+    if (state.busy.has("drill")) return;
+    if (!confirm("Run a live failover drill? The cluster will test standby promotion and report measured latency.")) return;
+    state.busy.add("drill");
+    renderStatus();
+    try {
+      await mutate(async () => {
+        try {
+          const res = await api("POST", "/cluster/drill", {});
+          if (res?.elapsed_ms != null) {
+            toast(
+              res.ok === false
+                ? `Failover drill failed (${res.elapsed_ms}ms): ${res.detail || "see hub logs"}`
+                : `Failover drill verified in ${res.elapsed_ms}ms`,
+              res.ok === false ? "bad" : "ok",
+            );
+          } else {
+            toast(res?.message || "Failover drill complete", "ok");
+          }
+        } catch (err) {
+          if (err.status !== 401 && !err.quiet) toast(err.message || "Failover drill failed", "bad");
+        } finally {
+          state.busy.delete("drill");
+        }
+      });
+    } finally {
+      renderStatus();
+    }
+  });
+}
+
+// ---------------------------------------------------------------- live SSE stream (/api/v1/stream)
+
+let streamController = null;
+let streamReconnectTimer = null;
+let streamBackoffMs = STREAM_MIN_BACKOFF_MS;
+let streamDisabledEpoch = -1;
+
+function setStreamState(next) {
+  if (state.streamState === next) return;
+  state.streamState = next;
+  const badge = $("stream-badge");
+  if (!badge) return;
+  badge.dataset.state = next;
+  const labels = {
+    live: "stream live",
+    reconnecting: "reconnecting",
+    idle: "stream idle",
+    unavailable: "stream off",
+  };
+  badge.querySelector(".stream-badge-text").textContent = labels[next] ?? next;
+}
+
+function stopStream() {
+  clearTimeout(streamReconnectTimer);
+  streamReconnectTimer = null;
+  if (streamController) {
+    streamController.abort();
+    streamController = null;
+  }
+  streamBackoffMs = STREAM_MIN_BACKOFF_MS;
+  setStreamState("idle");
+}
+
+function scheduleStreamReconnect(epoch) {
+  if (epoch !== authEpoch || streamDisabledEpoch === epoch) return;
+  clearTimeout(streamReconnectTimer);
+  setStreamState("reconnecting");
+  const jitter = Math.round(streamBackoffMs * (0.85 + Math.random() * 0.3));
+  streamBackoffMs = Math.min(STREAM_MAX_BACKOFF_MS, streamBackoffMs * 2);
+  streamReconnectTimer = setTimeout(() => {
+    streamReconnectTimer = null;
+    if (epoch === authEpoch && !document.hidden) startStream();
+  }, jitter);
+}
+
+function handleLiveFlowEvent(ev) {
+  if (!ev || typeof ev !== "object") return;
+  if (ev.type === "request_flow") {
+    const clientName = String(ev.client_name || "");
+    const needRerender = clientName && !topologyLayout.clientNames.has(clientName);
+    if (clientName) {
+      const prev = state.liveClients.get(clientName);
+      state.liveClients.set(clientName, {
+        client_name: clientName,
+        restricted: Boolean(ev.scope_restricted || prev?.restricted),
+        scope_summary: prev?.scope_summary || (ev.scope_restricted ? "scoped" : "all"),
+        last_seen: ev.timestamp || new Date().toISOString(),
+        last_model: ev.model || prev?.last_model || null,
+        last_account: ev.account_id ? String(ev.account_id) : prev?.last_account || null,
+        requests_total: (prev?.requests_total || 0) + 1,
+        cache_hit_rate: ev.cache_hit_rate ?? prev?.cache_hit_rate ?? null,
+      });
+    }
+    state.lastFlow = ev;
+    if (needRerender) renderTopology();
+    renderFlowTicker();
+    animateFlowPulse(ev);
+  } else if (ev.type === "topology_changed") {
+    const label = ev.active_primary ? `${ev.active_primary} is now primary` : "Cluster topology changed";
+    const gen = ev.generation != null ? ` (g${ev.generation}:${ev.seq ?? 0})` : "";
+    toast(`${label}${gen}`, "ok");
+    if (state.mutations === 0) refreshCore();
+  } else if (ev.type === "drill_result") {
+    const ms = ev.elapsed_ms != null ? `${ev.elapsed_ms}ms` : "—";
+    if (ev.ok === false) {
+      toast(`Failover drill failed (${ms}): ${ev.detail || "see hub logs"}`, "bad");
+    } else {
+      toast(`Failover drill verified in ${ms}`, "ok");
+    }
+    if (state.mutations === 0) refreshCore();
+  }
+}
+
+async function startStream() {
+  if (streamController) return;
+  const epoch = authEpoch;
+  if (streamDisabledEpoch === epoch) return;
+
+  const controller = new AbortController();
+  streamController = controller;
+  const headers = { Accept: "text/event-stream" };
+  if (state.key) headers.Authorization = `Bearer ${state.key}`;
+
+  try {
+    const res = await fetch(`${API}/stream`, {
+      method: "GET",
+      headers,
+      cache: "no-store",
+      credentials: "same-origin",
+      signal: controller.signal,
+    });
+    if (epoch !== authEpoch || controller.signal.aborted) return;
+
+    if (res.status === 401) {
+      streamController = null;
+      streamDisabledEpoch = epoch;
+      setStreamState("idle");
+      return;
+    }
+    if (res.status === 404 || res.status === 405 || res.status === 501) {
+      streamController = null;
+      streamDisabledEpoch = epoch;
+      setStreamState("unavailable");
+      return;
+    }
+    if (!res.ok || !res.body) {
+      streamController = null;
+      scheduleStreamReconnect(epoch);
+      return;
+    }
+
+    streamBackoffMs = STREAM_MIN_BACKOFF_MS;
+    setStreamState("live");
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (epoch !== authEpoch || controller.signal.aborted) {
+        try {
+          reader.cancel();
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      let sep;
+      while ((sep = buffer.indexOf("\n\n")) !== -1) {
+        const block = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        const dataLines = [];
+        for (const line of block.split("\n")) {
+          if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).trimStart());
+          }
+        }
+        if (dataLines.length) {
+          try {
+            handleLiveFlowEvent(JSON.parse(dataLines.join("\n")));
+          } catch {
+            /* ignore malformed SSE frames */
+          }
+        }
+      }
+    }
+    if (streamController === controller) streamController = null;
+    scheduleStreamReconnect(epoch);
+  } catch (err) {
+    if (streamController === controller) streamController = null;
+    if (isAbort(err, controller.signal) || epoch !== authEpoch) return;
+    scheduleStreamReconnect(epoch);
+  }
+}
+
+function ensureStream() {
+  if (document.hidden || streamController || streamReconnectTimer) return;
+  if (streamDisabledEpoch === authEpoch) return;
+  startStream();
 }
 
 // ---------------------------------------------------------------- rendering: decision feed
@@ -938,8 +2284,8 @@ function wireFeed() {
 // ---------------------------------------------------------------- polling
 
 /**
- * Reloads status, accounts and peers. A newer refresh, a mutation or a key change aborts
- * this one; its responses are then dropped rather than rendered.
+ * Reloads status, accounts, peers, forecast, telemetry and client keys. A newer refresh,
+ * a mutation or a key change aborts this one; its responses are then dropped rather than rendered.
  */
 async function refreshCore() {
   const cycle = beginCycle("core");
@@ -947,17 +2293,40 @@ async function refreshCore() {
     api("GET", "/status", undefined, cycle.opts),
     api("GET", "/accounts", undefined, cycle.opts),
     api("GET", "/cluster/peers", undefined, cycle.opts),
+    api("GET", "/forecast", undefined, cycle.opts),
+    api("GET", "/telemetry", undefined, cycle.opts),
+    api("GET", "/keys", undefined, cycle.opts),
   ]);
   cycle.done();
   if (!cycle.isCurrent()) return;
-  const [status, accounts, peers] = results;
+  const [status, accounts, peers, forecast, telemetry, keys] = results;
   if (status.status === "fulfilled") state.status = status.value;
   if (accounts.status === "fulfilled") state.accounts = listOf(accounts.value, "accounts").map(normalizeAccount);
   if (peers.status === "fulfilled") state.peers = peers.value;
+  if (forecast.status === "fulfilled" && forecast.value && typeof forecast.value === "object") {
+    state.forecast = forecast.value;
+    state.forecastFetchedAt = Date.now();
+  }
+  if (telemetry.status === "fulfilled" && telemetry.value && typeof telemetry.value === "object") {
+    state.telemetry = telemetry.value;
+  }
+  if (keys.status === "fulfilled" && keys.value) {
+    const entries = listOf(keys.value, "entries");
+    if (entries.length) {
+      state.keys = entries;
+    } else {
+      state.keys = listOf(keys.value, "keys").map((name) => ({ name: String(name), scope: null }));
+    }
+  }
   const connected = results.some((r) => r.status === "fulfilled");
-  if (connected) state.authPrompted = false;
+  if (connected) {
+    state.authPrompted = false;
+    ensureStream();
+  }
   renderStatus();
+  renderTelemetry();
   renderBoard();
+  renderTopology();
   renderCluster();
   const sig = state.accounts
     .map((a) => `${a.id}:${a.enabled}:${a.observedAt ?? ""}:${a.override?.kind ?? ""}`)
@@ -981,10 +2350,17 @@ function startPolling() {
     if (!document.hidden && !state.eventsPaused) refreshEvents();
   }, EVENTS_POLL_MS);
   setInterval(() => {
-    if (!document.hidden) renderBoard(); // keep countdowns and pace ticks moving between polls
+    if (!document.hidden) {
+      renderTelemetry();
+      renderBoard(); // keep countdowns and pace ticks moving between polls
+      renderTopology();
+    }
   }, TICK_MS);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && state.mutations === 0) refreshAll();
+    if (!document.hidden) {
+      if (state.conn === "online") ensureStream();
+      if (state.mutations === 0) refreshAll();
+    }
   });
 }
 
@@ -995,6 +2371,9 @@ wireRouting();
 wireCluster();
 wireFeed();
 updateKeyButton();
+renderTelemetry();
 renderBoard();
+renderTopology();
+renderCluster();
 refreshAll();
 startPolling();
