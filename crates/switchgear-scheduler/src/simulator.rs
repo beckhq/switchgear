@@ -318,5 +318,6 @@ pub fn sim_request(provider: ProviderKind, model: impl Into<String>) -> RoutingR
         model: model.into(),
         session_key: None,
         exclude: Vec::new(),
+        scope: None,
     }
 }

@@ -709,6 +709,10 @@ input:focus-visible {
   color: var(--ink-3);
   border-style: dashed;
 }
+.pill.tag {
+  color: var(--ink-3);
+  font-weight: 500;
+}
 
 .window {
   display: flex;

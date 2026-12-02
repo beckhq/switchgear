@@ -5,6 +5,7 @@ mod auth_ui;
 mod cluster_e2e;
 mod hardening;
 mod hub_e2e;
+mod scope_e2e;
 
 use crate::HubState;
 use axum::Router;
@@ -292,6 +293,7 @@ pub(crate) fn account(id: &str, capacity: f64) -> AccountConfig {
         allow_overage: false,
         enabled: true,
         has_session_limit: None,
+        tags: Vec::new(),
     }
 }
 

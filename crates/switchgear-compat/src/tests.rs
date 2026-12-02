@@ -62,6 +62,7 @@ fn record(id: &str, provider: ProviderKind, capacity_weight: f64) -> AccountReco
             allow_overage: false,
             enabled: true,
             has_session_limit: None,
+            tags: Vec::new(),
         },
         quota: QuotaSnapshot::default(),
         health: AccountHealth::default(),

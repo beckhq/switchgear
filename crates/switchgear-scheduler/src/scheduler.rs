@@ -377,8 +377,19 @@ impl Scheduler {
 
         // 3. Policy pick.
         if eligible_count == 0 {
+            let out_of_scope = candidates
+                .iter()
+                .filter(|c| c.excluded == Some(ExclusionReason::NotInKeyScope))
+                .count();
             let reason = if excluded_count == 0 {
                 "no accounts configured".to_string()
+            } else if req.scope.is_some() && out_of_scope == excluded_count {
+                "no account is inside the client key's scope".to_string()
+            } else if req.scope.is_some() {
+                format!(
+                    "no eligible account in the client key's scope ({} in scope, all unavailable; {out_of_scope} outside scope)",
+                    excluded_count - out_of_scope
+                )
             } else {
                 format!("no eligible account ({excluded_count} excluded)")
             };

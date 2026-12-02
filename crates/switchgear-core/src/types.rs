@@ -144,6 +144,10 @@ pub struct AccountConfig {
     /// `None` means auto-detect from upstream rate-limit headers.
     #[serde(default)]
     pub has_session_limit: Option<bool>,
+    /// Free-form grouping tags (e.g. `work`, `personal`) that scoped client keys can be
+    /// restricted to. Stored lowercase, trimmed, sorted and deduplicated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 fn default_capacity_weight() -> f64 {

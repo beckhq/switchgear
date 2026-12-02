@@ -4,7 +4,8 @@
 //   GET    status                     { role, node_id?, policy?, generation?, seq?, overrides?, overage_guard_pct? }
 //   GET    accounts                   AccountRecord[] | { accounts: AccountRecord[] }  (+ optional `override`)
 //   POST   accounts/:id/toggle        { enabled }
-//   GET    route/explain?provider=&model=   RouteExplanation
+//   POST   accounts/:id/tags          { tags }   (AccountRecord.config.tags, shown as pills)
+//   GET    route/explain?provider=&model=[&client=<key name>]   RouteExplanation
 //   PUT    route/policy               { policy }
 //   POST   route/override             { account_id, kind, duration_secs }
 //   DELETE route/override/:account_id
@@ -45,6 +46,7 @@ const EXCLUSION_LABELS = {
   weekly_cap_reached: "weekly cap reached",
   model_bucket_cap_reached: "model cap reached",
   overage_guard_tripped: "overage guard",
+  not_in_key_scope: "outside key scope",
 };
 
 const state = {
@@ -392,6 +394,7 @@ function normalizeAccount(raw) {
     enabled: c.enabled !== false,
     allowOverage: Boolean(c.allow_overage),
     hasSessionLimit: c.has_session_limit,
+    tags: Array.isArray(c.tags) ? c.tags.map(String).filter(Boolean) : [],
     observedAt: raw.quota?.observed_at ?? null,
     session: raw.quota?.session_5h ?? null,
     weekly: raw.quota?.weekly_7d ?? null,
@@ -636,6 +639,7 @@ function accountRow(a, now) {
   }
   if (status === "disabled") badges.push(pill("Disabled", "muted"));
   if (ov) badges.push(pill(`${ov.kind === "pin" ? "Pinned" : "Paused"} ${duration(ov.secsLeft)}`, ov.kind === "pin" ? "cap" : "info"));
+  for (const tag of a.tags) badges.push(pill(tag, "tag", "Account tag (scoped client keys can be limited to it)"));
 
   return h(
     "div",

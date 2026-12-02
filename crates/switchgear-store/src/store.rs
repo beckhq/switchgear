@@ -14,8 +14,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use switchgear_core::{
-    AccountConfig, AccountCredentials, AccountHealth, AccountId, AccountRecord, CredentialVersion,
-    OAuthTokens, QuotaSnapshot, SecretString,
+    AccountConfig, AccountCredentials, AccountHealth, AccountId, AccountRecord, ClientKeyScope,
+    CredentialVersion, OAuthTokens, QuotaSnapshot, SecretString, normalize_tags,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -50,10 +50,15 @@ pub struct KeyRing {
 /// revoke stamps the entry with a fresh cluster `version`, and replication only ever
 /// replaces an entry with a strictly newer one, so a rotated or revoked key can never be
 /// brought back by an older hub or a replayed snapshot.
+///
+/// `scope` limits which accounts the key may route to; it travels with the entry, so a
+/// scope change (a re-mint) replicates exactly like the key itself. Tombstones carry the
+/// default scope.
 #[derive(Debug, Clone)]
 pub struct VersionedClientKey {
     pub version: CredentialVersion,
     pub key: Option<SecretString>,
+    pub scope: ClientKeyScope,
 }
 
 impl VersionedClientKey {
@@ -325,12 +330,13 @@ impl FileStore {
     }
 
     /// Creates or updates an account's configuration. Bumps the cluster `seq`.
-    pub fn upsert_account(&self, config: AccountConfig) -> Result<AccountRecord, StoreError> {
+    pub fn upsert_account(&self, mut config: AccountConfig) -> Result<AccountRecord, StoreError> {
         if config.id.as_str().trim().is_empty() {
             return Err(StoreError::InvalidInput(
                 "account id must not be empty".into(),
             ));
         }
+        config.tags = normalize_tags(&config.tags);
         let now = Utc::now();
         self.mutate(|s| {
             let version = s.cluster.version.next_seq();
@@ -377,6 +383,30 @@ impl FileStore {
                 .get_mut(id)
                 .ok_or_else(|| StoreError::AccountNotFound(id.clone()))?;
             record.config.enabled = enabled;
+            record.version = version;
+            record.updated_at = now;
+            let out = record.clone();
+            s.cluster.version = version;
+            Ok((out, Dirty::STATE))
+        })
+    }
+
+    /// Replaces an account's tags (normalized: trimmed, lowercase, sorted, deduplicated).
+    /// An empty list clears them. Bumps the cluster `seq`, so the change replicates.
+    pub fn set_account_tags(
+        &self,
+        id: &AccountId,
+        tags: Vec<String>,
+    ) -> Result<AccountRecord, StoreError> {
+        let tags = normalize_tags(tags);
+        let now = Utc::now();
+        self.mutate(|s| {
+            let version = s.cluster.version.next_seq();
+            let record = s
+                .accounts
+                .get_mut(id)
+                .ok_or_else(|| StoreError::AccountNotFound(id.clone()))?;
+            record.config.tags = tags;
             record.version = version;
             record.updated_at = now;
             let out = record.clone();
@@ -600,16 +630,60 @@ impl FileStore {
             .collect()
     }
 
-    /// Creates (or rotates) the client key `name` and returns it. Shown to the caller once.
+    /// Active client keys with their scopes, sorted by name. Never values.
+    pub fn client_key_summaries(&self) -> Vec<(String, ClientKeyScope)> {
+        self.lock()
+            .client_keys
+            .iter()
+            .filter(|(_, entry)| entry.is_active())
+            .map(|(name, entry)| (name.clone(), entry.scope.clone()))
+            .collect()
+    }
+
+    /// The scope of the active client key `name`, or `None` if there is no such key.
+    pub fn client_key_scope(&self, name: &str) -> Option<ClientKeyScope> {
+        self.lock()
+            .client_keys
+            .get(name)
+            .filter(|entry| entry.is_active())
+            .map(|entry| entry.scope.clone())
+    }
+
+    /// Creates (or rotates) the unrestricted client key `name` and returns it.
+    /// See [`FileStore::mint_client_key_with_scope`].
+    pub fn mint_client_key(&self, name: &str) -> Result<SecretString, StoreError> {
+        self.mint_client_key_with_scope(name, ClientKeyScope::default())
+    }
+
+    /// Creates (or rotates) the client key `name`, limited to `scope`, and returns it.
+    /// Shown to the caller once.
+    ///
+    /// The scope is normalized first. A blank entry is rejected rather than dropped, so a
+    /// typo can never silently turn a scoped key into an unrestricted one.
     ///
     /// Stamps the entry with the next cluster `seq` and commits it in `state.enc`, so it
     /// replicates and outranks every older entry for `name` (a rotated-away key included).
-    pub fn mint_client_key(&self, name: &str) -> Result<SecretString, StoreError> {
+    pub fn mint_client_key_with_scope(
+        &self,
+        name: &str,
+        scope: ClientKeyScope,
+    ) -> Result<SecretString, StoreError> {
         if name.trim().is_empty() {
             return Err(StoreError::InvalidInput(
                 "client key name must not be empty".into(),
             ));
         }
+        if scope
+            .allowed_accounts
+            .iter()
+            .any(|id| id.as_str().trim().is_empty())
+            || scope.allowed_tags.iter().any(|t| t.trim().is_empty())
+        {
+            return Err(StoreError::InvalidInput(
+                "client key scope entries must not be empty".into(),
+            ));
+        }
+        let scope = scope.normalized();
         let key = prefixed_token(CLIENT_KEY_PREFIX);
         let out = key.clone();
         self.mutate(|s| {
@@ -620,6 +694,7 @@ impl FileStore {
                 VersionedClientKey {
                     version,
                     key: Some(key),
+                    scope,
                 },
             );
             Ok(((), Dirty::STATE))
@@ -643,16 +718,28 @@ impl FileStore {
             }
             let version = s.cluster.version.next_seq();
             s.cluster.version = version;
-            s.client_keys
-                .insert(name.to_string(), VersionedClientKey { version, key: None });
+            s.client_keys.insert(
+                name.to_string(),
+                VersionedClientKey {
+                    version,
+                    key: None,
+                    scope: ClientKeyScope::default(),
+                },
+            );
             Ok((true, Dirty::STATE))
         })
     }
 
     /// Returns the name of the active client key matching `candidate`.
+    pub fn verify_client_key(&self, candidate: &str) -> Option<String> {
+        self.verify_client_key_scoped(candidate)
+            .map(|(name, _)| name)
+    }
+
+    /// Returns the name and scope of the active client key matching `candidate`.
     ///
     /// Compares against every active key in constant time per key, without stopping early.
-    pub fn verify_client_key(&self, candidate: &str) -> Option<String> {
+    pub fn verify_client_key_scoped(&self, candidate: &str) -> Option<(String, ClientKeyScope)> {
         let state = self.lock();
         let mut found = None;
         for (name, entry) in &state.client_keys {
@@ -660,7 +747,7 @@ impl FileStore {
                 && key.ct_eq(candidate)
                 && found.is_none()
             {
-                found = Some(name.clone());
+                found = Some((name.clone(), entry.scope.clone()));
             }
         }
         found
@@ -1190,6 +1277,9 @@ struct StoredClientKey {
     version: CredentialVersion,
     /// `None` is a revocation tombstone.
     key: Option<String>,
+    /// Absent in files and snapshots written before client keys had scopes.
+    #[serde(default)]
+    scope: ClientKeyScope,
 }
 
 impl Drop for StoredClientKey {
@@ -1206,6 +1296,7 @@ fn encode_client_keys(keys: &ClientKeys) -> BTreeMap<String, StoredClientKey> {
                 StoredClientKey {
                     version: entry.version,
                     key: entry.key.as_ref().map(|k| k.expose_secret().to_string()),
+                    scope: entry.scope.clone(),
                 },
             )
         })
@@ -1221,6 +1312,7 @@ fn decode_client_keys(stored: &BTreeMap<String, StoredClientKey>) -> ClientKeys 
                 VersionedClientKey {
                     version: entry.version,
                     key: entry.key.as_deref().map(SecretString::new),
+                    scope: entry.scope.clone(),
                 },
             )
         })
@@ -1358,3 +1450,7 @@ mod tests;
 #[cfg(test)]
 #[path = "store_key_tests.rs"]
 mod key_tests;
+
+#[cfg(test)]
+#[path = "store_scope_tests.rs"]
+mod scope_tests;

@@ -33,9 +33,9 @@ pub(crate) async fn proxy(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !auth::is_client(&state, &headers) {
+    let Some(caller) = auth::client_caller(&state, &headers) else {
         return unauthorized();
-    }
+    };
     let path_and_query = uri
         .path_and_query()
         .map_or_else(|| uri.path().to_string(), |pq| pq.as_str().to_string());
@@ -44,7 +44,7 @@ pub(crate) async fn proxy(
     {
         return resp;
     }
-    serve_locally(&state, method, path_and_query, headers, body).await
+    serve_locally(&state, &caller, method, path_and_query, headers, body).await
 }
 
 /// A Standby sends client traffic to the active Primary, which owns session affinity
@@ -90,6 +90,7 @@ async fn forward_to_primary(
 
 async fn serve_locally(
     state: &Arc<HubState>,
+    caller: &auth::Caller,
     method: Method,
     path_and_query: String,
     headers: HeaderMap,
@@ -106,6 +107,13 @@ async fn serve_locally(
         derive_session_key(&headers, parsed.as_ref())
     } else {
         None
+    };
+    // A scoped key routes only inside its scope (never falling back outside it) and keeps
+    // its own affinity bindings, so its sessions never share a binding with other callers.
+    let scope = caller.routing_scope().cloned();
+    let session_key = match caller.scoped_name() {
+        Some(client_name) => session_key.map(|raw_key| format!("client:{client_name}:{raw_key}")),
+        None => session_key,
     };
     drop(parsed);
 
@@ -129,6 +137,7 @@ async fn serve_locally(
             model: model.clone(),
             session_key: session_key.clone(),
             exclude: exclude.clone(),
+            scope: scope.clone(),
         };
         let Some(decision) = state.scheduler().select(&accounts, &request, now) else {
             break;
@@ -190,6 +199,13 @@ async fn serve_locally(
                 );
             }
         }
+    }
+    if scope.is_some() {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_account_available",
+            "no account in this client key's scope can serve this request right now",
+        );
     }
     json_error(
         StatusCode::SERVICE_UNAVAILABLE,

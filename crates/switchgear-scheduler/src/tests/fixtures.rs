@@ -41,6 +41,7 @@ pub fn request() -> RoutingRequest {
         model: MODEL.to_string(),
         session_key: None,
         exclude: Vec::new(),
+        scope: None,
     }
 }
 
@@ -81,6 +82,7 @@ pub fn account(name: &str) -> AccountBuilder {
                 allow_overage: false,
                 enabled: true,
                 has_session_limit: None,
+                tags: Vec::new(),
             },
             quota: QuotaSnapshot::default(),
             health: AccountHealth::default(),
@@ -161,6 +163,11 @@ impl AccountBuilder {
             reset_at: None,
             disabled_reason: None,
         });
+        self
+    }
+
+    pub fn tags(mut self, tags: &[&str]) -> Self {
+        self.rec.config.tags = tags.iter().map(|t| t.to_string()).collect();
         self
     }
 

@@ -25,6 +25,7 @@ fn account(id: &str) -> AccountConfig {
         allow_overage: false,
         enabled: true,
         has_session_limit: None,
+        tags: Vec::new(),
     }
 }
 
@@ -182,6 +183,7 @@ fn snapshot_with_client_key_newer_than_itself_is_rejected() {
         StoredClientKey {
             version: future,
             key: Some("sgk_forged".into()),
+            scope: ClientKeyScope::default(),
         },
     );
     let plain = to_zeroizing_json(&payload).unwrap();

@@ -1,4 +1,4 @@
-//! Day-2 commands: `status`, `route`, `keys`, `login`, `peer status|failback`.
+//! Day-2 commands: `status`, `route`, `keys`, `accounts`, `login`, `peer status|failback`.
 
 use crate::client::{Api, healthz, local_hub, open_existing_store, open_store, segment};
 use crate::util::{
@@ -8,8 +8,8 @@ use crate::util::{
 use serde_json::{Value, json};
 use std::path::Path;
 use switchgear_core::{
-    AccountConfig, AccountCredentials, AccountId, ClusterRole, ProviderKind, SecretString,
-    SwitchgearConfig,
+    AccountConfig, AccountCredentials, AccountId, ClientKeyScope, ClusterRole, ProviderKind,
+    SecretString, SwitchgearConfig, normalize_tags,
 };
 use switchgear_providers::AnthropicProvider;
 use switchgear_providers::anthropic_oauth::PkceChallenge;
@@ -18,6 +18,58 @@ use switchgear_store::FileStore;
 fn print_json(value: &Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+/// Flattens repeatable, comma-separated values (`--allow-tags work,ci --allow-tags ops`).
+///
+/// A blank entry is an error rather than being dropped: a scope list that silently came
+/// out empty would mint an unrestricted key.
+pub fn split_list(values: &[String], flag: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for value in values {
+        for part in value.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                return err(format!("{flag} has an empty entry"));
+            }
+            if !part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            {
+                return err(format!(
+                    "{flag} entries may use only letters, digits, '-', '_' and '.' (got {part:?})"
+                ));
+            }
+            out.push(part.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Normalized tags from repeatable/comma-separated flag values.
+pub fn parse_tags(values: &[String], flag: &str) -> Result<Vec<String>> {
+    Ok(normalize_tags(split_list(values, flag)?))
+}
+
+/// Builds a key scope from `--allow-accounts` / `--allow-tags` values.
+pub fn parse_scope(accounts: &[String], tags: &[String]) -> Result<ClientKeyScope> {
+    Ok(ClientKeyScope {
+        allowed_accounts: split_list(accounts, "--allow-accounts")?
+            .into_iter()
+            .map(AccountId::new)
+            .collect(),
+        allowed_tags: split_list(tags, "--allow-tags")?,
+    }
+    .normalized())
+}
+
+fn tags_of(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str().map(str::to_string))
+        .collect()
 }
 
 fn pct(v: &Value) -> String {
@@ -88,7 +140,7 @@ pub async fn status(config_path: &Path, json_out: bool, url: Option<&str>) -> Re
         } else {
             "ready".to_string()
         };
-        let note = match &a["override"] {
+        let mut note = match &a["override"] {
             Value::Object(o) => format!(
                 "{} until {}",
                 o.get("kind").and_then(Value::as_str).unwrap_or("?"),
@@ -99,6 +151,10 @@ pub async fn status(config_path: &Path, json_out: bool, url: Option<&str>) -> Re
                 .unwrap_or_default()
                 .to_string(),
         };
+        let tags = tags_of(&c["tags"]);
+        if !tags.is_empty() {
+            note = format!("[{}] {note}", tags.join(", "));
+        }
         println!(
             "{:<20} {:>6} {:>8} {:>8} {:<10} {}",
             c["id"].as_str().unwrap_or("?"),
@@ -118,24 +174,31 @@ pub async fn route_explain(
     config_path: &Path,
     model: &str,
     provider: &str,
+    client: Option<&str>,
     json_out: bool,
 ) -> Result<()> {
     let config = load_config(config_path)?;
     let api = Api::new(&config, None)?;
-    let path = format!(
+    let mut path = format!(
         "/route/explain?provider={}&model={}",
         segment(provider),
         segment(model)
     );
+    if let Some(client) = client {
+        path.push_str(&format!("&client={}", segment(client)));
+    }
     let ex = api.get(&path).await?;
     if json_out {
         return print_json(&ex);
     }
     println!(
-        "{} → {}  ({})",
+        "{} → {}  ({}){}",
         model,
         ex["selected"].as_str().unwrap_or("no eligible account"),
-        ex["policy"].as_str().unwrap_or("?")
+        ex["policy"].as_str().unwrap_or("?"),
+        client
+            .map(|c| format!("  as client key {c}"))
+            .unwrap_or_default()
     );
     if let Some(reason) = ex["selection_reason"].as_str() {
         println!("  {reason}");
@@ -215,23 +278,35 @@ async fn hub_api(config: &SwitchgearConfig) -> Result<Option<Api>> {
     }
 }
 
-pub async fn keys_mint(config_path: &Path, name: &str) -> Result<()> {
+pub async fn keys_mint(config_path: &Path, name: &str, scope: ClientKeyScope) -> Result<()> {
     let config = load_config(config_path)?;
     let key = match hub_api(&config).await? {
         Some(api) => {
-            let mut r = api.post("/keys", &json!({ "name": name })).await?;
+            let mut r = api
+                .post(
+                    "/keys",
+                    &json!({
+                        "name": name,
+                        "allowed_accounts": scope.allowed_accounts,
+                        "allowed_tags": scope.allowed_tags,
+                    }),
+                )
+                .await?;
             take_secret_field(&mut r, "key").unwrap_or_else(|| SecretString::new(""))
         }
         None => {
             refuse_key_edit_on_standby(&config)?;
-            open_store(&config)?.mint_client_key(name)?
+            open_store(&config)?.mint_client_key_with_scope(name, scope.clone())?
         }
     };
     if key.is_empty() {
         return err("the hub did not return a key");
     }
     if stdout_is_terminal() {
-        eprintln!("client key {name:?} (shown once; store it in your client's config):");
+        eprintln!(
+            "client key {name:?} [{}] (shown once; store it in your client's config):",
+            scope.summary()
+        );
     }
     println!("{}", key.expose_secret());
     Ok(())
@@ -246,30 +321,95 @@ fn refuse_key_edit_on_standby(config: &SwitchgearConfig) -> Result<()> {
     Ok(())
 }
 
-/// Names of client keys. Never values.
-pub fn key_names_from_store(store: &FileStore) -> Vec<String> {
-    store.key_ring().client_keys.keys().cloned().collect()
+/// Names and scopes of client keys. Never values.
+pub fn key_summaries_from_store(store: &FileStore) -> Vec<(String, ClientKeyScope)> {
+    store.client_key_summaries()
+}
+
+/// Reads `GET /keys`: `entries` when the hub has them, else the bare `keys` names
+/// (an older hub, whose keys are all unrestricted).
+fn key_summaries_from_api(body: &Value) -> Vec<(String, ClientKeyScope)> {
+    if let Some(entries) = body["entries"].as_array() {
+        return entries
+            .iter()
+            .filter_map(|e| {
+                let name = e["name"].as_str()?.to_string();
+                let scope = serde_json::from_value(e["scope"].clone()).unwrap_or_default();
+                Some((name, scope))
+            })
+            .collect();
+    }
+    tags_of(&body["keys"])
+        .into_iter()
+        .map(|n| (n, ClientKeyScope::default()))
+        .collect()
+}
+
+/// `name  [scope]` lines, names padded to a common width.
+pub fn render_key_list(keys: &[(String, ClientKeyScope)]) -> Vec<String> {
+    let width = keys.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
+    keys.iter()
+        .map(|(name, scope)| format!("{name:<width$}  [{}]", scope.summary()))
+        .collect()
 }
 
 pub async fn keys_list(config_path: &Path, json_out: bool) -> Result<()> {
     let config = load_config(config_path)?;
-    let names: Vec<String> = match hub_api(&config).await? {
-        Some(api) => api.get("/keys").await?["keys"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect(),
-        None => key_names_from_store(&open_existing_store(&config)?),
+    let keys = match hub_api(&config).await? {
+        Some(api) => key_summaries_from_api(&api.get("/keys").await?),
+        None => key_summaries_from_store(&open_existing_store(&config)?),
     };
     if json_out {
-        return print_json(&json!({ "keys": names }));
+        let names: Vec<&str> = keys.iter().map(|(n, _)| n.as_str()).collect();
+        let entries: Vec<Value> = keys
+            .iter()
+            .map(|(name, scope)| json!({ "name": name, "scope": scope }))
+            .collect();
+        return print_json(&json!({ "keys": names, "entries": entries }));
     }
-    if names.is_empty() {
+    if keys.is_empty() {
         eprintln!("no client keys; mint one with `switchgear keys mint <name>`");
     }
-    for n in names {
-        println!("{n}");
+    for line in render_key_list(&keys) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+// ----- accounts -----------------------------------------------------------------------
+
+/// Replaces an account's tags (`tags` empty clears them), through the running hub when
+/// there is one.
+pub async fn accounts_tag(config_path: &Path, id: &str, tags: Vec<String>) -> Result<()> {
+    let config = load_config(config_path)?;
+    let tags = match hub_api(&config).await? {
+        Some(api) => {
+            let r = api
+                .post(
+                    &format!("/accounts/{}/tags", segment(id)),
+                    &json!({ "tags": tags }),
+                )
+                .await?;
+            tags_of(&r["config"]["tags"])
+        }
+        None => {
+            match config.cluster.role {
+                ClusterRole::Edge => return err("accounts live on hubs; tag them on the primary"),
+                ClusterRole::Standby => {
+                    return err("tag accounts on the primary hub; it replicates them here");
+                }
+                _ => {}
+            }
+            open_existing_store(&config)?
+                .set_account_tags(&AccountId::new(id), tags)?
+                .config
+                .tags
+        }
+    };
+    if tags.is_empty() {
+        println!("{id}: tags cleared");
+    } else {
+        println!("{id}: tags [{}]", tags.join(", "));
     }
     Ok(())
 }
@@ -315,6 +455,8 @@ pub struct LoginArgs {
     pub email: Option<String>,
     pub capacity: Option<f64>,
     pub api_key_stdin: bool,
+    /// Normalized tags; empty keeps an existing account's tags on re-login.
+    pub tags: Vec<String>,
 }
 
 fn open_browser(url: &str) {
@@ -349,6 +491,7 @@ fn local_account_config(args: &LoginArgs, label: &str) -> Result<AccountConfig> 
         allow_overage: false,
         enabled: true,
         has_session_limit: None,
+        tags: args.tags.clone(),
     })
 }
 
@@ -359,6 +502,11 @@ fn save_local(store: &FileStore, config: AccountConfig, creds: AccountCredential
             enabled: existing.config.enabled,
             allow_overage: existing.config.allow_overage,
             has_session_limit: existing.config.has_session_limit,
+            tags: if config.tags.is_empty() {
+                existing.config.tags
+            } else {
+                config.tags
+            },
             ..config
         },
         None => config,
@@ -388,6 +536,9 @@ pub async fn login_claude(config_path: &Path, args: LoginArgs) -> Result<()> {
                     "id": account.id, "label": label, "email": args.email,
                     "capacity": account.capacity_weight, "api_key": key.expose_secret(),
                 });
+                if !args.tags.is_empty() {
+                    body["tags"] = json!(args.tags);
+                }
                 let sent = api.post("/accounts", &body).await;
                 wipe_json(&mut body);
                 sent?;
@@ -416,6 +567,9 @@ pub async fn login_claude(config_path: &Path, args: LoginArgs) -> Result<()> {
                 "login_id": start["login_id"], "code": code.expose_secret(), "id": account.id,
                 "label": label, "email": args.email, "capacity": account.capacity_weight,
             });
+            if !args.tags.is_empty() {
+                body["tags"] = json!(args.tags);
+            }
             let sent = api.post("/login/claude/finish", &body).await;
             wipe_json(&mut body);
             sent?;
@@ -510,18 +664,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keys_list_names_never_values() {
+    fn keys_list_names_and_scopes_never_values() {
         let dir = std::env::temp_dir().join(format!("sg-cli-keys-{}", std::process::id()));
         let store = FileStore::open_or_init(&dir, "node-k").unwrap();
         let a = store.mint_client_key("laptop").unwrap();
-        let b = store.mint_client_key("desktop").unwrap();
-        let names = key_names_from_store(&store);
-        assert_eq!(names, vec!["desktop".to_string(), "laptop".to_string()]);
-        let rendered = serde_json::to_string(&json!({ "keys": names })).unwrap();
+        let scope = parse_scope(&["acct-b,acct-a".into()], &[]).unwrap();
+        let b = store
+            .mint_client_key_with_scope("work-laptop", scope)
+            .unwrap();
+        let keys = key_summaries_from_store(&store);
+        let lines = render_key_list(&keys);
+        assert_eq!(
+            lines,
+            vec![
+                "laptop       [all]".to_string(),
+                "work-laptop  [accounts: acct-a, acct-b]".to_string(),
+            ]
+        );
+        let rendered = format!("{lines:?}");
         assert!(!rendered.contains(a.expose_secret()));
         assert!(!rendered.contains(b.expose_secret()));
         assert!(!rendered.contains("sgk_"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn key_list_reads_entries_and_falls_back_to_names() {
+        let body = json!({
+            "keys": ["laptop", "work-laptop"],
+            "entries": [
+                { "name": "laptop", "scope": {} },
+                { "name": "work-laptop", "scope": { "allowed_tags": ["work"] } },
+            ],
+        });
+        let keys = key_summaries_from_api(&body);
+        assert_eq!(keys[0], ("laptop".to_string(), ClientKeyScope::default()));
+        assert_eq!(keys[1].1.allowed_tags, vec!["work".to_string()]);
+        let old = key_summaries_from_api(&json!({ "keys": ["laptop"] }));
+        assert_eq!(old, vec![("laptop".to_string(), ClientKeyScope::default())]);
+    }
+
+    #[test]
+    fn scope_and_tag_flags_split_normalize_and_reject_blanks() {
+        let scope = parse_scope(
+            &["acct-a, acct-b".into(), "acct-a".into()],
+            &["Work,ci".into(), "work".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            scope.allowed_accounts,
+            vec![AccountId::new("acct-a"), AccountId::new("acct-b")]
+        );
+        assert_eq!(
+            scope.allowed_tags,
+            vec!["ci".to_string(), "work".to_string()]
+        );
+        assert!(parse_scope(&[], &[]).unwrap().is_unrestricted());
+        assert!(parse_scope(&[], &["work,".into()]).is_err());
+        assert!(parse_scope(&[" ".into()], &[]).is_err());
+        assert!(parse_tags(&["has space".into()], "--tag").is_err());
+        assert_eq!(
+            parse_tags(&["CI".into(), "work".into()], "--tag").unwrap(),
+            vec!["ci".to_string(), "work".to_string()]
+        );
     }
 
     #[test]
@@ -532,11 +737,13 @@ mod tests {
             email: None,
             capacity: Some(6.5),
             api_key_stdin: false,
+            tags: vec!["work".into()],
         };
         let c = local_account_config(&args, "Acct A").unwrap();
         assert_eq!(c.id.as_str(), "acct-a");
         assert!(!c.allow_overage);
         assert!((c.capacity_weight - 6.5).abs() < f64::EPSILON);
+        assert_eq!(c.tags, vec!["work".to_string()]);
         let bad = LoginArgs {
             capacity: Some(0.0),
             ..args

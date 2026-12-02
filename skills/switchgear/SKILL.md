@@ -113,6 +113,19 @@ switchgear service install --role edge
 switchgear doctor --json
 ```
 
+### Scoped keys (work vs. personal isolation)
+
+To keep a machine on a subset of accounts (e.g. a work laptop that must never use personal accounts), tag the accounts and mint the machine's key with a scope:
+
+```bash
+switchgear accounts tag work-a work        # replaces the account's tags; --clear removes them
+switchgear accounts tag work-b work
+ssh <primary-host> 'switchgear keys mint work-laptop --allow-tags work' | switchgear edge set-key --stdin
+switchgear route explain --model claude-opus-5-5 --client work-laptop --json
+```
+
+`--allow-accounts a,b` limits a key to specific account ids instead (both flags together allow either match). The hub enforces it: out-of-scope accounts are excluded as `not_in_key_scope` before Pin overrides and session affinity, and when every in-scope account is exhausted the request fails with `503` rather than falling back. `switchgear keys list` shows each key's scope (`[all]` when unrestricted). Re-minting a key changes its scope and rotates its value.
+
 ## Step 5: Wire Clients
 
 ### Claude Code
@@ -140,8 +153,9 @@ Always prefer `--json` when inspecting state programmatically:
 # Pool health, quota windows, active Primary/Standby role
 switchgear status --json
 
-# Explain exact routing scores for a model right now
+# Explain exact routing scores for a model right now (optionally as a scoped client key)
 switchgear route explain --model claude-opus-5-5 --json
+switchgear route explain --model claude-opus-5-5 --client work-laptop --json
 
 # Switch routing policy live without restarting (drain-expiring | paced-balance | fill-first)
 switchgear route policy drain-expiring

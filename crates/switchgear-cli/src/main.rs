@@ -107,6 +107,13 @@ enum Commands {
         #[command(flatten)]
         cfg: ConfigArg,
     },
+    /// Account settings (tags)
+    Accounts {
+        #[command(subcommand)]
+        action: AccountsAction,
+        #[command(flatten)]
+        cfg: ConfigArg,
+    },
     /// Client access keys
     Keys {
         #[command(subcommand)]
@@ -161,6 +168,10 @@ enum LoginProvider {
         /// Add an API-key account, key read from stdin
         #[arg(long)]
         api_key_stdin: bool,
+        /// Tag the account (repeatable or comma-separated, e.g. `--tag work`); scoped
+        /// client keys can be limited to tags. Re-login without --tag keeps existing tags.
+        #[arg(long = "tag")]
+        tags: Vec<String>,
         #[command(flatten)]
         cfg: ConfigArg,
     },
@@ -191,6 +202,9 @@ enum RouteAction {
         model: String,
         #[arg(long, default_value = "anthropic")]
         provider: String,
+        /// Explain as this client key would be routed (under its account scope)
+        #[arg(long)]
+        client: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -219,8 +233,16 @@ enum RouteAction {
 #[derive(Debug, Subcommand)]
 enum KeysAction {
     /// Mint (or rotate) a client key; prints only the key, for piping
-    Mint { name: String },
-    /// List client key names (never values)
+    Mint {
+        name: String,
+        /// Limit the key to these account ids (repeatable or comma-separated)
+        #[arg(long = "allow-accounts")]
+        allow_accounts: Vec<String>,
+        /// Limit the key to accounts with any of these tags (repeatable or comma-separated)
+        #[arg(long = "allow-tags")]
+        allow_tags: Vec<String>,
+    },
+    /// List client key names and scopes (never values)
     List {
         #[arg(long)]
         json: bool,
@@ -229,6 +251,18 @@ enum KeysAction {
     Revoke { name: String },
     /// Print the management key for the web console (pipe only, e.g. `| pbcopy`)
     Management,
+}
+
+#[derive(Debug, Subcommand)]
+enum AccountsAction {
+    /// Replace an account's tags (repeatable or comma-separated), or clear them
+    Tag {
+        id: String,
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        tags: Vec<String>,
+        #[arg(long)]
+        clear: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -347,10 +381,12 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                     email,
                     capacity,
                     api_key_stdin,
+                    tags,
                     cfg,
                 },
         } => {
             let path = config_path(cfg.config.as_deref())?;
+            let tags = ops::parse_tags(&tags, "--tag")?;
             ops::login_claude(
                 &path,
                 ops::LoginArgs {
@@ -359,6 +395,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                     email,
                     capacity,
                     api_key_stdin,
+                    tags,
                 },
             )
             .await?;
@@ -379,8 +416,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 RouteAction::Explain {
                     model,
                     provider,
+                    client,
                     json,
-                } => ops::route_explain(&path, &model, &provider, json).await?,
+                } => ops::route_explain(&path, &model, &provider, client.as_deref(), json).await?,
                 RouteAction::Policy { policy } => ops::route_policy(&path, policy.as_str()).await?,
                 RouteAction::Pin {
                     account_id,
@@ -396,10 +434,30 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Commands::Keys { action, cfg } => {
             let path = config_path(cfg.config.as_deref())?;
             match action {
-                KeysAction::Mint { name } => ops::keys_mint(&path, &name).await?,
+                KeysAction::Mint {
+                    name,
+                    allow_accounts,
+                    allow_tags,
+                } => {
+                    let scope = ops::parse_scope(&allow_accounts, &allow_tags)?;
+                    ops::keys_mint(&path, &name, scope).await?
+                }
                 KeysAction::List { json } => ops::keys_list(&path, json).await?,
                 KeysAction::Revoke { name } => ops::keys_revoke(&path, &name).await?,
                 KeysAction::Management => ops::keys_management(&path)?,
+            }
+        }
+        Commands::Accounts { action, cfg } => {
+            let path = config_path(cfg.config.as_deref())?;
+            match action {
+                AccountsAction::Tag { id, tags, clear } => {
+                    let tags = if clear {
+                        Vec::new()
+                    } else {
+                        ops::parse_tags(&tags, "tags")?
+                    };
+                    ops::accounts_tag(&path, &id, tags).await?
+                }
             }
         }
         Commands::Peer { action, cfg } => {
@@ -567,6 +625,122 @@ mod tests {
             Cli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
         }
         assert!(Cli::try_parse_from(["switchgear", "route", "policy", "random"]).is_err());
+        assert!(Cli::try_parse_from(["switchgear", "accounts", "tag", "acct-a"]).is_err());
+        assert!(
+            Cli::try_parse_from(["switchgear", "accounts", "tag", "acct-a", "work", "--clear"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_scoped_keys_tags_and_client_explain() {
+        let cli = Cli::try_parse_from([
+            "switchgear",
+            "keys",
+            "mint",
+            "work-laptop",
+            "--allow-accounts",
+            "acct-a,acct-b",
+            "--allow-tags",
+            "work",
+            "--allow-tags",
+            "ci",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Keys {
+                action:
+                    KeysAction::Mint {
+                        name,
+                        allow_accounts,
+                        allow_tags,
+                    },
+                ..
+            } => {
+                assert_eq!(name, "work-laptop");
+                let scope = ops::parse_scope(&allow_accounts, &allow_tags).unwrap();
+                assert_eq!(scope.summary(), "accounts: acct-a, acct-b; tags: ci, work");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["switchgear", "keys", "mint", "laptop"]).unwrap();
+        match cli.command {
+            Commands::Keys {
+                action:
+                    KeysAction::Mint {
+                        allow_accounts,
+                        allow_tags,
+                        ..
+                    },
+                ..
+            } => assert!(allow_accounts.is_empty() && allow_tags.is_empty()),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["switchgear", "accounts", "tag", "acct-a", "work", "ci"]).unwrap();
+        match cli.command {
+            Commands::Accounts {
+                action: AccountsAction::Tag { id, tags, clear },
+                ..
+            } => {
+                assert_eq!(id, "acct-a");
+                assert_eq!(tags, vec!["work".to_string(), "ci".to_string()]);
+                assert!(!clear);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let cli =
+            Cli::try_parse_from(["switchgear", "accounts", "tag", "acct-a", "--clear"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Accounts {
+                action: AccountsAction::Tag { clear: true, .. },
+                ..
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "switchgear",
+            "login",
+            "claude",
+            "--label",
+            "acct-a",
+            "--tag",
+            "work",
+            "--tag",
+            "ci",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Login {
+                provider: LoginProvider::Claude { tags, .. },
+            } => assert_eq!(tags, vec!["work".to_string(), "ci".to_string()]),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "switchgear",
+            "route",
+            "explain",
+            "--model",
+            "claude-opus-5-5",
+            "--client",
+            "work-laptop",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Route {
+                action: RouteAction::Explain { client, json, .. },
+                ..
+            } => {
+                assert_eq!(client.as_deref(), Some("work-laptop"));
+                assert!(json);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
         assert!(Cli::try_parse_from(["switchgear", "edge", "set-key"]).is_err());
     }
 }

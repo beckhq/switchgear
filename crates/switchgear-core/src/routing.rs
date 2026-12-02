@@ -1,4 +1,4 @@
-use crate::{AccountId, ProviderKind};
+use crate::{AccountConfig, AccountId, ProviderKind};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +43,100 @@ pub struct RoutingRequest {
     /// Accounts already attempted during this request (for pre-stream failover retries).
     #[serde(default)]
     pub exclude: Vec<AccountId>,
+    /// Accounts the calling client key may use. `None` (management key or an unrestricted
+    /// client key) means every account. A scoped request never falls back to an account
+    /// outside its scope: when every in-scope account is unavailable, routing fails.
+    #[serde(default)]
+    pub scope: Option<ClientKeyScope>,
+}
+
+/// Which accounts a client key may route to.
+///
+/// Empty on both lists means unrestricted. Otherwise an account is allowed when its id is
+/// listed in `allowed_accounts` or any of its tags is listed in `allowed_tags` (tags match
+/// case-insensitively). Everything else is out of scope.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientKeyScope {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_accounts: Vec<AccountId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tags: Vec<String>,
+}
+
+impl ClientKeyScope {
+    /// True when the key may use every account.
+    pub fn is_unrestricted(&self) -> bool {
+        self.allowed_accounts.is_empty() && self.allowed_tags.is_empty()
+    }
+
+    /// Whether `account` is inside this scope.
+    pub fn allows(&self, account: &AccountConfig) -> bool {
+        if self.is_unrestricted() {
+            return true;
+        }
+        if self.allowed_accounts.contains(&account.id) {
+            return true;
+        }
+        account.tags.iter().any(|tag| {
+            let tag = tag.trim();
+            self.allowed_tags
+                .iter()
+                .any(|allowed| allowed.trim().eq_ignore_ascii_case(tag))
+        })
+    }
+
+    /// Trims every entry, lowercases tags, drops blanks, then sorts and deduplicates.
+    /// Account ids keep their case (they are matched exactly).
+    pub fn normalized(self) -> Self {
+        let mut allowed_accounts: Vec<AccountId> = self
+            .allowed_accounts
+            .into_iter()
+            .map(|id| AccountId::new(id.as_str().trim()))
+            .filter(|id| !id.as_str().is_empty())
+            .collect();
+        allowed_accounts.sort();
+        allowed_accounts.dedup();
+        Self {
+            allowed_accounts,
+            allowed_tags: normalize_tags(self.allowed_tags),
+        }
+    }
+
+    /// One-line summary for CLI/UI listings, e.g. `accounts: acct-a; tags: work` or `all`.
+    pub fn summary(&self) -> String {
+        if self.is_unrestricted() {
+            return "all".to_string();
+        }
+        let mut parts = Vec::new();
+        if !self.allowed_accounts.is_empty() {
+            let ids: Vec<&str> = self
+                .allowed_accounts
+                .iter()
+                .map(AccountId::as_str)
+                .collect();
+            parts.push(format!("accounts: {}", ids.join(", ")));
+        }
+        if !self.allowed_tags.is_empty() {
+            parts.push(format!("tags: {}", self.allowed_tags.join(", ")));
+        }
+        parts.join("; ")
+    }
+}
+
+/// Canonical form of a tag list: trimmed, lowercase, without blanks, sorted, deduplicated.
+pub fn normalize_tags<I, S>(tags: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out: Vec<String> = tags
+        .into_iter()
+        .map(|t| t.as_ref().trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Why an account was filtered out before scoring.
@@ -58,6 +152,8 @@ pub enum ExclusionReason {
     WeeklyCapReached,
     ModelBucketCapReached,
     OverageGuardTripped,
+    /// The calling client key's scope does not include this account.
+    NotInKeyScope,
 }
 
 /// Detailed, inspectable scoring breakdown for a single account (`route explain`).
@@ -114,4 +210,87 @@ pub struct RoutingEvent {
     pub policy: RoutingPolicy,
     pub via_affinity: bool,
     pub reason: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(id: &str, tags: &[&str]) -> AccountConfig {
+        AccountConfig {
+            id: AccountId::new(id),
+            provider: ProviderKind::Anthropic,
+            label: id.to_string(),
+            email: None,
+            capacity_weight: 1.0,
+            priority: 100,
+            allow_overage: false,
+            enabled: true,
+            has_session_limit: None,
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn default_scope_is_unrestricted_and_allows_everything() {
+        let scope = ClientKeyScope::default();
+        assert!(scope.is_unrestricted());
+        assert!(scope.allows(&account("acct-a", &[])));
+        assert!(scope.allows(&account("personal", &["personal"])));
+        assert_eq!(scope.summary(), "all");
+    }
+
+    #[test]
+    fn scope_allows_listed_ids_or_matching_tags_only() {
+        let scope = ClientKeyScope {
+            allowed_accounts: vec![AccountId::new("acct-c")],
+            allowed_tags: vec!["Work".to_string()],
+        };
+        assert!(!scope.is_unrestricted());
+        assert!(scope.allows(&account("acct-a", &["work"])));
+        assert!(scope.allows(&account("acct-a", &[" WORK "])));
+        assert!(scope.allows(&account("acct-c", &[])));
+        assert!(!scope.allows(&account("acct-b", &[])));
+        assert!(!scope.allows(&account("acct-b", &["personal"])));
+        assert!(!scope.allows(&account("ACCT-C", &[])), "ids match exactly");
+    }
+
+    #[test]
+    fn normalized_trims_lowercases_sorts_and_dedups() {
+        let scope = ClientKeyScope {
+            allowed_accounts: vec![
+                AccountId::new(" acct-b "),
+                AccountId::new("acct-a"),
+                AccountId::new("acct-b"),
+                AccountId::new("  "),
+            ],
+            allowed_tags: vec!["Work".into(), " ci ".into(), "work".into(), "".into()],
+        }
+        .normalized();
+        assert_eq!(
+            scope.allowed_accounts,
+            vec![AccountId::new("acct-a"), AccountId::new("acct-b")]
+        );
+        assert_eq!(
+            scope.allowed_tags,
+            vec!["ci".to_string(), "work".to_string()]
+        );
+        assert_eq!(scope.summary(), "accounts: acct-a, acct-b; tags: ci, work");
+    }
+
+    #[test]
+    fn legacy_account_config_without_tags_deserializes() {
+        let raw = r#"
+            id = "acct-a"
+            provider = "anthropic"
+            label = "acct-a"
+        "#;
+        let cfg: AccountConfig = toml::from_str(raw).expect("parse legacy config");
+        assert!(cfg.tags.is_empty());
+        let out = toml::to_string(&cfg).expect("serialize");
+        assert!(
+            !out.contains("tags"),
+            "empty tags are not serialized: {out}"
+        );
+    }
 }

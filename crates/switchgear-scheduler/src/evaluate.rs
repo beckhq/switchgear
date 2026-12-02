@@ -55,8 +55,12 @@ pub fn bucket_matches(key: &str, model: &str) -> bool {
     matches!((model_family(key), model_family(model)), (Some(a), Some(b)) if a == b)
 }
 
-/// Pre-scoring filters, in order: provider, enabled, already tried, paused, cooldown,
-/// then the quota/overage guard.
+/// Pre-scoring filters, in order: provider, enabled, already tried, client-key scope,
+/// paused, cooldown, then the quota/overage guard.
+///
+/// An account outside the request's client-key scope is excluded here, before overrides
+/// and session affinity are considered, so neither a Pin nor a sticky session can route a
+/// scoped key to it.
 pub fn exclusion(
     account: &AccountRecord,
     req: &RoutingRequest,
@@ -72,6 +76,11 @@ pub fn exclusion(
     }
     if req.exclude.contains(&account.config.id) {
         return Some(ExclusionReason::AlreadyTried);
+    }
+    if let Some(scope) = &req.scope
+        && !scope.allows(&account.config)
+    {
+        return Some(ExclusionReason::NotInKeyScope);
     }
     if paused {
         return Some(ExclusionReason::PausedOverride);
@@ -260,5 +269,8 @@ pub fn exclusion_text(reason: &ExclusionReason) -> &'static str {
         ExclusionReason::WeeklyCapReached => "weekly cap reached",
         ExclusionReason::ModelBucketCapReached => "model bucket cap reached",
         ExclusionReason::OverageGuardTripped => "overage guard tripped (would bill paid overage)",
+        ExclusionReason::NotInKeyScope => {
+            "outside the client key's scope (not in its allowed accounts or tags)"
+        }
     }
 }

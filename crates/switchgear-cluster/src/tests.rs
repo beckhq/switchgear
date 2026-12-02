@@ -135,6 +135,7 @@ fn account(id: &str) -> AccountConfig {
         allow_overage: false,
         enabled: true,
         has_session_limit: None,
+        tags: Vec::new(),
     }
 }
 

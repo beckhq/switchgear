@@ -22,8 +22,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use switchgear_cluster::ClusterError;
 use switchgear_core::{
-    AccountConfig, AccountCredentials, AccountId, OverrideKind, ProviderKind, RoutingPolicy,
-    RoutingRequest, SecretString, TemporaryOverride,
+    AccountConfig, AccountCredentials, AccountId, ClientKeyScope, OverrideKind, ProviderKind,
+    RoutingPolicy, RoutingRequest, SecretString, TemporaryOverride, normalize_tags,
 };
 use switchgear_providers::anthropic_oauth::PkceChallenge;
 use switchgear_store::VaultCrypto;
@@ -37,6 +37,7 @@ pub(crate) fn router(state: Arc<HubState>) -> Router {
         .route("/api/v1/accounts", get(accounts).post(create_account))
         .route("/api/v1/accounts/{id}", delete(remove_account))
         .route("/api/v1/accounts/{id}/toggle", post(toggle_account))
+        .route("/api/v1/accounts/{id}/tags", post(set_account_tags))
         .route("/api/v1/route/explain", get(explain))
         .route("/api/v1/route/policy", put(set_policy))
         .route("/api/v1/route/override", post(set_override))
@@ -216,6 +217,67 @@ async fn toggle_account(
 }
 
 #[derive(Deserialize)]
+struct TagsBody {
+    tags: Vec<String>,
+}
+
+/// Longest tag accepted, and most tags on one account.
+const MAX_TAG_LEN: usize = 64;
+const MAX_TAGS: usize = 32;
+
+/// Normalizes and validates account tags (or scope tags): trimmed, lowercase, sorted,
+/// deduplicated, each made of letters, digits, `-`, `_` or `.`.
+pub(crate) fn validate_tags(raw: Vec<String>, what: &str) -> Result<Vec<String>, Box<Response>> {
+    if raw.iter().any(|t| t.trim().is_empty()) {
+        return Err(Box::new(bad_request(format!("{what} must not be empty"))));
+    }
+    let tags = normalize_tags(raw);
+    if tags.len() > MAX_TAGS {
+        return Err(Box::new(bad_request(format!(
+            "at most {MAX_TAGS} {what} are allowed"
+        ))));
+    }
+    if let Some(bad) = tags.iter().find(|t| {
+        t.len() > MAX_TAG_LEN
+            || !t
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+    }) {
+        return Err(Box::new(bad_request(format!(
+            "{what} may use only letters, digits, '-', '_' and '.' (got {bad:?})"
+        ))));
+    }
+    Ok(tags)
+}
+
+/// `POST /api/v1/accounts/{id}/tags`: replaces an account's tags (`[]` clears them).
+async fn set_account_tags(
+    State(state): State<Arc<HubState>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = require_active_writer(&state) {
+        return *r;
+    }
+    let body: TagsBody = match parse_json(&body) {
+        Ok(b) => b,
+        Err(r) => return *r,
+    };
+    let tags = match validate_tags(body.tags, "tags") {
+        Ok(t) => t,
+        Err(r) => return *r,
+    };
+    match state.store.set_account_tags(&AccountId::new(id), tags) {
+        Ok(record) => {
+            tracing::info!(account = %record.config.id, tags = ?record.config.tags, "account tags set");
+            state.push_snapshot_soon();
+            Json(record).into_response()
+        }
+        Err(e) => store_error(e),
+    }
+}
+
+#[derive(Deserialize)]
 struct CreateAccountBody {
     #[serde(default)]
     id: Option<String>,
@@ -228,6 +290,8 @@ struct CreateAccountBody {
     capacity: Option<f64>,
     #[serde(default)]
     priority: Option<i32>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
     api_key: String,
 }
 
@@ -259,7 +323,11 @@ async fn create_account(State(state): State<Arc<HubState>>, body: Bytes) -> Resp
         Ok(c) => c,
         Err(r) => return *r,
     };
-    save_account(&state, config, AccountCredentials::ApiKey(api_key))
+    let tags = match body.tags.map(|t| validate_tags(t, "tags")).transpose() {
+        Ok(t) => t,
+        Err(r) => return *r,
+    };
+    save_account(&state, config, tags, AccountCredentials::ApiKey(api_key))
 }
 
 pub(crate) fn account_config(
@@ -304,6 +372,7 @@ pub(crate) fn account_config(
         allow_overage: false,
         enabled: true,
         has_session_limit: None,
+        tags: Vec::new(),
     })
 }
 
@@ -320,22 +389,28 @@ pub(crate) fn slug(label: &str) -> String {
     out.trim_end_matches('-').to_string()
 }
 
+/// `tags: None` keeps an existing account's tags (a plain re-login); `Some` replaces them.
 fn save_account(
     state: &Arc<HubState>,
     config: AccountConfig,
+    tags: Option<Vec<String>>,
     credentials: AccountCredentials,
 ) -> Response {
     let id = config.id.clone();
     // Keep an existing account's routing flags (enabled, overage, priority) on re-login.
-    let config = match state.store.get_account(&id) {
+    let mut config = match state.store.get_account(&id) {
         Some(existing) => AccountConfig {
             enabled: existing.config.enabled,
             allow_overage: existing.config.allow_overage,
             has_session_limit: existing.config.has_session_limit,
+            tags: existing.config.tags,
             ..config
         },
         None => config,
     };
+    if let Some(tags) = tags {
+        config.tags = tags;
+    }
     if let Err(e) = state.store.upsert_account(config) {
         return store_error(e);
     }
@@ -360,6 +435,9 @@ struct ExplainQuery {
     provider: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    /// Explain as this client key would be routed (under its scope).
+    #[serde(default)]
+    client: Option<String>,
 }
 
 pub(crate) fn parse_provider(raw: Option<&str>) -> Result<ProviderKind, Box<Response>> {
@@ -384,12 +462,20 @@ async fn explain(State(state): State<Arc<HubState>>, Query(q): Query<ExplainQuer
     let Some(model) = q.model.filter(|m| !m.trim().is_empty()) else {
         return bad_request("model is required");
     };
+    let scope = match q.client.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        None => None,
+        Some(client) => match state.store.client_key_scope(client) {
+            Some(scope) => (!scope.is_unrestricted()).then_some(scope),
+            None => return not_found(format!("client key {client:?} not found")),
+        },
+    };
     let accounts = state.store.list_accounts();
     let req = RoutingRequest {
         provider,
         model,
         session_key: None,
         exclude: Vec::new(),
+        scope,
     };
     Json(state.scheduler().explain(&accounts, &req, Utc::now())).into_response()
 }
@@ -529,13 +615,25 @@ async fn ensure_psk(State(state): State<Arc<HubState>>) -> Response {
 
 // ----- client keys ------------------------------------------------------------------
 
+/// `GET /api/v1/keys`: names (`keys`, kept for older clients) and each key's scope
+/// (`entries`). Never values.
 async fn list_keys(State(state): State<Arc<HubState>>) -> Json<Value> {
-    Json(json!({ "keys": state.client_key_names() }))
+    let summaries = state.store.client_key_summaries();
+    let names: Vec<&str> = summaries.iter().map(|(name, _)| name.as_str()).collect();
+    let entries: Vec<Value> = summaries
+        .iter()
+        .map(|(name, scope)| json!({ "name": name, "scope": scope }))
+        .collect();
+    Json(json!({ "keys": names, "entries": entries }))
 }
 
 #[derive(Deserialize)]
 struct MintBody {
     name: String,
+    #[serde(default)]
+    allowed_accounts: Vec<String>,
+    #[serde(default)]
+    allowed_tags: Vec<String>,
 }
 
 /// `POST /api/v1/keys`: mints (or rotates) a client key. The only response that ever
@@ -552,13 +650,29 @@ async fn mint_key(State(state): State<Arc<HubState>>, body: Bytes) -> Response {
     if name.is_empty() || name.len() > 64 || name.chars().any(char::is_whitespace) {
         return bad_request("key name must be 1-64 characters without whitespace");
     }
-    match state.store.mint_client_key(name) {
+    if body.allowed_accounts.iter().any(|a| a.trim().is_empty()) {
+        return bad_request("allowed_accounts must not contain empty entries");
+    }
+    let allowed_tags = match validate_tags(body.allowed_tags, "allowed_tags") {
+        Ok(t) => t,
+        Err(r) => return *r,
+    };
+    let scope = ClientKeyScope {
+        allowed_accounts: body
+            .allowed_accounts
+            .iter()
+            .map(|a| AccountId::new(a.trim()))
+            .collect(),
+        allowed_tags,
+    }
+    .normalized();
+    match state.store.mint_client_key_with_scope(name, scope.clone()) {
         Ok(key) => {
             state.push_snapshot_soon();
-            tracing::info!(name, "client key minted");
+            tracing::info!(name, scope = %scope.summary(), "client key minted");
             (
                 StatusCode::CREATED,
-                Json(json!({ "name": name, "key": key.expose_secret() })),
+                Json(json!({ "name": name, "key": key.expose_secret(), "scope": scope })),
             )
                 .into_response()
         }
@@ -635,6 +749,8 @@ struct LoginFinishBody {
     capacity: Option<f64>,
     #[serde(default)]
     priority: Option<i32>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
 }
 
 /// `POST /api/v1/login/claude/finish`: exchanges the pasted code inside the daemon, so
@@ -655,6 +771,10 @@ async fn login_finish(State(state): State<Arc<HubState>>, body: Bytes) -> Respon
         .remove(&body.login_id);
     let Some(pending) = pending else {
         return not_found("login not found or expired; start again");
+    };
+    let tags = match body.tags.map(|t| validate_tags(t, "tags")).transpose() {
+        Ok(t) => t,
+        Err(r) => return *r,
     };
     let config = match account_config(
         body.id.as_deref(),
@@ -679,7 +799,7 @@ async fn login_finish(State(state): State<Arc<HubState>>, body: Bytes) -> Respon
     {
         Ok(tokens) => {
             let account_id = config.id.clone();
-            let resp = save_account(&state, config, AccountCredentials::OAuth(tokens));
+            let resp = save_account(&state, config, tags, AccountCredentials::OAuth(tokens));
             if resp.status().is_success() {
                 let state = state.clone();
                 tokio::spawn(async move {
@@ -719,5 +839,18 @@ mod tests {
         );
         assert_eq!(parse_provider(Some("grok")).unwrap(), ProviderKind::Xai);
         assert!(parse_provider(Some("nope")).is_err());
+    }
+
+    #[test]
+    fn tags_are_normalized_and_validated() {
+        assert_eq!(
+            validate_tags(vec![" Work ".into(), "ci".into(), "work".into()], "tags").unwrap(),
+            vec!["ci".to_string(), "work".to_string()]
+        );
+        assert!(validate_tags(vec![], "tags").unwrap().is_empty());
+        assert!(validate_tags(vec!["  ".into()], "tags").is_err());
+        assert!(validate_tags(vec!["has space".into()], "tags").is_err());
+        assert!(validate_tags(vec!["a,b".into()], "tags").is_err());
+        assert!(validate_tags(vec!["x".repeat(65)], "tags").is_err());
     }
 }
