@@ -1,6 +1,9 @@
 //! Lookup table from [`ProviderKind`] to its adapter.
 
-use crate::{AnthropicProvider, GeminiProvider, OpenAiProvider, XaiProvider};
+use crate::{
+    AnthropicProvider, GeminiProvider, OpenAiCompatProvider, OpenAiProvider, OpenRouterProvider,
+    TypesafeProvider, VercelProvider, XaiProvider,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -18,13 +21,17 @@ impl ProviderRegistry {
         Self::default()
     }
 
-    /// Anthropic (v0.1) with default config, plus the v0.2 stubs for OpenAI, Gemini and xAI.
+    /// Registers all 8 built-in providers with default configuration.
     pub fn default_registry() -> Self {
         let mut registry = Self::new();
         registry.register(Arc::new(AnthropicProvider::default()));
-        registry.register(Arc::new(OpenAiProvider));
-        registry.register(Arc::new(GeminiProvider));
-        registry.register(Arc::new(XaiProvider));
+        registry.register(Arc::new(OpenAiProvider::default()));
+        registry.register(Arc::new(GeminiProvider::default()));
+        registry.register(Arc::new(XaiProvider::default()));
+        registry.register(Arc::new(OpenRouterProvider::default()));
+        registry.register(Arc::new(VercelProvider::default()));
+        registry.register(Arc::new(TypesafeProvider::default()));
+        registry.register(Arc::new(OpenAiCompatProvider::default()));
         registry
     }
 
@@ -32,9 +39,15 @@ impl ProviderRegistry {
     pub fn from_config(cfg: &ProvidersConfig) -> Result<Self, ProviderError> {
         let mut registry = Self::new();
         registry.register(Arc::new(AnthropicProvider::from_config(&cfg.anthropic)?));
-        registry.register(Arc::new(OpenAiProvider));
-        registry.register(Arc::new(GeminiProvider));
-        registry.register(Arc::new(XaiProvider));
+        registry.register(Arc::new(OpenAiProvider::from_config(&cfg.openai)?));
+        registry.register(Arc::new(GeminiProvider::from_config(&cfg.gemini)?));
+        registry.register(Arc::new(XaiProvider::from_config(&cfg.xai)?));
+        registry.register(Arc::new(OpenRouterProvider::from_config(&cfg.openrouter)?));
+        registry.register(Arc::new(VercelProvider::from_config(&cfg.vercel)?));
+        registry.register(Arc::new(TypesafeProvider::from_config(&cfg.typesafe)?));
+        registry.register(Arc::new(OpenAiCompatProvider::from_config(
+            &cfg.openai_compat,
+        )?));
         Ok(registry)
     }
 
@@ -97,25 +110,76 @@ pub fn default_registry() -> ProviderRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SCHEDULED_FOR_V02;
-    use switchgear_core::{AccountCredentials, ProxyRequest, SecretString};
+    use switchgear_core::{AccountCredentials, SecretString, UpstreamProviderConfig};
 
     #[test]
-    fn default_registry_has_all_four_providers() {
+    fn default_registry_has_all_eight_providers() {
         let registry = default_registry();
+        assert_eq!(registry.len(), 8);
         assert_eq!(
             registry.kinds().collect::<Vec<_>>(),
             vec![
                 ProviderKind::Anthropic,
                 ProviderKind::OpenAi,
                 ProviderKind::Gemini,
-                ProviderKind::Xai
+                ProviderKind::Xai,
+                ProviderKind::OpenRouter,
+                ProviderKind::Vercel,
+                ProviderKind::Typesafe,
+                ProviderKind::OpenAiCompat,
             ]
         );
         for kind in registry.kinds() {
             assert_eq!(registry.require(kind).unwrap().kind(), kind);
         }
         assert!(format!("{registry:?}").contains("Anthropic"));
+        assert!(format!("{registry:?}").contains("Typesafe"));
+    }
+
+    #[test]
+    fn from_config_registers_all_eight_providers_with_custom_base_urls() {
+        let cfg = ProvidersConfig {
+            openai: UpstreamProviderConfig {
+                base_url: Some("https://openai.example.test".into()),
+            },
+            openrouter: UpstreamProviderConfig {
+                base_url: Some("https://openrouter.example.test/api/v1".into()),
+            },
+            typesafe: UpstreamProviderConfig {
+                base_url: Some("https://jev.example.test".into()),
+            },
+            openai_compat: UpstreamProviderConfig {
+                base_url: Some("http://127.0.0.1:8000/v1".into()),
+            },
+            ..Default::default()
+        };
+
+        let registry = ProviderRegistry::from_config(&cfg).unwrap();
+        assert_eq!(registry.len(), 8);
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::OpenAi,
+            ProviderKind::Gemini,
+            ProviderKind::Xai,
+            ProviderKind::OpenRouter,
+            ProviderKind::Vercel,
+            ProviderKind::Typesafe,
+            ProviderKind::OpenAiCompat,
+        ] {
+            assert!(registry.contains(kind));
+        }
+
+        // Invalid base URL scheme is rejected cleanly.
+        let bad = ProvidersConfig {
+            openai: UpstreamProviderConfig {
+                base_url: Some("ftp://invalid.example.test".into()),
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            ProviderRegistry::from_config(&bad),
+            Err(ProviderError::Unsupported(_))
+        ));
     }
 
     #[test]
@@ -124,47 +188,28 @@ mod tests {
         assert!(registry.is_empty());
         let err = registry.require(ProviderKind::Anthropic).err().unwrap();
         assert!(matches!(err, ProviderError::Unsupported(_)));
-        let registry = registry.with(Arc::new(XaiProvider));
+        let registry = registry.with(Arc::new(XaiProvider::default()));
         assert_eq!(registry.len(), 1);
         assert!(registry.contains(ProviderKind::Xai));
     }
 
     #[tokio::test]
-    async fn v02_stubs_refuse_cleanly() {
+    async fn api_key_providers_report_unsupported_for_poll_quota() {
         let registry = default_registry();
         let creds = AccountCredentials::ApiKey(SecretString::new("test-key"));
         for kind in [
             ProviderKind::OpenAi,
             ProviderKind::Gemini,
             ProviderKind::Xai,
+            ProviderKind::OpenRouter,
+            ProviderKind::Vercel,
+            ProviderKind::Typesafe,
+            ProviderKind::OpenAiCompat,
         ] {
-            let adapter = registry.get(kind).unwrap();
-            assert!(
-                adapter
-                    .parse_quota_headers(&http::HeaderMap::new(), None)
-                    .is_none()
-            );
-            let req = ProxyRequest {
-                method: http::Method::POST,
-                path_and_query: "/v1/chat/completions".into(),
-                headers: http::HeaderMap::new(),
-                body: bytes::Bytes::new(),
-                model: None,
-                base_url: None,
-            };
-            let errors = [
-                adapter.proxy_request(&creds, req).await.err().unwrap(),
-                adapter.poll_quota(&creds).await.err().unwrap(),
-                adapter.list_models(&creds).await.err().unwrap(),
-            ];
-            for err in errors {
-                match err {
-                    ProviderError::Unsupported(msg) => assert_eq!(msg, SCHEDULED_FOR_V02),
-                    other => panic!("unexpected error {other:?}"),
-                }
-                // Not a failover condition: retrying another account of the same kind can't help.
-            }
-            assert!(!crate::scheduled_for_v02().is_retryable_failover());
+            let adapter = registry.require(kind).unwrap();
+            let err = adapter.poll_quota(&creds).await.err().unwrap();
+            assert!(matches!(err, ProviderError::Unsupported(_)));
+            assert!(!err.is_retryable_failover());
         }
     }
 }

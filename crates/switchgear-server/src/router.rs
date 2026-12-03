@@ -4,7 +4,7 @@ use crate::compat_source::HubCompatSource;
 use crate::state::HubState;
 use crate::{MAX_PROXY_BODY_BYTES, api, assets, proxy};
 use axum::extract::{DefaultBodyLimit, State};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use std::future::Future;
@@ -15,7 +15,11 @@ use tokio::net::TcpListener;
 pub fn build_hub_router(state: Arc<HubState>) -> Router {
     let mut proxy_routes = Router::new()
         .route("/v1/messages", post(proxy::proxy))
-        .route("/v1/messages/count_tokens", post(proxy::proxy));
+        .route("/v1/messages/count_tokens", post(proxy::proxy))
+        .route("/v1/responses", post(proxy::proxy_openai_wire))
+        .route("/v1/chat/completions", post(proxy::proxy_openai_wire))
+        .route("/v1beta/{*rest}", any(proxy::proxy_gemini))
+        .route("/v1/typesafe/{*rest}", any(proxy::proxy_typesafe));
     // The compat shim owns `GET /v1/models` when enabled; never register it twice.
     if !state.config.compat.cliproxy {
         proxy_routes = proxy_routes.route("/v1/models", get(proxy::list_models));

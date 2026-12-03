@@ -1,4 +1,6 @@
-//! Native pass-through provider adapters (Anthropic v0.1; OpenAI/Codex, Gemini, xAI/Grok v0.2).
+//! Native pass-through provider adapters (Anthropic, OpenAI/Codex, Gemini, xAI/Grok,
+//! OpenRouter, Vercel AI Gateway, TypeSafe Jev, OpenAI-compatible gateways) and the
+//! Section-6-compliant Antigravity read-only CLI usage sensor.
 //!
 //! Each adapter forwards the provider's own wire protocol unchanged: there is no
 //! cross-protocol translation layer. The adapters only add account auth, classify
@@ -7,11 +9,16 @@
 
 pub mod anthropic;
 pub mod anthropic_oauth;
+pub mod antigravity_sensor;
 pub mod gemini;
 mod http_util;
 pub mod openai;
+pub mod openai_compat;
+pub mod openrouter;
 pub mod registry;
 pub mod sse;
+pub mod typesafe;
+pub mod vercel;
 pub mod xai;
 
 pub use anthropic::{
@@ -22,70 +29,22 @@ pub use anthropic_oauth::{
     PkceChallenge, build_authorize_url, exchange_authorization_code, refresh_oauth_tokens,
     split_pasted_code,
 };
-pub use gemini::GeminiProvider;
-pub use openai::OpenAiProvider;
+pub use antigravity_sensor::{
+    ANTIGRAVITY_SENSOR_ID, parse_antigravity_usage_output, poll_antigravity_sensor,
+};
+pub use gemini::{GEMINI_DEFAULT_BASE_URL, GEMINI_FALLBACK_MODELS, GeminiConfig, GeminiProvider};
+pub use openai::{OPENAI_DEFAULT_BASE_URL, OPENAI_FALLBACK_MODELS, OpenAiProvider};
+pub use openai_compat::{
+    OPENAI_COMPAT_DEFAULT_BASE_URL, OpenAiCompatConfig, OpenAiCompatProvider,
+    parse_openai_quota_headers, parse_openai_quota_headers_at,
+};
+pub use openrouter::{OPENROUTER_DEFAULT_BASE_URL, OPENROUTER_FALLBACK_MODELS, OpenRouterProvider};
 pub use registry::{ProviderRegistry, default_registry};
 pub use sse::{SseUsageTap, TappedBody, UsageHandle, tap_usage, usage_from_message_json};
 pub use switchgear_core::{ProviderAdapter, ProviderError, ProviderKind};
-pub use xai::XaiProvider;
-
-/// Message carried by [`ProviderError::Unsupported`] from every v0.2 stub adapter.
-pub const SCHEDULED_FOR_V02: &str = "provider adapter scheduled for v0.2";
-
-/// Implements [`ProviderAdapter`] for a unit struct whose provider lands in v0.2:
-/// it reports its kind, observes no quota, and refuses every operation cleanly.
-macro_rules! v02_stub_adapter {
-    ($ty:ident, $kind:expr) => {
-        #[async_trait::async_trait]
-        impl switchgear_core::ProviderAdapter for $ty {
-            fn kind(&self) -> switchgear_core::ProviderKind {
-                $kind
-            }
-
-            fn parse_quota_headers(
-                &self,
-                _headers: &http::HeaderMap,
-                _model: Option<&str>,
-            ) -> Option<switchgear_core::QuotaSnapshot> {
-                None
-            }
-
-            async fn refresh_oauth(
-                &self,
-                _current: &switchgear_core::OAuthTokens,
-            ) -> Result<switchgear_core::OAuthTokens, switchgear_core::ProviderError> {
-                Err(crate::scheduled_for_v02())
-            }
-
-            async fn poll_quota(
-                &self,
-                _creds: &switchgear_core::AccountCredentials,
-            ) -> Result<switchgear_core::QuotaSnapshot, switchgear_core::ProviderError> {
-                Err(crate::scheduled_for_v02())
-            }
-
-            async fn proxy_request(
-                &self,
-                _creds: &switchgear_core::AccountCredentials,
-                _req: switchgear_core::ProxyRequest,
-            ) -> Result<switchgear_core::ProxyResponse, switchgear_core::ProviderError> {
-                Err(crate::scheduled_for_v02())
-            }
-
-            async fn list_models(
-                &self,
-                _creds: &switchgear_core::AccountCredentials,
-            ) -> Result<Vec<switchgear_core::ModelInfo>, switchgear_core::ProviderError> {
-                Err(crate::scheduled_for_v02())
-            }
-        }
-    };
-}
-pub(crate) use v02_stub_adapter;
-
-pub(crate) fn scheduled_for_v02() -> ProviderError {
-    ProviderError::Unsupported(SCHEDULED_FOR_V02.to_string())
-}
+pub use typesafe::{TYPESAFE_DEFAULT_BASE_URL, TYPESAFE_FALLBACK_MODELS, TypesafeProvider};
+pub use vercel::{VERCEL_DEFAULT_BASE_URL, VERCEL_FALLBACK_MODELS, VercelProvider};
+pub use xai::{XAI_DEFAULT_BASE_URL, XAI_FALLBACK_MODELS, XaiProvider};
 
 #[cfg(test)]
 mod anthropic_tests;

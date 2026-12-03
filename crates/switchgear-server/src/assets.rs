@@ -11,7 +11,14 @@ use rust_embed::RustEmbed;
 struct WebAssets;
 
 /// Path prefixes owned by APIs; the console never answers them.
-const RESERVED_PREFIXES: [&str; 5] = ["/api/", "/v0/", "/v1/", "/internal/", "/healthz"];
+const RESERVED_PREFIXES: [&str; 6] = [
+    "/api/",
+    "/v0/",
+    "/v1/",
+    "/v1beta/",
+    "/internal/",
+    "/healthz",
+];
 
 pub(crate) async fn fallback(method: Method, uri: Uri) -> Response {
     let path = uri.path();

@@ -59,6 +59,8 @@ pub(crate) fn router(state: Arc<HubState>) -> Router {
         .route("/api/v1/events", get(events))
         .route("/api/v1/telemetry", get(telemetry))
         .route("/api/v1/forecast", get(forecast))
+        .route("/api/v1/sensors", get(sensors))
+        .route("/api/v1/sensors/refresh", post(refresh_sensors))
         .route("/api/v1/stream", get(stream))
         .route("/api/v1/cluster/peers", get(peers))
         .route("/api/v1/cluster/failback", post(failback))
@@ -310,11 +312,66 @@ struct CreateAccountBody {
     priority: Option<i32>,
     #[serde(default)]
     tags: Option<Vec<String>>,
+    #[serde(default)]
+    base_url: Option<String>,
     api_key: String,
 }
 
 fn default_provider() -> ProviderKind {
     ProviderKind::Anthropic
+}
+
+/// Validates and normalizes an optional per-account upstream base URL.
+pub(crate) fn validate_base_url(raw: Option<String>) -> Result<Option<String>, Box<Response>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(Box::new(bad_request(
+            "base_url must not contain whitespace or control characters",
+        )));
+    }
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err(Box::new(bad_request(
+            "base_url must start with http:// or https://",
+        )));
+    }
+    if trimmed.contains('#') {
+        return Err(Box::new(bad_request(
+            "base_url must not contain a fragment",
+        )));
+    }
+    let uri: http::Uri = trimmed
+        .parse()
+        .map_err(|e| Box::new(bad_request(format!("invalid base_url: {e}"))))?;
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return Err(Box::new(bad_request(
+            "base_url must use http:// or https://",
+        )));
+    }
+    let Some(authority) = uri.authority() else {
+        return Err(Box::new(bad_request("base_url must include a host")));
+    };
+    if authority.host().is_empty() {
+        return Err(Box::new(bad_request("base_url must include a host")));
+    }
+    if authority.as_str().contains('@') {
+        return Err(Box::new(bad_request("base_url must not embed credentials")));
+    }
+    if uri.query().is_some() {
+        return Err(Box::new(bad_request(
+            "base_url must not contain query parameters",
+        )));
+    }
+    let normalized = trimmed.trim_end_matches('/').to_string();
+    if normalized == "http:" || normalized == "https:" {
+        return Err(Box::new(bad_request("base_url must include a host")));
+    }
+    Ok(Some(normalized))
 }
 
 /// `POST /api/v1/accounts`: adds an API-key account. The key is stored only in the vault.
@@ -330,7 +387,11 @@ async fn create_account(State(state): State<Arc<HubState>>, body: Bytes) -> Resp
     if api_key.is_empty() {
         return bad_request("api_key must not be empty");
     }
-    let config = match account_config(
+    let base_url = match validate_base_url(body.base_url) {
+        Ok(u) => u,
+        Err(r) => return *r,
+    };
+    let mut config = match account_config(
         body.id.as_deref(),
         body.provider,
         &body.label,
@@ -341,6 +402,7 @@ async fn create_account(State(state): State<Arc<HubState>>, body: Bytes) -> Resp
         Ok(c) => c,
         Err(r) => return *r,
     };
+    config.base_url = base_url;
     let tags = match body.tags.map(|t| validate_tags(t, "tags")).transpose() {
         Ok(t) => t,
         Err(r) => return *r,
@@ -366,6 +428,8 @@ struct CreateApiKeyAccountBody {
     allow_overage: Option<bool>,
     #[serde(default)]
     tags: Option<Vec<String>>,
+    #[serde(default)]
+    base_url: Option<String>,
 }
 
 /// `POST /api/v1/accounts/api-key`: first-class official API-key onboarding.
@@ -386,6 +450,10 @@ async fn create_api_key_account(State(state): State<Arc<HubState>>, body: Bytes)
     if api_key.is_empty() {
         return bad_request("api_key must not be empty");
     }
+    let base_url = match validate_base_url(body.base_url) {
+        Ok(u) => u,
+        Err(r) => return *r,
+    };
     let mut config = match account_config(
         body.id.as_deref(),
         provider,
@@ -405,6 +473,7 @@ async fn create_api_key_account(State(state): State<Arc<HubState>>, body: Bytes)
         Err(r) => return *r,
     };
     config.tags = tags;
+    config.base_url = base_url;
 
     let id = config.id.clone();
     if state.store.get_account(&id).is_some() {
@@ -548,8 +617,12 @@ pub(crate) fn parse_provider(raw: Option<&str>) -> Result<ProviderKind, Box<Resp
         Some(raw) => match raw.to_ascii_lowercase().as_str() {
             "anthropic" | "claude" => Ok(ProviderKind::Anthropic),
             "openai" | "codex" => Ok(ProviderKind::OpenAi),
-            "gemini" => Ok(ProviderKind::Gemini),
+            "gemini" | "google" => Ok(ProviderKind::Gemini),
             "xai" | "grok" => Ok(ProviderKind::Xai),
+            "openrouter" => Ok(ProviderKind::OpenRouter),
+            "vercel" => Ok(ProviderKind::Vercel),
+            "typesafe" | "jev" => Ok(ProviderKind::Typesafe),
+            "openai-compat" | "openai_compat" | "custom" => Ok(ProviderKind::OpenAiCompat),
             _ => Err(Box::new(bad_request(format!("unknown provider {raw:?}")))),
         },
     }
@@ -682,6 +755,25 @@ async fn forecast(State(state): State<Arc<HubState>>, Query(q): Query<ForecastQu
         Utc::now(),
     ))
     .into_response()
+}
+
+/// `GET /api/v1/sensors`: cached read-only external CLI quota sensor snapshots.
+async fn sensors(State(state): State<Arc<HubState>>) -> Json<Value> {
+    let readings = state
+        .sensors
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    Json(json!({ "sensors": readings }))
+}
+
+/// `POST /api/v1/sensors/refresh`: polls configured read-only external CLI sensors immediately.
+async fn refresh_sensors(State(state): State<Arc<HubState>>) -> Response {
+    if let Err(r) = require_active_writer(&state) {
+        return *r;
+    }
+    let readings = crate::state::refresh_sensors(&state).await;
+    Json(json!({ "sensors": readings })).into_response()
 }
 
 async fn stream(
@@ -1506,11 +1598,82 @@ mod tests {
     fn provider_aliases() {
         assert_eq!(parse_provider(None).unwrap(), ProviderKind::Anthropic);
         assert_eq!(
+            parse_provider(Some("anthropic")).unwrap(),
+            ProviderKind::Anthropic
+        );
+        assert_eq!(
             parse_provider(Some("claude")).unwrap(),
             ProviderKind::Anthropic
         );
+        assert_eq!(
+            parse_provider(Some("openai")).unwrap(),
+            ProviderKind::OpenAi
+        );
+        assert_eq!(parse_provider(Some("codex")).unwrap(), ProviderKind::OpenAi);
+        assert_eq!(
+            parse_provider(Some("gemini")).unwrap(),
+            ProviderKind::Gemini
+        );
+        assert_eq!(
+            parse_provider(Some("google")).unwrap(),
+            ProviderKind::Gemini
+        );
+        assert_eq!(parse_provider(Some("xai")).unwrap(), ProviderKind::Xai);
         assert_eq!(parse_provider(Some("grok")).unwrap(), ProviderKind::Xai);
+        assert_eq!(
+            parse_provider(Some("openrouter")).unwrap(),
+            ProviderKind::OpenRouter
+        );
+        assert_eq!(
+            parse_provider(Some("vercel")).unwrap(),
+            ProviderKind::Vercel
+        );
+        assert_eq!(
+            parse_provider(Some("typesafe")).unwrap(),
+            ProviderKind::Typesafe
+        );
+        assert_eq!(parse_provider(Some("jev")).unwrap(), ProviderKind::Typesafe);
+        assert_eq!(
+            parse_provider(Some("openai-compat")).unwrap(),
+            ProviderKind::OpenAiCompat
+        );
+        assert_eq!(
+            parse_provider(Some("openai_compat")).unwrap(),
+            ProviderKind::OpenAiCompat
+        );
+        assert_eq!(
+            parse_provider(Some("custom")).unwrap(),
+            ProviderKind::OpenAiCompat
+        );
         assert!(parse_provider(Some("nope")).is_err());
+    }
+
+    #[test]
+    fn base_url_validation_normalizes_and_rejects_bad_urls() {
+        assert_eq!(validate_base_url(None).unwrap(), None);
+        assert_eq!(validate_base_url(Some("   ".into())).unwrap(), None);
+        assert_eq!(
+            validate_base_url(Some(" https://api.example.test/v1/ ".into())).unwrap(),
+            Some("https://api.example.test/v1".into())
+        );
+        assert_eq!(
+            validate_base_url(Some("http://127.0.0.1:11434///".into())).unwrap(),
+            Some("http://127.0.0.1:11434".into())
+        );
+        for bad in [
+            "ftp://example.test",
+            "not-a-url",
+            "https://",
+            "https://user:pass@example.test",
+            "https://example.test/v1?key=1",
+            "https://example.test/v1#frag",
+            "https://bad host.test",
+        ] {
+            assert!(
+                validate_base_url(Some(bad.into())).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
     }
 
     #[test]

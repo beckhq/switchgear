@@ -151,7 +151,7 @@ pub fn spawn_hub_background_tasks(state: Arc<HubState>) -> BackgroundTasks {
             housekeeping.prune_logins(now);
         }
     }));
-    let poller = state;
+    let poller = state.clone();
     handles.push(tokio::spawn(async move {
         tokio::time::sleep(INITIAL_QUOTA_POLL_DELAY).await;
         let mut ticker = tokio::time::interval(QUOTA_POLL_INTERVAL);
@@ -161,6 +161,33 @@ pub fn spawn_hub_background_tasks(state: Arc<HubState>) -> BackgroundTasks {
             poll_all_account_quotas(&poller).await;
         }
     }));
+    if state.config.sensors.antigravity.enabled {
+        let sensor_state = state;
+        let interval = Duration::from_secs(
+            sensor_state
+                .config
+                .sensors
+                .antigravity
+                .interval_secs
+                .max(30),
+        );
+        handles.push(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let readings = crate::state::refresh_sensors(&sensor_state).await;
+                for r in &readings {
+                    tracing::debug!(
+                        sensor = %r.id,
+                        status = ?r.status,
+                        buckets = r.buckets.len(),
+                        "external CLI sensor refreshed"
+                    );
+                }
+            }
+        }));
+    }
     BackgroundTasks { handles }
 }
 

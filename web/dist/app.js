@@ -3,7 +3,7 @@
 // Native API (all under /api/v1, management key as `Authorization: Bearer …`):
 //   GET    status                     { role, node_id?, policy?, generation?, seq?, overrides?, overage_guard_pct?, passthrough? }
 //   GET    accounts                   AccountRecord[] | { accounts: AccountRecord[] }  (+ optional `override`)
-//   POST   accounts/api-key           { provider?, label, api_key, capacity_weight?, allow_overage?, tags? }
+//   POST   accounts/api-key           { provider?, label, api_key, capacity_weight?, allow_overage?, tags?, base_url? }
 //   POST   accounts/:id/toggle        { enabled }
 //   POST   accounts/:id/tags          { tags }   (AccountRecord.config.tags, shown as pills)
 //   GET    route/explain?provider=&model=[&client=<key name>]   RouteExplanation
@@ -17,6 +17,8 @@
 //   POST   cluster/drill              {}
 //   GET    telemetry                  TelemetrySnapshot
 //   GET    forecast                   PoolForecast
+//   GET    sensors                    { sensors: ExternalSensorReading[] }
+//   POST   sensors/refresh            { sensors: ExternalSensorReading[] }
 //   GET    keys                       { keys: string[], entries: { name, scope }[] }
 //   GET    stream                     SSE LiveFlowEvent (request_flow | topology_changed | drill_result)
 
@@ -39,12 +41,66 @@ const POLICY_LABELS = {
   "fill-first": "Fill first",
 };
 
-const PROVIDER_LABELS = {
-  anthropic: ["Anthropic", "claude"],
-  openai: ["OpenAI", "codex"],
-  gemini: ["Gemini", "gemini"],
-  xai: ["xAI", "grok"],
+const PROVIDER_META = {
+  anthropic: {
+    name: "Anthropic",
+    compat: "claude",
+    keyPlaceholder: "sk-ant-…",
+    baseUrlPlaceholder: "https://api.anthropic.com",
+    labelPlaceholder: "e.g. anthropic-work",
+  },
+  openai: {
+    name: "OpenAI / Codex",
+    compat: "codex",
+    keyPlaceholder: "sk-…",
+    baseUrlPlaceholder: "https://api.openai.com",
+    labelPlaceholder: "e.g. openai-prod",
+  },
+  gemini: {
+    name: "Google Gemini",
+    compat: "gemini",
+    keyPlaceholder: "AIza…",
+    baseUrlPlaceholder: "https://generativelanguage.googleapis.com",
+    labelPlaceholder: "e.g. gemini-dev",
+  },
+  xai: {
+    name: "xAI / Grok",
+    compat: "grok",
+    keyPlaceholder: "xai-…",
+    baseUrlPlaceholder: "https://api.x.ai",
+    labelPlaceholder: "e.g. xai-grok",
+  },
+  openrouter: {
+    name: "OpenRouter",
+    compat: "openrouter",
+    keyPlaceholder: "sk-or-…",
+    baseUrlPlaceholder: "https://openrouter.ai/api",
+    labelPlaceholder: "e.g. openrouter-main",
+  },
+  vercel: {
+    name: "Vercel AI Gateway",
+    compat: "vercel",
+    keyPlaceholder: "vck_…",
+    baseUrlPlaceholder: "https://ai-gateway.vercel.sh",
+    labelPlaceholder: "e.g. vercel-gateway",
+  },
+  typesafe: {
+    name: "TypeSafe Jev",
+    compat: "jev",
+    keyPlaceholder: "jv_live_…",
+    baseUrlPlaceholder: "https://api.typesafe.ai",
+    labelPlaceholder: "e.g. typesafe-jev",
+  },
+  "openai-compat": {
+    name: "OpenAI-Compat",
+    compat: "openai-compat",
+    keyPlaceholder: "sk-…",
+    baseUrlPlaceholder: "http://127.0.0.1:11434",
+    labelPlaceholder: "e.g. local-ollama",
+  },
 };
+
+const PROVIDER_ORDER = Object.keys(PROVIDER_META);
 
 const EXCLUSION_LABELS = {
   disabled: "disabled",
@@ -69,6 +125,7 @@ const state = {
   forecast: null,
   forecastFetchedAt: 0,
   telemetry: null,
+  sensors: [],
   keys: [],
   liveClients: new Map(),
   lastFlow: null,
@@ -270,6 +327,16 @@ function truncate(str, max) {
   return s.length <= max ? s : `${s.slice(0, Math.max(1, max - 1))}…`;
 }
 
+function formatBaseUrlHost(rawUrl) {
+  if (!rawUrl) return "";
+  try {
+    const u = new URL(rawUrl);
+    return u.host || String(rawUrl);
+  } catch {
+    return String(rawUrl).replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
+  }
+}
+
 // ---------------------------------------------------------------- API
 
 class ApiError extends Error {
@@ -411,6 +478,16 @@ function wireKeyDialog() {
   });
 }
 
+function applyApiKeyProviderHints(provider) {
+  const meta = PROVIDER_META[provider] ?? PROVIDER_META.anthropic;
+  const secretInput = $("api-key-secret");
+  const baseUrlInput = $("api-key-base-url");
+  const labelInput = $("api-key-label");
+  if (secretInput) secretInput.placeholder = meta.keyPlaceholder || "sk-…";
+  if (baseUrlInput) baseUrlInput.placeholder = meta.baseUrlPlaceholder || "https://api.openai.com";
+  if (labelInput) labelInput.placeholder = meta.labelPlaceholder || "e.g. provider-work";
+}
+
 function openApiKeyDialog() {
   const dialog = $("api-key-dialog");
   if (!dialog) return;
@@ -418,8 +495,11 @@ function openApiKeyDialog() {
   errEl.textContent = "";
   errEl.hidden = true;
   $("api-key-provider").value = "anthropic";
+  applyApiKeyProviderHints("anthropic");
   $("api-key-label").value = "";
   $("api-key-secret").value = "";
+  const baseUrlInput = $("api-key-base-url");
+  if (baseUrlInput) baseUrlInput.value = "";
   $("api-key-capacity").value = "1";
   $("api-key-tags").value = "";
   $("api-key-overage-guard").checked = true;
@@ -439,6 +519,9 @@ function wireApiKeyDialog() {
   };
 
   openBtn.addEventListener("click", () => openApiKeyDialog());
+  $("api-key-provider")?.addEventListener("change", (e) => {
+    applyApiKeyProviderHints(e.target.value);
+  });
   $("api-key-cancel").addEventListener("click", () => {
     clearSecret();
     dialog.close();
@@ -457,6 +540,7 @@ function wireApiKeyDialog() {
     const provider = $("api-key-provider").value.trim() || "anthropic";
     const label = $("api-key-label").value.trim();
     const apiKey = $("api-key-secret").value.trim();
+    const baseUrl = ($("api-key-base-url")?.value || "").trim();
     const capacityRaw = Number($("api-key-capacity").value);
     const rawTags = $("api-key-tags").value;
     const allowOverage = !$("api-key-overage-guard").checked;
@@ -469,6 +553,10 @@ function wireApiKeyDialog() {
       showErr("API key is required.");
       return;
     }
+    if (baseUrl && !/^https?:\/\//i.test(baseUrl)) {
+      showErr("Base URL must start with http:// or https://.");
+      return;
+    }
     if (!Number.isFinite(capacityRaw) || capacityRaw <= 0) {
       showErr("Capacity weight must be a positive number.");
       return;
@@ -478,19 +566,22 @@ function wireApiKeyDialog() {
       .map((t) => t.trim())
       .filter(Boolean);
 
+    const payload = {
+      provider,
+      label,
+      api_key: apiKey,
+      capacity_weight: capacityRaw,
+      allow_overage: allowOverage,
+      tags,
+    };
+    if (baseUrl) payload.base_url = baseUrl;
+
     errEl.hidden = true;
     submitBtn.disabled = true;
     clearSecret();
     try {
       await mutate(async () => {
-        const created = await api("POST", "/accounts/api-key", {
-          provider,
-          label,
-          api_key: apiKey,
-          capacity_weight: capacityRaw,
-          allow_overage: allowOverage,
-          tags,
-        });
+        const created = await api("POST", "/accounts/api-key", payload);
         const shownLabel = created?.config?.label || label;
         toast(`Added API key account ${shownLabel}`, "ok");
       });
@@ -713,6 +804,8 @@ function normalizeAccount(raw) {
     allowOverage: Boolean(c.allow_overage),
     hasSessionLimit: c.has_session_limit,
     tags: Array.isArray(c.tags) ? c.tags.map(String).filter(Boolean) : [],
+    baseUrl: c.base_url ? String(c.base_url).trim() : null,
+    authType: String(raw.auth_type ?? c.auth_type ?? "").toLowerCase() || null,
     observedAt: raw.quota?.observed_at ?? null,
     session: raw.quota?.session_5h ?? null,
     weekly: raw.quota?.weekly_7d ?? null,
@@ -838,6 +931,7 @@ function renderStatus() {
       ? "Run a live failover drill and measure standby promotion latency"
       : "Only hubs in a cluster can run a failover drill";
   }
+  renderSensors();
 }
 
 function renderPolicy(policy) {
@@ -893,6 +987,7 @@ function renderTelemetry() {
       h("p", { class: "empty" }, state.conn === "online" ? "No telemetry or forecast data reported by this hub yet." : "Waiting for pool telemetry…"),
     );
     note.textContent = "";
+    renderSensors();
     return;
   }
 
@@ -1033,6 +1128,197 @@ function renderTelemetry() {
 
   strip.replaceChildren(fuelCard, cacheCard);
   note.textContent = `updated ${clock(now)}`;
+  renderSensors();
+}
+
+// ---------------------------------------------------------------- rendering: external CLI sensors
+
+const SENSOR_STATUS_META = {
+  ok: { label: "OK", pillTone: "ok", lampTone: "ok", noteTone: "" },
+  auth_required: { label: "AUTH NEEDED", pillTone: "warn", lampTone: "warn", noteTone: "warn" },
+  not_installed: { label: "NOT INSTALLED", pillTone: "muted", lampTone: "", noteTone: "" },
+  error: { label: "ERROR", pillTone: "bad", lampTone: "bad", noteTone: "bad" },
+};
+
+function sensorLevel(remainingPct) {
+  if (remainingPct == null || !Number.isFinite(Number(remainingPct))) return "off";
+  const p = clamp(Number(remainingPct), 0, 100);
+  if (p <= 10) return "bad";
+  if (p <= 30) return "warn";
+  return "ok";
+}
+
+function formatSensorReset(bucket, now) {
+  const hint = typeof bucket?.reset_hint === "string" ? bucket.reset_hint.trim() : "";
+  const isoCandidate = bucket?.reset_at || (/^\d{4}-\d{2}-\d{2}T/.test(hint) ? hint : null);
+  if (isoCandidate) {
+    const ts = Date.parse(isoCandidate);
+    if (Number.isFinite(ts)) {
+      const secsLeft = (ts - now) / 1000;
+      return secsLeft > 0 ? `↻ in ${duration(secsLeft)}` : "↻ resetting";
+    }
+  }
+  if (!hint) return "";
+  return hint.startsWith("↻") ? hint : `↻ ${hint}`;
+}
+
+async function refreshSensors() {
+  const role = String(state.status?.role || state.status?.cluster_role || "").toLowerCase();
+  if (role === "standby" || state.busy.has("sensors-refresh")) return;
+  state.busy.add("sensors-refresh");
+  renderSensors();
+  try {
+    const data = await api("POST", "/sensors/refresh", {});
+    state.sensors = listOf(data, "sensors");
+    toast("External CLI sensors refreshed", "ok");
+  } catch (err) {
+    if (err.status !== 401 && !err.quiet) {
+      toast(err.message || "Could not refresh external sensors", "bad");
+    }
+  } finally {
+    state.busy.delete("sensors-refresh");
+    renderSensors();
+  }
+}
+
+function renderSensors() {
+  const strip = $("sensors-strip");
+  if (!strip) return;
+  const visible = (Array.isArray(state.sensors) ? state.sensors : []).filter(
+    (s) => s && String(s.status || "").toLowerCase() !== "disabled",
+  );
+  if (!visible.length) {
+    strip.replaceChildren();
+    strip.hidden = true;
+    return;
+  }
+
+  const now = Date.now();
+  const role = String(state.status?.role || state.status?.cluster_role || "").toLowerCase();
+  const isStandby = role === "standby";
+  const refreshing = state.busy.has("sensors-refresh");
+
+  const cards = visible.map((sensor) => {
+    const status = String(sensor.status || "error").toLowerCase();
+    const meta = SENSOR_STATUS_META[status] ?? SENSOR_STATUS_META.error;
+    const label = String(sensor.label || sensor.id || "External CLI");
+    const source = typeof sensor.source === "string" ? sensor.source.trim() : "";
+    const hasOverall =
+      sensor.overall_remaining_pct != null && Number.isFinite(Number(sensor.overall_remaining_pct));
+    const overallPct = hasOverall ? clamp(Number(sensor.overall_remaining_pct), 0, 100) : null;
+    const overallLvl = sensorLevel(overallPct);
+    const buckets = Array.isArray(sensor.buckets) ? sensor.buckets : [];
+
+    const bucketEls = buckets.map((b) => {
+      const name = String(b?.name || "Bucket");
+      const rem = b?.remaining_pct != null && Number.isFinite(Number(b.remaining_pct))
+        ? clamp(Number(b.remaining_pct), 0, 100)
+        : 0;
+      const lvl = sensorLevel(rem);
+      const resetText = formatSensorReset(b, now);
+      return h(
+        "div",
+        { class: "sensor-bucket" },
+        h(
+          "div",
+          { class: "sensor-bucket-line" },
+          h("span", { class: "sensor-bucket-name", title: name }, name),
+          h("span", { class: "sensor-bucket-pct" }, `${Math.round(rem)}% left`),
+        ),
+        h(
+          "div",
+          {
+            class: "meter",
+            data: { level: lvl },
+            role: "meter",
+            "aria-label": `${name} remaining quota`,
+            "aria-valuemin": "0",
+            "aria-valuemax": "100",
+            "aria-valuenow": String(Math.round(rem)),
+          },
+          h("span", { class: "meter-fill", style: { "--pct": `${rem.toFixed(1)}%` } }),
+        ),
+        resetText
+          ? h("div", { class: "sensor-bucket-reset", title: b?.reset_hint || b?.reset_at || undefined }, resetText)
+          : null,
+      );
+    });
+
+    let noteEl = null;
+    if (status !== "ok") {
+      const fallback =
+        status === "auth_required"
+          ? "External CLI sign-in required on this hub."
+          : status === "not_installed"
+            ? "External CLI binary is not installed on this hub."
+            : "Sensor check reported an error.";
+      const rawErr = typeof sensor.error === "string" ? sensor.error.trim() : "";
+      const noteText = truncate(rawErr || fallback, 240);
+      noteEl = h("p", { class: "sensor-note", data: meta.noteTone ? { tone: meta.noteTone } : undefined }, noteText);
+    } else if (!bucketEls.length && typeof sensor.raw_summary === "string" && sensor.raw_summary.trim()) {
+      noteEl = h("p", { class: "sensor-note" }, truncate(sensor.raw_summary.trim(), 240));
+    }
+
+    const footParts = [];
+    if (source) footParts.push(h("span", { class: "sensor-source", title: source }, source));
+    if (sensor.observed_at) {
+      footParts.push(h("span", {}, `observed ${clock(sensor.observed_at)}`));
+    }
+
+    return h(
+      "div",
+      { class: "sensor-card", data: { status } },
+      h(
+        "div",
+        { class: "sensor-head" },
+        h(
+          "div",
+          { class: "sensor-id", title: source || undefined },
+          lamp(meta.lampTone),
+          h("span", { class: "sensor-label", title: source || label }, label),
+          pill("READ-ONLY CLI", "info", source || "Read-only external CLI quota sensor"),
+          pill(meta.label, meta.pillTone, source || undefined),
+        ),
+        h(
+          "div",
+          { class: "sensor-head-right" },
+          overallPct != null
+            ? h(
+                "span",
+                { class: "sensor-overall", data: { level: overallLvl } },
+                `${Math.round(overallPct)}% left`,
+              )
+            : null,
+          h(
+            "button",
+            {
+              class: "btn btn-tiny",
+              type: "button",
+              disabled: isStandby || refreshing,
+              title: isStandby
+                ? "Standby hub is read-only; refresh sensors on the active primary"
+                : "Refresh external CLI sensors now",
+              onclick: () => refreshSensors(),
+            },
+            refreshing ? "Refreshing…" : "Refresh",
+          ),
+        ),
+      ),
+      bucketEls.length ? h("div", { class: "sensor-buckets" }, bucketEls) : null,
+      noteEl,
+      footParts.length ? h("div", { class: "sensor-foot" }, footParts) : null,
+    );
+  });
+
+  strip.replaceChildren(
+    h(
+      "div",
+      { class: "sensors-strip-head" },
+      h("span", { class: "sensors-strip-title" }, "External CLI sensors"),
+    ),
+    h("div", { class: "sensors-grid" }, cards),
+  );
+  strip.hidden = false;
 }
 
 // ---------------------------------------------------------------- rendering: quota board
@@ -1094,13 +1380,20 @@ function aggregateCard(title, agg, withPace) {
 function sessionCell(a, now) {
   const info = windowInfo(a.session, now);
   if (!info) {
+    const isApiKey = a.authType === "api_key";
     const noCap = a.hasSessionLimit === false || (a.session == null && a.observedAt != null);
-    const label = a.observedAt == null && a.hasSessionLimit !== false ? "No data yet" : noCap ? "No 5h cap" : "5h unknown";
+    const label = isApiKey
+      ? "API Key"
+      : a.observedAt == null && a.hasSessionLimit !== false
+        ? "No cap data yet"
+        : noCap
+          ? "No 5h cap"
+          : "5h unknown";
     return h(
       "div",
       { class: "window" },
       h("span", { class: "window-kind" }, "Session 5h"),
-      h("div", {}, pill(label, "muted")),
+      h("div", {}, pill(label, "muted", isApiKey ? "API-key account (no 5h subscription window reported)" : undefined)),
     );
   }
   return h(
@@ -1120,7 +1413,20 @@ function sessionCell(a, now) {
 function weeklyCell(a, now) {
   const info = windowInfo(a.weekly, now);
   if (!info) {
-    return h("div", { class: "window" }, h("span", { class: "window-kind" }, "Weekly 7d"), h("div", {}, pill("No data yet", "muted")));
+    return h(
+      "div",
+      { class: "window" },
+      h("span", { class: "window-kind" }, "Weekly 7d"),
+      h(
+        "div",
+        {},
+        pill(
+          "No cap data yet",
+          "muted",
+          a.authType === "api_key" ? "API-key account (no 7d subscription window reported)" : undefined,
+        ),
+      ),
+    );
   }
   const pace =
     info.surplus == null
@@ -1193,6 +1499,13 @@ function accountRow(a, now) {
   const tel = telemetryAccountById(a.id);
   const lampTone = status === "active" ? "ok" : status === "cooldown" ? "warn" : "";
   const badges = [pill(capacity(a.capacity), "cap", "Configured plan capacity")];
+  if (a.authType === "api_key" && (a.session || a.weekly)) {
+    badges.push(pill("API Key", "info", "Official provider API key account"));
+  }
+  if (a.baseUrl) {
+    const host = formatBaseUrlHost(a.baseUrl);
+    if (host) badges.push(pill(host, "host", `Custom upstream base URL: ${a.baseUrl}`));
+  }
   const cal = tel?.calibration;
   if (cal?.observed_weight != null && Number(cal.confidence_ticks ?? 0) >= 1) {
     const tokPart = cal.tokens_per_pct != null ? `${compactNum(cal.tokens_per_pct)} tok/1%, ` : "";
@@ -1269,26 +1582,38 @@ function renderBoard() {
     groups.get(a.provider).push(a);
   }
   const sections = [...groups.entries()]
-    .sort(([x], [y]) => x.localeCompare(y))
+    .sort(([x], [y]) => {
+      const ix = PROVIDER_ORDER.indexOf(x);
+      const iy = PROVIDER_ORDER.indexOf(y);
+      if (ix !== -1 || iy !== -1) {
+        return (ix === -1 ? Number.MAX_SAFE_INTEGER : ix) - (iy === -1 ? Number.MAX_SAFE_INTEGER : iy);
+      }
+      return x.localeCompare(y);
+    })
     .map(([provider, accounts]) => {
       accounts.sort((x, y) => (y.priority ?? 0) - (x.priority ?? 0) || x.label.localeCompare(y.label));
-      const [name, compat] = PROVIDER_LABELS[provider] ?? [provider, provider];
+      const meta = PROVIDER_META[provider] ?? { name: provider, compat: provider };
       const enabled = accounts.filter((a) => a.enabled).length;
+      const sessionAgg = aggregate(accounts, (a) => a.session, now);
+      const weeklyAgg = aggregate(accounts, (a) => a.weekly, now);
+      const showAggregates = provider === "anthropic" || Boolean(sessionAgg || weeklyAgg);
       return h(
         "section",
         { class: "provider" },
         h(
           "div",
           { class: "provider-head" },
-          h("span", { class: "provider-name" }, name),
-          h("span", { class: "provider-meta" }, `${compat} · ${enabled}/${accounts.length} enabled`),
+          h("span", { class: "provider-name" }, meta.name),
+          h("span", { class: "provider-meta" }, `${meta.compat} · ${enabled}/${accounts.length} enabled`),
         ),
-        h(
-          "div",
-          { class: "aggregates" },
-          aggregateCard("Session · 5h", aggregate(accounts, (a) => a.session, now), false),
-          aggregateCard("Weekly · 7d", aggregate(accounts, (a) => a.weekly, now), true),
-        ),
+        showAggregates
+          ? h(
+              "div",
+              { class: "aggregates" },
+              aggregateCard("Session · 5h", sessionAgg, false),
+              aggregateCard("Weekly · 7d", weeklyAgg, true),
+            )
+          : null,
         h(
           "div",
           { class: "columns", "aria-hidden": "true" },
@@ -2588,10 +2913,11 @@ async function refreshCore() {
     api("GET", "/forecast", undefined, cycle.opts),
     api("GET", "/telemetry", undefined, cycle.opts),
     api("GET", "/keys", undefined, cycle.opts),
+    api("GET", "/sensors", undefined, cycle.opts),
   ]);
   cycle.done();
   if (!cycle.isCurrent()) return;
-  const [status, accounts, peers, forecast, telemetry, keys] = results;
+  const [status, accounts, peers, forecast, telemetry, keys, sensors] = results;
   if (status.status === "fulfilled") state.status = status.value;
   if (accounts.status === "fulfilled") state.accounts = listOf(accounts.value, "accounts").map(normalizeAccount);
   if (peers.status === "fulfilled") state.peers = peers.value;
@@ -2609,6 +2935,9 @@ async function refreshCore() {
     } else {
       state.keys = listOf(keys.value, "keys").map((name) => ({ name: String(name), scope: null }));
     }
+  }
+  if (sensors.status === "fulfilled") {
+    state.sensors = listOf(sensors.value, "sensors");
   }
   const connected = results.some((r) => r.status === "fulfilled");
   if (connected) {

@@ -23,9 +23,6 @@ pub const MAX_BURN_SAMPLES: usize = 96;
 pub const BURN_SAMPLE_RETENTION_HOURS: i64 = 48;
 
 const TOKENS_PER_MTOK: f64 = 1_000_000.0;
-const CACHE_READ_PRICE_MULT: f64 = 0.10;
-const CACHE_WRITE_PRICE_MULT: f64 = 1.25;
-const CACHE_SAVINGS_MULT: f64 = 0.90;
 
 /// Per-request telemetry input fed into [`TelemetryTracker::record_request`].
 #[derive(Debug, Clone)]
@@ -41,44 +38,116 @@ pub struct RequestTelemetryInput {
     pub cache_bust: bool,
 }
 
-/// API-equivalent pricing in USD per million input/output tokens.
+/// API-equivalent pricing in USD per million tokens across input, output, and prompt-cache tiers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelPricing {
     pub input_per_mtok: f64,
     pub output_per_mtok: f64,
+    pub cache_read_per_mtok: f64,
+    pub cache_write_per_mtok: f64,
 }
 
-/// Lookup API-equivalent model pricing in USD per million tokens.
-///
-/// - `opus`: $15 / $75
-/// - `sonnet` / `fable`: $3 / $15
-/// - `haiku`: $0.80 / $4
-/// - default fallback: $3 / $15 (Sonnet-class)
-pub fn model_pricing(model: &str) -> ModelPricing {
-    let lower = model.to_ascii_lowercase();
-    if lower.contains("opus") {
-        ModelPricing {
-            input_per_mtok: 15.0,
-            output_per_mtok: 75.0,
+impl ModelPricing {
+    const fn anthropic(input_per_mtok: f64, output_per_mtok: f64) -> Self {
+        Self {
+            input_per_mtok,
+            output_per_mtok,
+            cache_read_per_mtok: input_per_mtok * 0.10,
+            cache_write_per_mtok: input_per_mtok * 1.25,
         }
-    } else if lower.contains("haiku") {
-        ModelPricing {
-            input_per_mtok: 0.80,
-            output_per_mtok: 4.0,
-        }
-    } else {
-        // Covers sonnet, fable, and the Sonnet-class default fallback.
-        ModelPricing {
-            input_per_mtok: 3.0,
-            output_per_mtok: 15.0,
+    }
+
+    const fn cached(
+        input_per_mtok: f64,
+        output_per_mtok: f64,
+        cache_read_per_mtok: f64,
+        cache_write_per_mtok: f64,
+    ) -> Self {
+        Self {
+            input_per_mtok,
+            output_per_mtok,
+            cache_read_per_mtok,
+            cache_write_per_mtok,
         }
     }
 }
 
+/// Lookup API-equivalent model pricing in USD per million tokens across all supported providers.
+///
+/// Strips any gateway prefix (e.g. `openai/gpt-5`, `google/gemini-2.5-pro`, `x-ai/grok-4`,
+/// `anthropic/claude-opus-4.5`, `typesafe/jev-latest`) before matching:
+/// - Anthropic: `opus` ($15/$75), `haiku` ($0.80/$4), `sonnet`/`fable` ($3/$15) — 0.10x cache read, 1.25x cache write
+/// - OpenAI / Codex: `gpt-5*`/`codex*` ($1.25/$10; mini/nano $0.25/$2), `o3*` ($2/$8), `o4-mini`/`o3-mini` ($1.10/$4.40), `gpt-4*` ($2.50/$10; mini/nano $0.40/$1.60)
+/// - Google Gemini: `gemini-*flash-lite` ($0.10/$0.40), `gemini-*flash` ($0.30/$2.50), `gemini-*` ($1.25/$10)
+/// - xAI Grok: `grok-*mini`/`grok-*fast` ($0.30/$0.50), `grok-*` ($3/$15)
+/// - TypeSafe Jev: `jev*` ($2/$8)
+/// - default fallback: $3 / $15 (Sonnet-class)
+pub fn model_pricing(model: &str) -> ModelPricing {
+    let lower = model.trim().to_ascii_lowercase();
+    let id = lower.rsplit('/').next().unwrap_or(&lower);
+
+    // Anthropic Claude models (preserved exact rates & multipliers).
+    if id.contains("opus") {
+        return ModelPricing::anthropic(15.0, 75.0);
+    }
+    if id.contains("haiku") {
+        return ModelPricing::anthropic(0.80, 4.0);
+    }
+    if id.contains("sonnet") || id.contains("fable") || id.starts_with("claude") {
+        return ModelPricing::anthropic(3.0, 15.0);
+    }
+
+    // OpenAI / Codex models.
+    if id.starts_with("gpt-5") || id.contains("codex") {
+        if id.contains("mini") || id.contains("nano") {
+            return ModelPricing::cached(0.25, 2.0, 0.025, 0.25);
+        }
+        return ModelPricing::cached(1.25, 10.0, 0.125, 1.25);
+    }
+    if id.starts_with("o4") || (id.starts_with("o3") && id.contains("mini")) {
+        return ModelPricing::cached(1.10, 4.40, 0.275, 1.10);
+    }
+    if id.starts_with("o3") {
+        return ModelPricing::cached(2.0, 8.0, 0.50, 2.0);
+    }
+    if id.starts_with("gpt-") || id.starts_with("chatgpt-") {
+        if id.contains("mini") || id.contains("nano") {
+            return ModelPricing::cached(0.40, 1.60, 0.10, 0.40);
+        }
+        return ModelPricing::cached(2.50, 10.0, 1.25, 2.50);
+    }
+
+    // Google Gemini models.
+    if id.starts_with("gemini") {
+        if id.contains("flash-lite") || id.contains("lite") {
+            return ModelPricing::cached(0.10, 0.40, 0.025, 0.10);
+        }
+        if id.contains("flash") {
+            return ModelPricing::cached(0.30, 2.50, 0.075, 0.30);
+        }
+        return ModelPricing::cached(1.25, 10.0, 0.3125, 1.25);
+    }
+
+    // xAI Grok models.
+    if id.starts_with("grok") {
+        if id.contains("mini") || id.contains("fast") {
+            return ModelPricing::cached(0.30, 0.50, 0.075, 0.30);
+        }
+        return ModelPricing::cached(3.0, 15.0, 0.75, 3.0);
+    }
+
+    // TypeSafe Jev models.
+    if id.starts_with("jev") {
+        return ModelPricing::cached(2.0, 8.0, 0.20, 2.0);
+    }
+
+    // Sonnet-class default fallback.
+    ModelPricing::anthropic(3.0, 15.0)
+}
+
 /// Estimate `(api_cost_usd, cache_savings_usd)` for a request's token usage.
 ///
-/// Cache reads are billed at `0.10x` input price (saving `0.90x` input price vs. uncached
-/// input) and cache writes are billed at `1.25x` input price.
+/// Cache savings compare the model's `cache_read_per_mtok` against uncached `input_per_mtok`.
 pub fn estimate_cost_and_savings(model: &str, usage: &UsageTotals) -> (f64, f64) {
     let pricing = model_pricing(model);
     let in_mtok = usage.input_tokens as f64 / TOKENS_PER_MTOK;
@@ -88,9 +157,10 @@ pub fn estimate_cost_and_savings(model: &str, usage: &UsageTotals) -> (f64, f64)
 
     let api_cost = in_mtok * pricing.input_per_mtok
         + out_mtok * pricing.output_per_mtok
-        + cache_write_mtok * (pricing.input_per_mtok * CACHE_WRITE_PRICE_MULT)
-        + cache_read_mtok * (pricing.input_per_mtok * CACHE_READ_PRICE_MULT);
-    let cache_savings = cache_read_mtok * (pricing.input_per_mtok * CACHE_SAVINGS_MULT);
+        + cache_write_mtok * pricing.cache_write_per_mtok
+        + cache_read_mtok * pricing.cache_read_per_mtok;
+    let cache_savings =
+        cache_read_mtok * (pricing.input_per_mtok - pricing.cache_read_per_mtok).max(0.0);
     (api_cost, cache_savings)
 }
 
@@ -492,5 +562,63 @@ fn median(values: &mut [f64]) -> Option<f64> {
         Some(values[mid])
     } else {
         Some((values[mid - 1] + values[mid]) / 2.0)
+    }
+}
+
+#[cfg(test)]
+mod multi_provider_pricing_tests {
+    use super::*;
+
+    #[test]
+    fn non_anthropic_models_and_gateway_prefixes_have_sensible_pricing() {
+        let gpt5 = model_pricing("gpt-5");
+        assert_eq!(gpt5, model_pricing("openai/gpt-5"));
+        assert_eq!(gpt5, model_pricing("gpt-5.3-codex"));
+        assert!(gpt5.input_per_mtok > 0.0 && gpt5.cache_read_per_mtok < gpt5.input_per_mtok);
+
+        let gpt5_mini = model_pricing("gpt-5.4-mini");
+        assert!(gpt5_mini.input_per_mtok < gpt5.input_per_mtok);
+
+        let o3 = model_pricing("o3");
+        let o4_mini = model_pricing("o4-mini");
+        assert!(o4_mini.input_per_mtok < o3.input_per_mtok);
+
+        let gemini_pro = model_pricing("gemini-2.5-pro");
+        assert_eq!(gemini_pro, model_pricing("google/gemini-2.5-pro"));
+        assert_eq!(gemini_pro, model_pricing("gemini-4-neon"));
+        let gemini_flash = model_pricing("gemini-2.5-flash");
+        let gemini_lite = model_pricing("gemini-2.5-flash-lite");
+        assert!(gemini_lite.input_per_mtok < gemini_flash.input_per_mtok);
+        assert!(gemini_flash.input_per_mtok < gemini_pro.input_per_mtok);
+
+        let grok = model_pricing("grok-4.7");
+        assert_eq!(grok, model_pricing("x-ai/grok-4"));
+        let grok_fast = model_pricing("grok-4-fast");
+        assert!(grok_fast.input_per_mtok < grok.input_per_mtok);
+
+        let jev = model_pricing("jev-latest");
+        assert_eq!(jev, model_pricing("typesafe/jev-latest"));
+        assert!(jev.input_per_mtok > 0.0 && jev.output_per_mtok > jev.input_per_mtok);
+
+        // Cached tokens produce positive cache savings across every non-Anthropic provider.
+        let usage = UsageTotals {
+            input_tokens: 100_000,
+            output_tokens: 50_000,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 500_000,
+        };
+        for model in [
+            "gpt-5",
+            "o3",
+            "o4-mini",
+            "gpt-5.3-codex",
+            "gemini-4-neon",
+            "grok-4.7",
+            "jev-latest",
+        ] {
+            let (cost, savings) = estimate_cost_and_savings(model, &usage);
+            assert!(cost > 0.0, "{model}: cost={cost}");
+            assert!(savings > 0.0, "{model}: savings={savings}");
+        }
     }
 }

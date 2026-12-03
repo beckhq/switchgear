@@ -1,11 +1,16 @@
-//! Non-invasive token-usage tap for Anthropic Messages SSE streams.
+//! Non-invasive universal token-usage tap for SSE streams and JSON responses.
 //!
 //! [`SseUsageTap`] is fed every chunk exactly as it leaves the upstream connection and
 //! never alters, delays or buffers the bytes the client receives: it keeps only the
 //! incomplete trailing line of the current chunk (at most [`MAX_LINE_BYTES`]) and the
 //! `data:` lines of the event being assembled (at most [`MAX_EVENT_DATA_BYTES`]). Both caps
-//! apply the same way however the stream is split into chunks. It reads `message_start` (input + prompt-cache tokens) and
-//! `message_delta` (cumulative output tokens) and ignores every other event.
+//! apply the same way however the stream is split into chunks.
+//!
+//! Extracts token and prompt-cache usage across:
+//! - Anthropic Messages (`message_start`, `message_delta`, `message_stop`)
+//! - OpenAI Chat Completions (`usage.prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens`)
+//! - OpenAI Responses API (`response.created`, `response.completed` with `response.usage` or top-level `usage`)
+//! - Google Gemini API (`usageMetadata.promptTokenCount`, `candidatesTokenCount`, `cachedContentTokenCount`)
 
 use bytes::Bytes;
 use futures_util::Stream;
@@ -190,11 +195,22 @@ impl SseUsageTap {
         }
     }
 
-    /// Only `message_*` events carry usage; skip storing `content_block_delta` payloads.
+    /// Skip storing large streaming text/tool delta payloads (`content_block_delta`,
+    /// `response.output_text.delta`, etc.) while keeping usage-bearing events across all
+    /// supported providers.
     fn wants_data(&self) -> bool {
         match self.event_name.as_deref() {
             None => true,
-            Some(name) => name.starts_with("message_"),
+            Some(name) => {
+                name.starts_with("message_")
+                    || matches!(
+                        name,
+                        "response.created"
+                            | "response.completed"
+                            | "response.incomplete"
+                            | "response.failed"
+                    )
+            }
         }
     }
 
@@ -213,6 +229,10 @@ impl SseUsageTap {
             if name.as_deref() == Some("message_stop") {
                 self.saw_message_stop = true;
             }
+            return;
+        }
+        if data.trim_ascii() == b"[DONE]" {
+            self.saw_message_stop = true;
             return;
         }
         let Ok(json) = serde_json::from_slice::<Value>(&data) else {
@@ -253,7 +273,95 @@ impl SseUsageTap {
                 }
             }
             Some("message_stop") => self.saw_message_stop = true,
-            _ => {}
+            Some("response.created" | "response.in_progress") => {
+                if let Some(response) = json.get("response") {
+                    if let Some(model) = response.get("model").and_then(Value::as_str) {
+                        self.model = Some(model.to_string());
+                    }
+                    if let Some(id) = response.get("id").and_then(Value::as_str) {
+                        self.message_id = Some(id.to_string());
+                    }
+                    if let Some(usage) = response.get("usage").filter(|v| v.is_object())
+                        && merge_usage(&mut self.usage, usage)
+                    {
+                        self.saw_message_start = true;
+                    }
+                }
+            }
+            Some("response.completed" | "response.incomplete" | "response.failed") => {
+                self.saw_message_stop = true;
+                if let Some(response) = json.get("response") {
+                    if let Some(model) = response.get("model").and_then(Value::as_str) {
+                        self.model = Some(model.to_string());
+                    }
+                    if let Some(id) = response.get("id").and_then(Value::as_str) {
+                        self.message_id = Some(id.to_string());
+                    }
+                    if let Some(status) = response.get("status").and_then(Value::as_str) {
+                        self.stop_reason = Some(status.to_string());
+                    }
+                    if let Some(usage) = response.get("usage").filter(|v| v.is_object())
+                        && merge_usage(&mut self.usage, usage)
+                    {
+                        self.saw_message_start = true;
+                    }
+                }
+                if let Some(model) = json.get("model").and_then(Value::as_str)
+                    && self.model.is_none()
+                {
+                    self.model = Some(model.to_string());
+                }
+                if let Some(usage) = json.get("usage").filter(|v| v.is_object())
+                    && merge_usage(&mut self.usage, usage)
+                {
+                    self.saw_message_start = true;
+                }
+            }
+            _ => {
+                // OpenAI Chat Completions chunks (no `type`, carries `model`, `choices`, `usage`)
+                // and Google Gemini SSE chunks (carries `usageMetadata`, `modelVersion`, `candidates`).
+                if let Some(model) = json
+                    .get("model")
+                    .or_else(|| json.get("modelVersion"))
+                    .and_then(Value::as_str)
+                {
+                    self.model = Some(model.to_string());
+                }
+                if let Some(id) = json
+                    .get("id")
+                    .or_else(|| json.get("responseId"))
+                    .and_then(Value::as_str)
+                {
+                    self.message_id = Some(id.to_string());
+                }
+                if let Some(reason) = json
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .and_then(|c| c.first())
+                    .and_then(|c| c.get("finish_reason"))
+                    .and_then(Value::as_str)
+                {
+                    self.stop_reason = Some(reason.to_string());
+                } else if let Some(reason) = json
+                    .get("candidates")
+                    .and_then(Value::as_array)
+                    .and_then(|c| c.first())
+                    .and_then(|c| c.get("finishReason"))
+                    .and_then(Value::as_str)
+                {
+                    self.stop_reason = Some(reason.to_string());
+                }
+                if let Some(usage) = json.get("usage").filter(|v| v.is_object())
+                    && merge_usage(&mut self.usage, usage)
+                {
+                    self.saw_message_start = true;
+                }
+                if let Some(meta) = json.get("usageMetadata").filter(|v| v.is_object())
+                    && merge_gemini_usage(&mut self.usage, meta)
+                {
+                    self.saw_message_start = true;
+                }
+            }
         }
     }
 }
@@ -274,37 +382,131 @@ fn bounded_extend(buf: &mut Vec<u8>, bytes: &[u8], limit: usize) {
     buf.extend_from_slice(bytes);
 }
 
-/// Anthropic usage counts are cumulative: a field present in a later event replaces the
-/// earlier value (`message_delta.usage.output_tokens` is the running total, not an increment).
-fn merge_usage(totals: &mut UsageTotals, usage: &Value) {
+/// Merges an Anthropic, OpenAI Chat Completions, or OpenAI Responses `usage` JSON object into
+/// `totals` using Switchgear's unified convention (`input_tokens` excludes cached tokens so
+/// `cache_hit_rate()` works identically across every provider).
+///
+/// Returns `true` if any recognized usage field was present.
+fn merge_usage(totals: &mut UsageTotals, usage: &Value) -> bool {
     let field = |name: &str| usage.get(name).and_then(Value::as_u64);
+
+    // OpenAI Chat Completions: `prompt_tokens` includes `prompt_tokens_details.cached_tokens`.
+    if usage.get("prompt_tokens").is_some() || usage.get("completion_tokens").is_some() {
+        let cached = usage
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(Value::as_u64);
+        if let Some(c) = cached {
+            totals.cache_read_input_tokens = c;
+        }
+        if let Some(prompt) = field("prompt_tokens") {
+            totals.input_tokens = prompt.saturating_sub(cached.unwrap_or(0));
+        }
+        if let Some(completion) = field("completion_tokens") {
+            totals.output_tokens = completion;
+        }
+        if let Some(v) = field("cache_creation_input_tokens") {
+            totals.cache_creation_input_tokens = v;
+        }
+        return true;
+    }
+
+    // OpenAI Responses API: `input_tokens` includes `input_tokens_details.cached_tokens`.
+    if let Some(details) = usage.get("input_tokens_details").filter(|v| v.is_object()) {
+        let cached = details.get("cached_tokens").and_then(Value::as_u64);
+        if let Some(c) = cached {
+            totals.cache_read_input_tokens = c;
+        }
+        if let Some(inp) = field("input_tokens") {
+            totals.input_tokens = inp.saturating_sub(cached.unwrap_or(0));
+        }
+        if let Some(out) = field("output_tokens") {
+            totals.output_tokens = out;
+        }
+        return true;
+    }
+
+    // Anthropic Messages (or OpenAI Responses without `input_tokens_details`):
+    // Anthropic's `input_tokens` already excludes cache creation/read tokens.
+    let mut updated = false;
     if let Some(v) = field("input_tokens") {
         totals.input_tokens = v;
+        updated = true;
     }
     if let Some(v) = field("output_tokens") {
         totals.output_tokens = v;
+        updated = true;
     }
     if let Some(v) = field("cache_creation_input_tokens") {
         totals.cache_creation_input_tokens = v;
+        updated = true;
     }
     if let Some(v) = field("cache_read_input_tokens") {
         totals.cache_read_input_tokens = v;
+        updated = true;
     }
+    updated
 }
 
-/// Usage from a non-streaming Messages response body (`{"model":…, "usage":{…}}`).
+/// Merges Google Gemini `usageMetadata` (`promptTokenCount` includes `cachedContentTokenCount`).
+fn merge_gemini_usage(totals: &mut UsageTotals, meta: &Value) -> bool {
+    let prompt = meta.get("promptTokenCount").and_then(Value::as_u64);
+    let candidates = meta.get("candidatesTokenCount").and_then(Value::as_u64);
+    let cached = meta.get("cachedContentTokenCount").and_then(Value::as_u64);
+    if prompt.is_none() && candidates.is_none() && cached.is_none() {
+        return false;
+    }
+    if let Some(c) = cached {
+        totals.cache_read_input_tokens = c;
+    }
+    if let Some(p) = prompt {
+        totals.input_tokens = p.saturating_sub(cached.unwrap_or(0));
+    }
+    if let Some(out) = candidates {
+        totals.output_tokens = out;
+    }
+    true
+}
+
+/// Extracts token + prompt-cache usage from a non-streaming JSON response body across
+/// Anthropic Messages, OpenAI Chat Completions, OpenAI Responses, and Google Gemini APIs.
 pub fn usage_from_message_json(body: &[u8]) -> Option<SseUsageEvent> {
     let json: Value = serde_json::from_slice(body).ok()?;
-    let usage_json = json.get("usage")?;
     let mut usage = UsageTotals::default();
-    merge_usage(&mut usage, usage_json);
-    Some(SseUsageEvent {
-        model: json
+
+    if let Some(usage_json) = json.get("usage").filter(|v| v.is_object()) {
+        merge_usage(&mut usage, usage_json);
+        let model = json
             .get("model")
             .and_then(Value::as_str)
-            .map(str::to_string),
-        usage,
-    })
+            .map(str::to_string);
+        return Some(SseUsageEvent { model, usage });
+    }
+
+    if let Some(response) = json.get("response").filter(|v| v.is_object())
+        && let Some(usage_json) = response.get("usage").filter(|v| v.is_object())
+    {
+        merge_usage(&mut usage, usage_json);
+        let model = response
+            .get("model")
+            .or_else(|| json.get("model"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        return Some(SseUsageEvent { model, usage });
+    }
+
+    if let Some(meta) = json.get("usageMetadata").filter(|v| v.is_object())
+        && merge_gemini_usage(&mut usage, meta)
+    {
+        let model = json
+            .get("modelVersion")
+            .or_else(|| json.get("model"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        return Some(SseUsageEvent { model, usage });
+    }
+
+    None
 }
 
 /// Shared handle to the tap behind a [`TappedBody`].
@@ -596,5 +798,101 @@ mod tests {
         assert_eq!(event.usage.cache_read_input_tokens, 9);
         assert_eq!(event.usage.cache_creation_input_tokens, 0);
         assert!(usage_from_message_json(b"not json").is_none());
+    }
+
+    #[test]
+    fn openai_chat_completions_sse_and_json_subtract_cached_tokens() {
+        let stream = concat!(
+            "data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-5\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}],\"usage\":null}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-5\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":120,\"total_tokens\":1120,\"prompt_tokens_details\":{\"cached_tokens\":750}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut tap = SseUsageTap::new();
+        tap.feed(stream.as_bytes());
+        assert!(tap.has_usage());
+        assert!(tap.is_complete());
+        assert_eq!(tap.model(), Some("gpt-5"));
+        assert_eq!(tap.message_id(), Some("chatcmpl-1"));
+        assert_eq!(tap.stop_reason(), Some("stop"));
+        assert_eq!(tap.usage().input_tokens, 250);
+        assert_eq!(tap.usage().output_tokens, 120);
+        assert_eq!(tap.usage().cache_read_input_tokens, 750);
+        assert_eq!(tap.usage().cache_creation_input_tokens, 0);
+
+        let body = br#"{"id":"chatcmpl-2","model":"gpt-5.4","usage":{"prompt_tokens":400,"completion_tokens":60,"prompt_tokens_details":{"cached_tokens":450}}}"#;
+        let event = usage_from_message_json(body).unwrap();
+        assert_eq!(event.model.as_deref(), Some("gpt-5.4"));
+        // Saturating subtraction prevents underflow if cached_tokens > prompt_tokens.
+        assert_eq!(event.usage.input_tokens, 0);
+        assert_eq!(event.usage.cache_read_input_tokens, 450);
+        assert_eq!(event.usage.output_tokens, 60);
+    }
+
+    #[test]
+    fn openai_responses_api_sse_and_json_extract_cached_tokens() {
+        let stream = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5.3-codex\"}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5.3-codex\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1200,\"output_tokens\":210,\"input_tokens_details\":{\"cached_tokens\":900}}}}\n\n",
+        );
+        let mut tap = SseUsageTap::new();
+        tap.feed(stream.as_bytes());
+        assert!(tap.has_usage());
+        assert!(tap.is_complete());
+        assert_eq!(tap.model(), Some("gpt-5.3-codex"));
+        assert_eq!(tap.message_id(), Some("resp_1"));
+        assert_eq!(tap.stop_reason(), Some("completed"));
+        assert_eq!(tap.usage().input_tokens, 300);
+        assert_eq!(tap.usage().output_tokens, 210);
+        assert_eq!(tap.usage().cache_read_input_tokens, 900);
+
+        // Top-level `usage` in a `response.completed` SSE event.
+        let top_level_stream = concat!(
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":500,\"output_tokens\":50,\"input_tokens_details\":{\"cached_tokens\":200}}}\n\n",
+        );
+        let mut tap2 = SseUsageTap::new();
+        tap2.feed(top_level_stream.as_bytes());
+        assert!(tap2.has_usage());
+        assert!(tap2.is_complete());
+        assert_eq!(tap2.model(), Some("gpt-5.4"));
+        assert_eq!(tap2.usage().input_tokens, 300);
+        assert_eq!(tap2.usage().cache_read_input_tokens, 200);
+        assert_eq!(tap2.usage().output_tokens, 50);
+
+        // Non-streaming Responses JSON.
+        let body = br#"{"id":"resp_2","object":"response","model":"gpt-5.3-codex","usage":{"input_tokens":800,"output_tokens":95,"input_tokens_details":{"cached_tokens":600}}}"#;
+        let event = usage_from_message_json(body).unwrap();
+        assert_eq!(event.model.as_deref(), Some("gpt-5.3-codex"));
+        assert_eq!(event.usage.input_tokens, 200);
+        assert_eq!(event.usage.cache_read_input_tokens, 600);
+        assert_eq!(event.usage.output_tokens, 95);
+    }
+
+    #[test]
+    fn gemini_sse_and_json_extract_usage_metadata_with_cache() {
+        let stream = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hel\"}]}}],\"modelVersion\":\"gemini-2.5-pro\",\"responseId\":\"gem_1\",\"usageMetadata\":{\"promptTokenCount\":600,\"cachedContentTokenCount\":400}}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"lo\"}]},\"finishReason\":\"STOP\"}],\"modelVersion\":\"gemini-2.5-pro\",\"responseId\":\"gem_1\",\"usageMetadata\":{\"promptTokenCount\":600,\"candidatesTokenCount\":77,\"cachedContentTokenCount\":400}}\n\n",
+        );
+        let mut tap = SseUsageTap::new();
+        tap.feed(stream.as_bytes());
+        assert!(tap.has_usage());
+        assert_eq!(tap.model(), Some("gemini-2.5-pro"));
+        assert_eq!(tap.message_id(), Some("gem_1"));
+        assert_eq!(tap.stop_reason(), Some("STOP"));
+        assert_eq!(tap.usage().input_tokens, 200);
+        assert_eq!(tap.usage().output_tokens, 77);
+        assert_eq!(tap.usage().cache_read_input_tokens, 400);
+
+        let body = br#"{"modelVersion":"gemini-2.5-flash","usageMetadata":{"promptTokenCount":900,"candidatesTokenCount":44,"cachedContentTokenCount":300}}"#;
+        let event = usage_from_message_json(body).unwrap();
+        assert_eq!(event.model.as_deref(), Some("gemini-2.5-flash"));
+        assert_eq!(event.usage.input_tokens, 600);
+        assert_eq!(event.usage.cache_read_input_tokens, 300);
+        assert_eq!(event.usage.output_tokens, 44);
     }
 }

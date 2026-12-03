@@ -1,9 +1,9 @@
 //! Native pass-through proxy: routing, pre-stream failover, OAuth refresh, quota capture.
 
 use crate::auth;
-use crate::error::{json_error, unauthorized};
+use crate::error::{bad_request, json_error, unauthorized};
 use crate::state::HubState;
-use crate::{FORWARDED_HEADER, NODE_HEADER, SESSION_HEADER};
+use crate::{FORWARDED_HEADER, NODE_HEADER, PROVIDER_HEADER, SESSION_HEADER};
 use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, State};
@@ -12,17 +12,22 @@ use chrono::{DateTime, Duration, Utc};
 use futures_util::Stream;
 use http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 use switchgear_core::{
-    AccountCredentials, AccountId, ClusterRole, LiveFlowEvent, ModelInfo, ProviderAdapter,
-    ProviderError, ProviderKind, ProxyBodyStream, ProxyRequest, ProxyResponse, QuotaSnapshot,
-    RoutingRequest, WindowStatus,
+    AccountCredentials, AccountId, AccountRecord, ClusterRole, LiveFlowEvent, ModelInfo,
+    ProviderAdapter, ProviderError, ProviderKind, ProxyBodyStream, ProxyRequest, ProxyResponse,
+    QuotaSnapshot, RoutingRequest, WindowStatus,
 };
-use switchgear_providers::{FALLBACK_MODELS, UsageHandle, tap_usage, usage_from_message_json};
+use switchgear_providers::{
+    FALLBACK_MODELS, GEMINI_FALLBACK_MODELS, OPENAI_FALLBACK_MODELS, OPENROUTER_FALLBACK_MODELS,
+    TYPESAFE_FALLBACK_MODELS, UsageHandle, VERCEL_FALLBACK_MODELS, XAI_FALLBACK_MODELS, tap_usage,
+    usage_from_message_json,
+};
 use switchgear_scheduler::RequestTelemetryInput;
 
 /// Refresh OAuth access tokens this close to expiry.
@@ -37,9 +42,101 @@ const PASSTHROUGH_ACCOUNT_ID: &str = "passthrough";
 /// Synthetic client name used for Transparent Pass-Through Mode telemetry.
 const PASSTHROUGH_CLIENT_NAME: &str = "local-cli";
 
+#[derive(Debug, Clone, Copy)]
+enum ProxyRoute {
+    Anthropic,
+    OpenAiWire,
+    Gemini,
+    Typesafe,
+}
+
 /// `POST /v1/messages`, `POST /v1/messages/count_tokens`.
 pub(crate) async fn proxy(
     State(state): State<Arc<HubState>>,
+    extensions: Extensions,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_proxy(
+        ProxyRoute::Anthropic,
+        state,
+        extensions,
+        method,
+        uri,
+        headers,
+        body,
+    )
+    .await
+}
+
+/// `POST /v1/responses`, `POST /v1/chat/completions`.
+pub(crate) async fn proxy_openai_wire(
+    State(state): State<Arc<HubState>>,
+    extensions: Extensions,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_proxy(
+        ProxyRoute::OpenAiWire,
+        state,
+        extensions,
+        method,
+        uri,
+        headers,
+        body,
+    )
+    .await
+}
+
+/// `ANY /v1beta/{*rest}` (Google Gemini API).
+pub(crate) async fn proxy_gemini(
+    State(state): State<Arc<HubState>>,
+    extensions: Extensions,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_proxy(
+        ProxyRoute::Gemini,
+        state,
+        extensions,
+        method,
+        uri,
+        headers,
+        body,
+    )
+    .await
+}
+
+/// `ANY /v1/typesafe/{*rest}` (TypeSafe AI / Jev).
+pub(crate) async fn proxy_typesafe(
+    State(state): State<Arc<HubState>>,
+    extensions: Extensions,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_proxy(
+        ProxyRoute::Typesafe,
+        state,
+        extensions,
+        method,
+        uri,
+        headers,
+        body,
+    )
+    .await
+}
+
+async fn handle_proxy(
+    route: ProxyRoute,
+    state: Arc<HubState>,
     extensions: Extensions,
     method: Method,
     uri: Uri,
@@ -56,33 +153,185 @@ pub(crate) async fn proxy(
         {
             return resp;
         }
-        return serve_locally(&state, &caller, method, path_and_query, headers, body).await;
+        return serve_locally(
+            &state,
+            route,
+            &caller,
+            method,
+            path_and_query,
+            headers,
+            body,
+        )
+        .await;
     }
 
     let peer_addr = extensions.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0);
     if auth::can_passthrough(&state, &headers, peer_addr) {
-        return serve_passthrough(&state, method, path_and_query, headers, body).await;
+        return serve_passthrough(&state, route, method, path_and_query, headers, body).await;
     }
 
     unauthorized()
 }
 
+/// Resolves which OpenAI-wire provider (`/v1/responses`, `/v1/chat/completions`) should handle a
+/// request based on the optional `x-switchgear-provider` header, model naming conventions, and
+/// enabled accounts in the pool.
+pub(crate) fn resolve_openai_wire_provider(
+    headers: &HeaderMap,
+    model: &str,
+    accounts: &[AccountRecord],
+) -> Result<ProviderKind, Box<Response>> {
+    if let Some(raw_val) = headers.get(PROVIDER_HEADER) {
+        let raw = raw_val.to_str().map_err(|_| {
+            Box::new(bad_request(
+                "x-switchgear-provider header must be valid UTF-8",
+            ))
+        })?;
+        return parse_openai_wire_provider_header(raw);
+    }
+
+    let has_enabled = |kind: ProviderKind| {
+        accounts
+            .iter()
+            .any(|a| a.config.enabled && a.config.provider == kind)
+    };
+
+    let model_trimmed = model.trim();
+    if model_trimmed.to_ascii_lowercase().starts_with("grok") && has_enabled(ProviderKind::Xai) {
+        return Ok(ProviderKind::Xai);
+    }
+
+    if model_trimmed.contains('/') {
+        for kind in [
+            ProviderKind::OpenRouter,
+            ProviderKind::Vercel,
+            ProviderKind::OpenAiCompat,
+            ProviderKind::OpenAi,
+        ] {
+            if has_enabled(kind) {
+                return Ok(kind);
+            }
+        }
+        return Ok(ProviderKind::OpenAi);
+    }
+
+    for kind in [
+        ProviderKind::OpenAi,
+        ProviderKind::Xai,
+        ProviderKind::OpenRouter,
+        ProviderKind::Vercel,
+        ProviderKind::OpenAiCompat,
+    ] {
+        if has_enabled(kind) {
+            return Ok(kind);
+        }
+    }
+    Ok(ProviderKind::OpenAi)
+}
+
+fn parse_openai_wire_provider_header(raw: &str) -> Result<ProviderKind, Box<Response>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "openai" | "codex" => Ok(ProviderKind::OpenAi),
+        "xai" | "grok" => Ok(ProviderKind::Xai),
+        "openrouter" => Ok(ProviderKind::OpenRouter),
+        "vercel" => Ok(ProviderKind::Vercel),
+        "openai-compat" | "openai_compat" | "custom" => Ok(ProviderKind::OpenAiCompat),
+        _ => Err(Box::new(bad_request(format!(
+            "invalid x-switchgear-provider {raw:?}; expected openai, codex, xai, grok, openrouter, vercel, openai-compat, or custom"
+        )))),
+    }
+}
+
+/// Extracts the model name from `/v1beta/models/<model>:<action>` or `/v1beta/models/<model>`,
+/// defaulting to `"gemini"` if absent.
+pub(crate) fn extract_gemini_model(path_and_query: &str) -> String {
+    let path = path_and_query.split('?').next().unwrap_or(path_and_query);
+    if let Some(after) = path.strip_prefix("/v1beta/models/") {
+        let segment = after.split('/').next().unwrap_or("");
+        let model = segment.split(':').next().unwrap_or("").trim();
+        if !model.is_empty() {
+            return model.to_string();
+        }
+    }
+    "gemini".to_string()
+}
+
+/// Strips the `/v1/typesafe` mount prefix while preserving the rest of the path and query string.
+pub(crate) fn strip_typesafe_prefix(path_and_query: &str) -> String {
+    let stripped = path_and_query
+        .strip_prefix("/v1/typesafe")
+        .unwrap_or(path_and_query);
+    if stripped.is_empty() || stripped.starts_with('?') {
+        format!("/{stripped}")
+    } else if stripped.starts_with('/') {
+        stripped.to_string()
+    } else {
+        format!("/{stripped}")
+    }
+}
+
+/// Resolves `(provider, model, upstream_path_and_query)` for a route.
+fn resolve_route_target(
+    route: ProxyRoute,
+    headers: &HeaderMap,
+    path_and_query: String,
+    parsed_body: Option<&Value>,
+    accounts: &[AccountRecord],
+) -> Result<(ProviderKind, String, String), Box<Response>> {
+    let body_model = parsed_body
+        .and_then(|v| v.get("model"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    match route {
+        ProxyRoute::Anthropic => Ok((ProviderKind::Anthropic, body_model, path_and_query)),
+        ProxyRoute::OpenAiWire => {
+            let provider = resolve_openai_wire_provider(headers, &body_model, accounts)?;
+            Ok((provider, body_model, path_and_query))
+        }
+        ProxyRoute::Gemini => {
+            let model = extract_gemini_model(&path_and_query);
+            Ok((ProviderKind::Gemini, model, path_and_query))
+        }
+        ProxyRoute::Typesafe => {
+            let model = if body_model.is_empty() {
+                "jev".to_string()
+            } else {
+                body_model
+            };
+            let upstream_path = strip_typesafe_prefix(&path_and_query);
+            Ok((ProviderKind::Typesafe, model, upstream_path))
+        }
+    }
+}
+
 /// Transparent Pass-Through Mode: forwards an unmodified local CLI request straight to the
-/// upstream provider using the caller's own `Authorization` / `x-api-key` headers without
-/// storing or logging them, while capturing full TTFT, prompt-cache, quota, and flow telemetry.
+/// upstream provider using the caller's own `Authorization` / `x-api-key` / `x-goog-api-key`
+/// headers without storing or logging them, while capturing full TTFT, prompt-cache, quota,
+/// and flow telemetry.
 async fn serve_passthrough(
     state: &Arc<HubState>,
+    route: ProxyRoute,
     method: Method,
     path_and_query: String,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let model = serde_json::from_slice::<Value>(&body)
-        .ok()
-        .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string))
-        .unwrap_or_default();
+    let parsed_body = serde_json::from_slice::<Value>(&body).ok();
+    let accounts = state.store.list_accounts();
+    let (provider, model, upstream_path_and_query) = match resolve_route_target(
+        route,
+        &headers,
+        path_and_query,
+        parsed_body.as_ref(),
+        &accounts,
+    ) {
+        Ok(target) => target,
+        Err(resp) => return *resp,
+    };
+    drop(parsed_body);
 
-    let Some(adapter) = state.providers.get(ProviderKind::Anthropic) else {
+    let Some(adapter) = state.providers.get(provider) else {
         return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "provider_unavailable",
@@ -92,7 +341,7 @@ async fn serve_passthrough(
 
     let req = ProxyRequest {
         method,
-        path_and_query,
+        path_and_query: upstream_path_and_query,
         headers: headers.clone(),
         body,
         model: (!model.is_empty()).then(|| model.clone()),
@@ -128,6 +377,7 @@ async fn serve_passthrough(
             }
             tracing::info!(
                 mode = "passthrough",
+                provider = %provider,
                 model = %model,
                 status = %resp.status,
                 "proxied"
@@ -144,7 +394,7 @@ async fn serve_passthrough(
             into_response(state, ctx, resp)
         }
         Err(err) => {
-            tracing::warn!(mode = "passthrough", error = %err, "upstream passthrough request failed");
+            tracing::warn!(mode = "passthrough", provider = %provider, error = %err, "upstream passthrough request failed");
             json_error(
                 StatusCode::BAD_GATEWAY,
                 "upstream_error",
@@ -197,6 +447,7 @@ async fn forward_to_primary(
 
 async fn serve_locally(
     state: &Arc<HubState>,
+    route: ProxyRoute,
     caller: &auth::Caller,
     method: Method,
     path_and_query: String,
@@ -204,12 +455,17 @@ async fn serve_locally(
     body: Bytes,
 ) -> Response {
     let parsed: Option<Value> = serde_json::from_slice(&body).ok();
-    let model = parsed
-        .as_ref()
-        .and_then(|v| v.get("model"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let initial_accounts = state.store.list_accounts();
+    let (provider, model, upstream_path_and_query) = match resolve_route_target(
+        route,
+        &headers,
+        path_and_query,
+        parsed.as_ref(),
+        &initial_accounts,
+    ) {
+        Ok(target) => target,
+        Err(resp) => return *resp,
+    };
     let session_key = if state.config.routing.session_affinity {
         derive_session_key(&headers, parsed.as_ref())
     } else {
@@ -224,7 +480,6 @@ async fn serve_locally(
     };
     drop(parsed);
 
-    let provider = ProviderKind::Anthropic;
     let Some(adapter) = state.providers.get(provider) else {
         return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -259,10 +514,10 @@ async fn serve_locally(
             .is_some_and(|prev| prev != &decision.account_id);
         tried += 1;
         let id = decision.account_id;
-        let account_label = accounts
-            .iter()
-            .find(|a| a.config.id == id)
-            .map_or_else(|| id.to_string(), |a| a.config.label.clone());
+        let account_record = accounts.iter().find(|a| a.config.id == id);
+        let account_label =
+            account_record.map_or_else(|| id.to_string(), |a| a.config.label.clone());
+        let account_base_url = account_record.and_then(|a| a.config.base_url.clone());
 
         let Some(creds) = state.store.get_credentials(&id) else {
             tracing::warn!(account = %id, "account has no credentials; skipping");
@@ -289,11 +544,11 @@ async fn serve_locally(
 
         let req = ProxyRequest {
             method: method.clone(),
-            path_and_query: path_and_query.clone(),
+            path_and_query: upstream_path_and_query.clone(),
             headers: headers.clone(),
             body: body.clone(),
             model: (!model.is_empty()).then(|| model.clone()),
-            base_url: None,
+            base_url: account_base_url,
         };
         // Taken before the request goes out: a cooldown recorded after this instant (by a
         // concurrent request) is newer than this request's outcome and must survive it.
@@ -321,7 +576,7 @@ async fn serve_locally(
                         cache_hit_rate: None,
                     });
                 }
-                tracing::info!(account = %id, model = %model, status = %resp.status, "proxied");
+                tracing::info!(account = %id, provider = %provider, model = %model, status = %resp.status, "proxied");
                 let ctx = TelemetryContext {
                     account_id: id,
                     client_name,
@@ -334,12 +589,16 @@ async fn serve_locally(
                 return into_response(state, ctx, resp);
             }
             Err(err) if err.is_retryable_failover() => {
-                tracing::warn!(account = %id, error = %err, "pre-stream failure; failing over");
+                tracing::warn!(account = %id, provider = %provider, error = %err, "pre-stream failure; failing over");
                 handle_retryable(state, &id, err, Utc::now());
                 exclude.push(id);
             }
+            Err(ProviderError::UpstreamClientError { status, message }) => {
+                tracing::debug!(account = %id, provider = %provider, %status, error = %message, "upstream rejected client request");
+                return json_error(status, "upstream_client_error", message);
+            }
             Err(err) => {
-                tracing::warn!(account = %id, error = %err, "upstream request failed");
+                tracing::warn!(account = %id, provider = %provider, error = %err, "upstream request failed");
                 record_failure(state, &id, "upstream request failed", None);
                 return json_error(
                     StatusCode::BAD_GATEWAY,
@@ -793,17 +1052,68 @@ fn into_response(state: &Arc<HubState>, ctx: TelemetryContext, resp: ProxyRespon
     out
 }
 
-/// Static model list for `/v1/models` (and the compat shim).
-pub(crate) fn model_infos() -> Vec<ModelInfo> {
-    FALLBACK_MODELS
+fn tuple_models(provider: ProviderKind, entries: &[(&str, &str)]) -> Vec<ModelInfo> {
+    entries
         .iter()
-        .map(|id| ModelInfo {
+        .map(|(id, owned_by)| ModelInfo {
             id: (*id).to_string(),
-            provider: ProviderKind::Anthropic,
-            owned_by: "anthropic".into(),
+            provider,
+            owned_by: (*owned_by).to_string(),
             created: 0,
         })
         .collect()
+}
+
+fn fallback_models_for_provider(kind: ProviderKind) -> Vec<ModelInfo> {
+    match kind {
+        ProviderKind::Anthropic => FALLBACK_MODELS
+            .iter()
+            .map(|id| ModelInfo {
+                id: (*id).to_string(),
+                provider: ProviderKind::Anthropic,
+                owned_by: "anthropic".into(),
+                created: 0,
+            })
+            .collect(),
+        ProviderKind::OpenAi => tuple_models(ProviderKind::OpenAi, OPENAI_FALLBACK_MODELS),
+        ProviderKind::Gemini => tuple_models(ProviderKind::Gemini, GEMINI_FALLBACK_MODELS),
+        ProviderKind::Xai => tuple_models(ProviderKind::Xai, XAI_FALLBACK_MODELS),
+        ProviderKind::OpenRouter => {
+            tuple_models(ProviderKind::OpenRouter, OPENROUTER_FALLBACK_MODELS)
+        }
+        ProviderKind::Vercel => tuple_models(ProviderKind::Vercel, VERCEL_FALLBACK_MODELS),
+        ProviderKind::Typesafe => tuple_models(ProviderKind::Typesafe, TYPESAFE_FALLBACK_MODELS),
+        ProviderKind::OpenAiCompat => Vec::new(),
+    }
+}
+
+/// Aggregated, deduplicated model list across all providers with enabled accounts
+/// (falling back to Anthropic's static list when no accounts are configured yet).
+pub(crate) fn model_infos_for_accounts(accounts: &[AccountRecord]) -> Vec<ModelInfo> {
+    let enabled_providers: BTreeSet<ProviderKind> = accounts
+        .iter()
+        .filter(|a| a.config.enabled)
+        .map(|a| a.config.provider)
+        .collect();
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push_provider = |kind: ProviderKind| {
+        for model in fallback_models_for_provider(kind) {
+            if seen.insert(model.id.clone()) {
+                out.push(model);
+            }
+        }
+    };
+
+    if enabled_providers.is_empty() {
+        push_provider(ProviderKind::Anthropic);
+    } else {
+        for kind in enabled_providers {
+            push_provider(kind);
+        }
+    }
+    out
 }
 
 /// `GET /v1/models` when the compat shim is off: a list readable by both Anthropic-style
@@ -815,7 +1125,8 @@ pub(crate) async fn list_models(
     if !auth::is_client(&state, &headers) {
         return unauthorized();
     }
-    let data: Vec<Value> = model_infos()
+    let accounts = state.store.list_accounts();
+    let data: Vec<Value> = model_infos_for_accounts(&accounts)
         .into_iter()
         .map(|m| {
             json!({
@@ -825,6 +1136,7 @@ pub(crate) async fn list_models(
                 "display_name": m.id,
                 "created": m.created,
                 "owned_by": m.owned_by,
+                "provider": m.provider,
             })
         })
         .collect();
@@ -915,5 +1227,157 @@ mod tests {
             &AccountCredentials::ApiKey(SecretString::new("k")),
             now
         ));
+    }
+
+    fn dummy_account(id: &str, provider: ProviderKind, enabled: bool) -> AccountRecord {
+        use switchgear_core::{AccountConfig, AccountHealth, CredentialVersion};
+        AccountRecord {
+            config: AccountConfig {
+                id: AccountId::new(id),
+                provider,
+                label: id.into(),
+                email: None,
+                capacity_weight: 1.0,
+                priority: 100,
+                allow_overage: false,
+                enabled,
+                has_session_limit: None,
+                tags: Vec::new(),
+                base_url: None,
+            },
+            quota: QuotaSnapshot::default(),
+            health: AccountHealth::default(),
+            version: CredentialVersion::default(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            last_refresh: None,
+            auth_type: "api_key".into(),
+        }
+    }
+
+    #[test]
+    fn openai_wire_provider_resolution_rules() {
+        let accounts = vec![
+            dummy_account("oa", ProviderKind::OpenAi, true),
+            dummy_account("xa", ProviderKind::Xai, true),
+            dummy_account("or", ProviderKind::OpenRouter, true),
+            dummy_account("vc", ProviderKind::Vercel, true),
+            dummy_account("oc", ProviderKind::OpenAiCompat, true),
+        ];
+
+        // Explicit header wins (with aliases), invalid header is rejected with 400.
+        for (val, expected) in [
+            ("openai", ProviderKind::OpenAi),
+            ("codex", ProviderKind::OpenAi),
+            ("xai", ProviderKind::Xai),
+            ("grok", ProviderKind::Xai),
+            ("openrouter", ProviderKind::OpenRouter),
+            ("vercel", ProviderKind::Vercel),
+            ("openai-compat", ProviderKind::OpenAiCompat),
+            ("custom", ProviderKind::OpenAiCompat),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(PROVIDER_HEADER, HeaderValue::from_str(val).unwrap());
+            assert_eq!(
+                resolve_openai_wire_provider(&h, "gpt-5", &accounts).unwrap(),
+                expected
+            );
+        }
+        for bad in ["anthropic", "gemini", "typesafe", "unknown", ""] {
+            let mut h = HeaderMap::new();
+            h.insert(PROVIDER_HEADER, HeaderValue::from_str(bad).unwrap());
+            let err = resolve_openai_wire_provider(&h, "gpt-5", &accounts).unwrap_err();
+            assert_eq!(err.status(), StatusCode::BAD_REQUEST, "{bad:?}");
+        }
+
+        // Model heuristics without header.
+        let empty = HeaderMap::new();
+        assert_eq!(
+            resolve_openai_wire_provider(&empty, "grok-4.7", &accounts).unwrap(),
+            ProviderKind::Xai
+        );
+        assert_eq!(
+            resolve_openai_wire_provider(&empty, "GROK-4-fast", &accounts).unwrap(),
+            ProviderKind::Xai
+        );
+        assert_eq!(
+            resolve_openai_wire_provider(&empty, "openai/gpt-5", &accounts).unwrap(),
+            ProviderKind::OpenRouter
+        );
+        assert_eq!(
+            resolve_openai_wire_provider(&empty, "gpt-5.3-codex", &accounts).unwrap(),
+            ProviderKind::OpenAi
+        );
+
+        // Slash model falls back OpenRouter -> Vercel -> OpenAiCompat -> OpenAi.
+        let no_or = vec![
+            dummy_account("vc", ProviderKind::Vercel, true),
+            dummy_account("oc", ProviderKind::OpenAiCompat, true),
+        ];
+        assert_eq!(
+            resolve_openai_wire_provider(&empty, "anthropic/claude-sonnet-4.5", &no_or).unwrap(),
+            ProviderKind::Vercel
+        );
+        let only_compat = vec![dummy_account("oc", ProviderKind::OpenAiCompat, true)];
+        assert_eq!(
+            resolve_openai_wire_provider(&empty, "local/llama", &only_compat).unwrap(),
+            ProviderKind::OpenAiCompat
+        );
+        assert_eq!(
+            resolve_openai_wire_provider(&empty, "llama3", &only_compat).unwrap(),
+            ProviderKind::OpenAiCompat
+        );
+
+        // Disabled accounts are ignored; empty pool defaults to OpenAi.
+        let disabled = vec![dummy_account("xa", ProviderKind::Xai, false)];
+        assert_eq!(
+            resolve_openai_wire_provider(&empty, "grok-4", &disabled).unwrap(),
+            ProviderKind::OpenAi
+        );
+    }
+
+    #[test]
+    fn gemini_model_and_typesafe_prefix_helpers() {
+        assert_eq!(
+            extract_gemini_model("/v1beta/models/gemini-4-neon:generateContent"),
+            "gemini-4-neon"
+        );
+        assert_eq!(
+            extract_gemini_model("/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"),
+            "gemini-2.5-pro"
+        );
+        assert_eq!(
+            extract_gemini_model("/v1beta/models/gemini-2.5-flash"),
+            "gemini-2.5-flash"
+        );
+        assert_eq!(extract_gemini_model("/v1beta/models"), "gemini");
+        assert_eq!(extract_gemini_model("/v1beta/cachedContents"), "gemini");
+
+        assert_eq!(
+            strip_typesafe_prefix("/v1/typesafe/v1/system-one"),
+            "/v1/system-one"
+        );
+        assert_eq!(
+            strip_typesafe_prefix("/v1/typesafe/v1/system-one?stream=true&a=1"),
+            "/v1/system-one?stream=true&a=1"
+        );
+        assert_eq!(strip_typesafe_prefix("/v1/typesafe/"), "/");
+    }
+
+    #[test]
+    fn model_aggregation_deduplicates_across_enabled_providers() {
+        let accounts = vec![
+            dummy_account("a", ProviderKind::OpenRouter, true),
+            dummy_account("b", ProviderKind::Vercel, true),
+            dummy_account("c", ProviderKind::Gemini, true),
+            dummy_account("d", ProviderKind::Xai, false),
+        ];
+        let models = model_infos_for_accounts(&accounts);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        // `openai/gpt-5` appears in both OpenRouter and Vercel fallbacks -> deduplicated.
+        assert_eq!(ids.iter().filter(|&&id| id == "openai/gpt-5").count(), 1);
+        assert!(ids.contains(&"gemini-2.5-pro"));
+        // Disabled xAI provider is not included.
+        assert!(!ids.contains(&"grok-4"));
     }
 }

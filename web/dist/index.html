@@ -46,6 +46,7 @@
         <div id="telemetry-strip" class="telemetry-grid">
           <p class="empty">Waiting for pool telemetry…</p>
         </div>
+        <div id="sensors-strip" class="sensors-strip" hidden></div>
       </section>
 
       <section class="panel board" aria-labelledby="board-title">
@@ -146,9 +147,13 @@
             <span>Provider</span>
             <select id="api-key-provider" name="provider">
               <option value="anthropic" selected>Anthropic (x-api-key)</option>
-              <option value="openai">OpenAI</option>
-              <option value="gemini">Gemini / Vertex</option>
-              <option value="xai">xAI</option>
+              <option value="openai">OpenAI / Codex</option>
+              <option value="gemini">Google Gemini (x-goog-api-key)</option>
+              <option value="xai">xAI (Grok)</option>
+              <option value="openrouter">OpenRouter</option>
+              <option value="vercel">Vercel AI Gateway</option>
+              <option value="typesafe">TypeSafe Jev</option>
+              <option value="openai-compat">Custom OpenAI-Compatible</option>
             </select>
           </label>
           <label class="dialog-field dialog-field-narrow" for="api-key-capacity">
@@ -163,6 +168,10 @@
         <label class="dialog-field" for="api-key-secret">
           <span>API key</span>
           <input type="password" id="api-key-secret" name="api_key" required autocomplete="off" spellcheck="false" placeholder="sk-ant-…" />
+        </label>
+        <label class="dialog-field" for="api-key-base-url">
+          <span>Base URL (optional)</span>
+          <input type="text" id="api-key-base-url" name="base_url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://api.anthropic.com" />
         </label>
         <label class="dialog-field" for="api-key-tags">
           <span>Tags (optional, comma-separated)</span>

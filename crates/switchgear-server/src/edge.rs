@@ -14,7 +14,7 @@ use switchgear_cluster::EdgeForwarder;
 use switchgear_core::{EdgeConfig, SecretString};
 
 /// Path prefixes an edge forwards to the hubs.
-const FORWARDED_PREFIXES: [&str; 3] = ["/v1/", "/v0/", "/api/"];
+const FORWARDED_PREFIXES: [&str; 4] = ["/v1/", "/v1beta/", "/v0/", "/api/"];
 
 struct EdgeState {
     forwarder: Arc<EdgeForwarder>,
@@ -35,9 +35,9 @@ pub fn build_edge_router(forwarder: Arc<EdgeForwarder>, node_id: String) -> Rout
 }
 
 /// Edge router. With `client_key` (set by `switchgear edge set-key`), requests to `/v1/*`
-/// carry that key upstream in place of whatever the local client sent, so local agents can
-/// use a placeholder token. `/api/*` and `/v0/*` always pass the client's own headers,
-/// since they need the management key.
+/// and `/v1beta/*` carry that key upstream in place of whatever the local client sent, so
+/// local agents can use a placeholder token. `/api/*` and `/v0/*` always pass the client's
+/// own headers, since they need the management key.
 pub fn build_edge_router_with_key(
     forwarder: Arc<EdgeForwarder>,
     node_id: String,
@@ -83,11 +83,12 @@ async fn forward(
         .path_and_query()
         .map_or_else(|| path.to_string(), |pq| pq.as_str().to_string());
     let mut headers = headers;
-    if path.starts_with("/v1/")
+    if (path.starts_with("/v1/") || path.starts_with("/v1beta/"))
         && let Some(key) = &state.client_key
         && let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", key.expose_secret()))
     {
         headers.remove("x-api-key");
+        headers.remove("x-goog-api-key");
         headers.insert(header::AUTHORIZATION, value);
     }
     match state

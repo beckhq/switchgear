@@ -29,7 +29,7 @@ pub use background::{BackgroundTasks, shutdown_signal, spawn_hub_background_task
 pub use edge::{build_edge_router, build_edge_router_with_key, edge_forwarder};
 pub use error::ServerError;
 pub use router::{build_hub_router, serve};
-pub use state::HubState;
+pub use state::{HubState, refresh_sensors};
 pub use switchgear_core::SwitchgearConfig;
 
 /// Response header naming the hub that served a proxied request (non-secret).
@@ -39,6 +39,8 @@ pub const NODE_HEADER: &str = "x-switchgear-node";
 pub const FORWARDED_HEADER: &str = "x-switchgear-forwarded-by";
 /// Optional client-supplied session key for sticky prompt-cache affinity.
 pub const SESSION_HEADER: &str = "x-switchgear-session";
+/// Optional client-supplied provider override for OpenAI-wire routes (`/v1/responses`, `/v1/chat/completions`).
+pub const PROVIDER_HEADER: &str = "x-switchgear-provider";
 /// Largest request body accepted on proxy routes (long contexts with images).
 pub const MAX_PROXY_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// How long an edge (or a Standby forwarding to its Primary) waits for a hub's response

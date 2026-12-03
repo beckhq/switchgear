@@ -94,6 +94,12 @@ pub(crate) fn api_key(headers: &HeaderMap) -> Option<&str> {
     (!value.is_empty()).then_some(value)
 }
 
+/// `x-goog-api-key: <token>`.
+pub(crate) fn goog_api_key(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get("x-goog-api-key")?.to_str().ok()?.trim();
+    (!value.is_empty()).then_some(value)
+}
+
 /// Proxy routes accept a client key or the management key, as a bearer token or `x-api-key`.
 /// Every presented key is checked against every stored key, without stopping early.
 pub(crate) fn is_client(state: &HubState, headers: &HeaderMap) -> bool {
@@ -118,16 +124,17 @@ pub fn is_loopback_host(host: &str) -> bool {
     stripped.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// True when the request carries an upstream provider auth header (`Authorization: Bearer …` or `x-api-key`).
+/// True when the request carries an upstream provider auth header
+/// (`Authorization: Bearer …`, `x-api-key`, or `x-goog-api-key`).
 pub(crate) fn has_upstream_auth(headers: &HeaderMap) -> bool {
-    bearer(headers).is_some() || api_key(headers).is_some()
+    bearer(headers).is_some() || api_key(headers).is_some() || goog_api_key(headers).is_some()
 }
 
-/// True if any presented `Authorization: Bearer` or `x-api-key` value matches a switchgear
-/// client key or the management key. Used so conflicting switchgear keys fail closed (401)
-/// instead of being forwarded to an upstream provider in passthrough mode.
+/// True if any presented `Authorization: Bearer`, `x-api-key`, or `x-goog-api-key` value
+/// matches a switchgear client key or the management key. Used so conflicting or misplaced
+/// switchgear keys fail closed (401) instead of being forwarded upstream in passthrough mode.
 pub(crate) fn presents_switchgear_key(state: &HubState, headers: &HeaderMap) -> bool {
-    [bearer(headers), api_key(headers)]
+    [bearer(headers), api_key(headers), goog_api_key(headers)]
         .into_iter()
         .flatten()
         .any(|key| {
@@ -186,6 +193,16 @@ mod tests {
         assert!(bearer(&h).is_none());
         h.insert("x-api-key", HeaderValue::from_static(" k2 "));
         assert_eq!(api_key(&h), Some("k2"));
+        assert!(has_upstream_auth(&h));
+
+        let mut g = HeaderMap::new();
+        assert!(!has_upstream_auth(&g));
+        g.insert("x-goog-api-key", HeaderValue::from_static("  "));
+        assert!(goog_api_key(&g).is_none());
+        assert!(!has_upstream_auth(&g));
+        g.insert("x-goog-api-key", HeaderValue::from_static(" AIza-test "));
+        assert_eq!(goog_api_key(&g), Some("AIza-test"));
+        assert!(has_upstream_auth(&g));
     }
 
     #[test]

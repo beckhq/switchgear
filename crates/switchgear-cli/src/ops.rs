@@ -1,4 +1,4 @@
-//! Day-2 commands: `status`, `forecast`, `telemetry`, `route`, `keys`, `accounts`, `login`,
+//! Day-2 commands: `status`, `forecast`, `telemetry`, `sensors`, `route`, `keys`, `accounts`, `login`,
 //! `peer status|failback|promote|drill`.
 
 use crate::client::{Api, healthz, local_hub, open_existing_store, open_store, segment};
@@ -380,6 +380,71 @@ pub async fn telemetry(config_path: &Path, json_out: bool, url: Option<&str>) ->
     Ok(())
 }
 
+pub async fn sensors(
+    config_path: &Path,
+    refresh: bool,
+    json_out: bool,
+    url: Option<&str>,
+) -> Result<()> {
+    let config = load_config(config_path)?;
+    let api = Api::new(&config, url)?;
+    let resp = if refresh {
+        api.post("/sensors/refresh", &json!({})).await?
+    } else {
+        api.get("/sensors").await?
+    };
+    if json_out {
+        return print_json(&resp);
+    }
+
+    let list = resp["sensors"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        println!(
+            "no external CLI sensors enabled (configure [sensors.antigravity] in config.toml)"
+        );
+        return Ok(());
+    }
+
+    for (idx, s) in list.iter().enumerate() {
+        if idx > 0 {
+            println!();
+        }
+        let label = s["label"]
+            .as_str()
+            .or_else(|| s["id"].as_str())
+            .unwrap_or("sensor");
+        let status = s["status"].as_str().unwrap_or("unknown");
+        let overall = s["overall_remaining_pct"]
+            .as_f64()
+            .map_or_else(String::new, |pct| format!("  {pct:.1}% left"));
+        println!("{label}  [{status}]{overall}");
+        if let Some(err_msg) = s["error"].as_str().filter(|e| !e.trim().is_empty()) {
+            println!("  error: {err_msg}");
+        }
+        let buckets = s["buckets"].as_array().cloned().unwrap_or_default();
+        if !buckets.is_empty() {
+            println!("  {:<26} {:>9}  RESET", "BUCKET", "LEFT");
+            for b in &buckets {
+                let name = b["name"].as_str().unwrap_or("?");
+                let left = b["remaining_pct"]
+                    .as_f64()
+                    .map_or_else(|| "—".to_string(), |p| format!("{p:.1}%"));
+                let reset = b["reset_hint"]
+                    .as_str()
+                    .or_else(|| b["reset_at"].as_str())
+                    .unwrap_or("—");
+                println!("  {name:<26} {left:>9}  {reset}");
+            }
+        } else if let Some(summary) = s["raw_summary"].as_str().filter(|v| !v.trim().is_empty()) {
+            let first_line = summary.lines().next().unwrap_or_default().trim();
+            if !first_line.is_empty() {
+                println!("  {first_line}");
+            }
+        }
+    }
+    Ok(())
+}
+
 // ----- route ----------------------------------------------------------------------------
 
 pub async fn route_explain(
@@ -595,22 +660,55 @@ pub async fn keys_list(config_path: &Path, json_out: bool) -> Result<()> {
 pub struct AddKeyArgs {
     pub provider: String,
     pub label: String,
+    pub base_url: Option<String>,
     pub capacity: Option<f64>,
     pub allow_overage: bool,
     pub tags: Vec<String>,
     pub api_key_stdin: bool,
 }
 
-fn parse_provider_arg(raw: &str) -> Result<ProviderKind> {
+pub(crate) fn parse_provider_arg(raw: &str) -> Result<ProviderKind> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "anthropic" | "claude" => Ok(ProviderKind::Anthropic),
         "openai" | "codex" => Ok(ProviderKind::OpenAi),
-        "gemini" => Ok(ProviderKind::Gemini),
+        "gemini" | "google" => Ok(ProviderKind::Gemini),
         "xai" | "grok" => Ok(ProviderKind::Xai),
+        "openrouter" => Ok(ProviderKind::OpenRouter),
+        "vercel" => Ok(ProviderKind::Vercel),
+        "typesafe" | "jev" => Ok(ProviderKind::Typesafe),
+        "openai-compat" | "openai_compat" | "custom" => Ok(ProviderKind::OpenAiCompat),
         other => err(format!(
-            "unknown provider {other:?} (expected anthropic, openai, gemini, or xai)"
+            "unknown provider {other:?} (expected anthropic, openai, gemini, xai, openrouter, vercel, typesafe, or openai-compat)"
         )),
     }
+}
+
+pub(crate) fn validate_base_url_arg(raw: Option<String>) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return err("--base-url must start with http:// or https://");
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| crate::util::CliError(format!("invalid --base-url: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return err("--base-url must use http:// or https://");
+    }
+    if parsed.host_str().is_none() {
+        return err("--base-url must include a host");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return err("--base-url must not embed credentials");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return err("--base-url must not contain query parameters or fragments");
+    }
+    Ok(Some(trimmed.trim_end_matches('/').to_string()))
 }
 
 pub async fn accounts_add_key(config_path: &Path, args: AddKeyArgs) -> Result<()> {
@@ -637,6 +735,7 @@ pub async fn accounts_add_key(config_path: &Path, args: AddKeyArgs) -> Result<()
     if !capacity.is_finite() || capacity <= 0.0 {
         return err("--capacity must be a positive number");
     }
+    let base_url = validate_base_url_arg(args.base_url)?;
 
     let key = if args.api_key_stdin || !stdin_is_terminal() {
         read_stdin_secret("API key")?
@@ -654,6 +753,9 @@ pub async fn accounts_add_key(config_path: &Path, args: AddKeyArgs) -> Result<()
                 "allow_overage": args.allow_overage,
                 "tags": args.tags,
             });
+            if let Some(url) = &base_url {
+                body["base_url"] = json!(url);
+            }
             let sent = api.post("/accounts/api-key", &body).await;
             wipe_json(&mut body);
             let record = sent?;
@@ -676,7 +778,7 @@ pub async fn accounts_add_key(config_path: &Path, args: AddKeyArgs) -> Result<()
                 enabled: true,
                 has_session_limit: None,
                 tags: args.tags,
-                base_url: None,
+                base_url,
             };
             store.upsert_account(account)?;
             store.update_credentials(&account_id, AccountCredentials::ApiKey(key))?;
@@ -1110,5 +1212,37 @@ mod tests {
             ..args
         };
         assert!(local_account_config(&bad, "x").is_err());
+    }
+
+    #[test]
+    fn parses_all_eight_providers_and_validates_base_url() {
+        for (raw, expected) in [
+            ("anthropic", ProviderKind::Anthropic),
+            ("claude", ProviderKind::Anthropic),
+            ("openai", ProviderKind::OpenAi),
+            ("codex", ProviderKind::OpenAi),
+            ("gemini", ProviderKind::Gemini),
+            ("google", ProviderKind::Gemini),
+            ("xai", ProviderKind::Xai),
+            ("grok", ProviderKind::Xai),
+            ("openrouter", ProviderKind::OpenRouter),
+            ("vercel", ProviderKind::Vercel),
+            ("typesafe", ProviderKind::Typesafe),
+            ("jev", ProviderKind::Typesafe),
+            ("openai-compat", ProviderKind::OpenAiCompat),
+            ("openai_compat", ProviderKind::OpenAiCompat),
+            ("custom", ProviderKind::OpenAiCompat),
+        ] {
+            assert_eq!(parse_provider_arg(raw).unwrap(), expected, "{raw}");
+        }
+        assert!(parse_provider_arg("bogus").is_err());
+
+        assert_eq!(validate_base_url_arg(None).unwrap(), None);
+        assert_eq!(
+            validate_base_url_arg(Some(" http://127.0.0.1:11434/ ".into())).unwrap(),
+            Some("http://127.0.0.1:11434".into())
+        );
+        assert!(validate_base_url_arg(Some("ftp://example.test".into())).is_err());
+        assert!(validate_base_url_arg(Some("https://user:pass@example.test".into())).is_err());
     }
 }

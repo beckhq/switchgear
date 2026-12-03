@@ -119,6 +119,19 @@ enum Commands {
         #[command(flatten)]
         cfg: ConfigArg,
     },
+    /// Read-only external CLI quota sensors (e.g. Antigravity `agy`)
+    Sensors {
+        /// Force an immediate refresh of configured external CLI sensors
+        #[arg(long)]
+        refresh: bool,
+        #[arg(long)]
+        json: bool,
+        /// Hub base URL (default: the local daemon); key from $SWITCHGEAR_MANAGEMENT_KEY
+        #[arg(long)]
+        url: Option<String>,
+        #[command(flatten)]
+        cfg: ConfigArg,
+    },
     /// Preflight checks: config, permissions, daemon, Tailscale, accounts, overage guard
     Doctor {
         #[arg(long)]
@@ -283,11 +296,14 @@ enum KeysAction {
 enum AccountsAction {
     /// Add an official provider API-key account (reads key from stdin or interactive prompt)
     AddKey {
-        /// Provider name (anthropic, openai, gemini, xai)
+        /// Provider name (anthropic, openai, gemini, xai, openrouter, vercel, typesafe, openai-compat)
         provider: String,
         /// Human-readable label for this account
         #[arg(long)]
         label: String,
+        /// Optional per-account upstream base URL override (e.g. Ollama, vLLM, or custom gateway)
+        #[arg(long)]
+        base_url: Option<String>,
         /// Relative plan/rate-limit capacity weight (default: 1.0)
         #[arg(long)]
         capacity: Option<f64>,
@@ -473,6 +489,15 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             let path = config_path(cfg.config.as_deref())?;
             ops::telemetry(&path, json, url.as_deref()).await?;
         }
+        Commands::Sensors {
+            refresh,
+            json,
+            url,
+            cfg,
+        } => {
+            let path = config_path(cfg.config.as_deref())?;
+            ops::sensors(&path, refresh, json, url.as_deref()).await?;
+        }
         Commands::Doctor { json, cfg } => {
             let path = config_path(cfg.config.as_deref())?;
             if !doctor::doctor(&path, json).await? {
@@ -522,6 +547,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 AccountsAction::AddKey {
                     provider,
                     label,
+                    base_url,
                     capacity,
                     allow_overage,
                     tags,
@@ -533,6 +559,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                         ops::AddKeyArgs {
                             provider,
                             label,
+                            base_url,
                             capacity,
                             allow_overage,
                             tags,
@@ -930,6 +957,7 @@ mod tests {
                     AccountsAction::AddKey {
                         provider,
                         label,
+                        base_url,
                         capacity,
                         allow_overage,
                         tags,
@@ -939,6 +967,7 @@ mod tests {
             } => {
                 assert_eq!(provider, "anthropic");
                 assert_eq!(label, "work-api");
+                assert!(base_url.is_none());
                 assert_eq!(capacity, Some(5.0));
                 assert!(allow_overage);
                 assert!(api_key_stdin);
@@ -981,6 +1010,63 @@ mod tests {
             cli.command,
             Commands::Hub {
                 passthrough: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_v02_add_key_base_url_and_sensors_commands() {
+        let cli = Cli::try_parse_from([
+            "switchgear",
+            "accounts",
+            "add-key",
+            "openai-compat",
+            "--label",
+            "local-vllm",
+            "--base-url",
+            "http://127.0.0.1:8000/v1",
+            "--api-key-stdin",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Accounts {
+                action:
+                    AccountsAction::AddKey {
+                        provider,
+                        label,
+                        base_url,
+                        api_key_stdin,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(provider, "openai-compat");
+                assert_eq!(label, "local-vllm");
+                assert_eq!(base_url.as_deref(), Some("http://127.0.0.1:8000/v1"));
+                assert!(api_key_stdin);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["switchgear", "sensors"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Sensors {
+                refresh: false,
+                json: false,
+                url: None,
+                ..
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["switchgear", "sensors", "--refresh", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Sensors {
+                refresh: true,
+                json: true,
+                url: None,
                 ..
             }
         ));

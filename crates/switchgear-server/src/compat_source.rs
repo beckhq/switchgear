@@ -1,6 +1,6 @@
 //! [`CompatDataSource`] backed by the hub's store and key checks.
 
-use crate::proxy::model_infos;
+use crate::proxy::model_infos_for_accounts;
 use crate::state::HubState;
 use std::sync::Arc;
 use switchgear_compat::{AccountRecord, CompatDataSource, ModelInfo};
@@ -13,7 +13,7 @@ impl CompatDataSource for HubCompatSource {
     }
 
     fn models(&self) -> Vec<ModelInfo> {
-        model_infos()
+        model_infos_for_accounts(&self.0.store.list_accounts())
     }
 
     fn verify_management_key(&self, candidate: &str) -> bool {

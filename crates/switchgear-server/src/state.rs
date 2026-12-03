@@ -8,7 +8,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use switchgear_cluster::{ClusterCoordinator, EdgeForwarder};
 use switchgear_core::{
-    AccountId, ClusterRole, EdgeConfig, LiveFlowEvent, SecretString, SwitchgearConfig,
+    AccountId, ClusterRole, EdgeConfig, ExternalSensorReading, LiveFlowEvent, SecretString,
+    SwitchgearConfig,
 };
 use switchgear_providers::anthropic_oauth::PkceChallenge;
 use switchgear_providers::{AnthropicProvider, ProviderRegistry};
@@ -31,6 +32,7 @@ pub struct HubState {
     pub store: Arc<FileStore>,
     pub scheduler: Arc<Mutex<Scheduler>>,
     pub telemetry: Arc<Mutex<TelemetryTracker>>,
+    pub sensors: Arc<Mutex<Vec<ExternalSensorReading>>>,
     pub flow_tx: tokio::sync::broadcast::Sender<LiveFlowEvent>,
     pub providers: Arc<ProviderRegistry>,
     pub coordinator: Option<Arc<ClusterCoordinator>>,
@@ -94,6 +96,7 @@ impl HubState {
             store,
             scheduler: Arc::new(Mutex::new(scheduler)),
             telemetry: Arc::new(Mutex::new(TelemetryTracker::new())),
+            sensors: Arc::new(Mutex::new(Vec::new())),
             flow_tx,
             providers,
             coordinator,
@@ -210,4 +213,16 @@ impl HubState {
         let mut logins = self.logins.lock().unwrap_or_else(|e| e.into_inner());
         logins.retain(|_, l| (now - l.created_at).num_seconds() < LOGIN_TTL_SECS);
     }
+}
+
+/// Polls configured read-only external CLI quota sensors and updates `state.sensors`.
+pub async fn refresh_sensors(state: &Arc<HubState>) -> Vec<ExternalSensorReading> {
+    let readings = if state.config.sensors.antigravity.enabled {
+        vec![switchgear_providers::poll_antigravity_sensor(&state.config.sensors.antigravity).await]
+    } else {
+        Vec::new()
+    };
+    let mut guard = state.sensors.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = readings.clone();
+    readings
 }
