@@ -18,6 +18,8 @@ pub struct SwitchgearConfig {
     #[serde(default)]
     pub compat: CompatConfig,
     #[serde(default)]
+    pub sensors: SensorsConfig,
+    #[serde(default)]
     pub observability: ObservabilityConfig,
 }
 
@@ -25,6 +27,66 @@ pub struct SwitchgearConfig {
 pub struct ProvidersConfig {
     #[serde(default)]
     pub anthropic: AnthropicProviderConfig,
+    #[serde(default)]
+    pub openai: UpstreamProviderConfig,
+    #[serde(default)]
+    pub gemini: UpstreamProviderConfig,
+    #[serde(default)]
+    pub xai: UpstreamProviderConfig,
+    #[serde(default)]
+    pub openrouter: UpstreamProviderConfig,
+    #[serde(default)]
+    pub vercel: UpstreamProviderConfig,
+    #[serde(default)]
+    pub typesafe: UpstreamProviderConfig,
+    #[serde(default)]
+    pub openai_compat: UpstreamProviderConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpstreamProviderConfig {
+    /// Optional upstream API base URL override.
+    #[serde(default)]
+    pub base_url: Option<String>,
+}
+
+/// Optional read-only external CLI quota sensors (e.g. `agy -p "/usage"`).
+/// Uses only documented vendor-supported CLI interfaces — never undocumented internal APIs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SensorsConfig {
+    #[serde(default)]
+    pub antigravity: AntigravitySensorConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AntigravitySensorConfig {
+    /// Poll the local unmodified `agy` CLI via `agy -p "/usage" --output-format json`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Path or binary name for the Antigravity CLI (default: `"agy"`).
+    #[serde(default)]
+    pub binary: Option<String>,
+    /// Display label on the dashboard (default: `"antigravity"`).
+    #[serde(default = "default_antigravity_label")]
+    pub label: String,
+    /// Polling interval in seconds (default: 300s / 5m).
+    #[serde(default = "default_sensor_interval_secs")]
+    pub interval_secs: u64,
+    /// Hard subprocess timeout in seconds (default: 20s).
+    #[serde(default = "default_sensor_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for AntigravitySensorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            binary: None,
+            label: default_antigravity_label(),
+            interval_secs: default_sensor_interval_secs(),
+            timeout_secs: default_sensor_timeout_secs(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -228,6 +290,15 @@ fn default_log_level() -> String {
 }
 fn default_event_buffer() -> usize {
     200
+}
+fn default_antigravity_label() -> String {
+    "antigravity".to_string()
+}
+fn default_sensor_interval_secs() -> u64 {
+    300
+}
+fn default_sensor_timeout_secs() -> u64 {
+    20
 }
 
 #[cfg(test)]

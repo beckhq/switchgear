@@ -26,6 +26,7 @@ fn account(id: &str) -> AccountConfig {
         enabled: true,
         has_session_limit: None,
         tags: Vec::new(),
+        base_url: None,
     }
 }
 

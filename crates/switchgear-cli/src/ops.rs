@@ -676,6 +676,7 @@ pub async fn accounts_add_key(config_path: &Path, args: AddKeyArgs) -> Result<()
                 enabled: true,
                 has_session_limit: None,
                 tags: args.tags,
+                base_url: None,
             };
             store.upsert_account(account)?;
             store.update_credentials(&account_id, AccountCredentials::ApiKey(key))?;
@@ -801,6 +802,7 @@ fn local_account_config(args: &LoginArgs, label: &str) -> Result<AccountConfig> 
         enabled: true,
         has_session_limit: None,
         tags: args.tags.clone(),
+        base_url: None,
     })
 }
 

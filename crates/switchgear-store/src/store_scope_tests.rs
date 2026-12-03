@@ -24,6 +24,7 @@ fn account(id: &str, tags: &[&str]) -> AccountConfig {
         enabled: true,
         has_session_limit: None,
         tags: tags.iter().map(|t| t.to_string()).collect(),
+        base_url: None,
     }
 }
 

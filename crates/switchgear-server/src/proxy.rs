@@ -96,6 +96,7 @@ async fn serve_passthrough(
         headers: headers.clone(),
         body,
         model: (!model.is_empty()).then(|| model.clone()),
+        base_url: None,
     };
     let started_at_instant = Instant::now();
     match adapter.proxy_passthrough(req, &headers).await {
@@ -292,6 +293,7 @@ async fn serve_locally(
             headers: headers.clone(),
             body: body.clone(),
             model: (!model.is_empty()).then(|| model.clone()),
+            base_url: None,
         };
         // Taken before the request goes out: a cooldown recorded after this instant (by a
         // concurrent request) is newer than this request's outcome and must survive it.

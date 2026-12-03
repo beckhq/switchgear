@@ -150,6 +150,7 @@ mod tests {
                 headers: http::HeaderMap::new(),
                 body: bytes::Bytes::new(),
                 model: None,
+                base_url: None,
             };
             let errors = [
                 adapter.proxy_request(&creds, req).await.err().unwrap(),

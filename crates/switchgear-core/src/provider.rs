@@ -52,6 +52,8 @@ pub struct ProxyRequest {
     pub headers: HeaderMap,
     pub body: Bytes,
     pub model: Option<String>,
+    /// Optional per-account upstream base URL override (e.g. for custom `openai-compat` endpoints).
+    pub base_url: Option<String>,
 }
 
 /// Streaming response returned from an upstream provider adapter.

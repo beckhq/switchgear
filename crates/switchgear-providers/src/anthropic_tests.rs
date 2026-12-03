@@ -89,6 +89,7 @@ fn client_request(path: &str, model: Option<&str>) -> ProxyRequest {
             br#"{"model":"claude-opus-5-5","stream":true,"max_tokens":64,"messages":[]}"#,
         ),
         model: model.map(str::to_string),
+        base_url: None,
     }
 }
 
@@ -1078,6 +1079,7 @@ async fn proxy_passthrough_forwards_caller_auth_headers_and_parses_quota() {
         headers: caller_headers.clone(),
         body: Bytes::from_static(br#"{"model":"claude-opus-5-5","stream":true,"messages":[]}"#),
         model: Some("claude-opus-5-5".into()),
+        base_url: None,
     };
 
     let resp = provider

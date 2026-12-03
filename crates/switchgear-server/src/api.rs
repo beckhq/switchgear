@@ -473,6 +473,7 @@ pub(crate) fn account_config(
         enabled: true,
         has_session_limit: None,
         tags: Vec::new(),
+        base_url: None,
     })
 }
 

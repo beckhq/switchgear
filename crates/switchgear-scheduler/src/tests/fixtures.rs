@@ -83,6 +83,7 @@ pub fn account(name: &str) -> AccountBuilder {
                 enabled: true,
                 has_session_limit: None,
                 tags: Vec::new(),
+                base_url: None,
             },
             quota: QuotaSnapshot::default(),
             health: AccountHealth::default(),

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
-/// Supported upstream AI providers (native pass-through first).
+/// Supported upstream AI providers and gateways (native pass-through first).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
@@ -12,6 +12,11 @@ pub enum ProviderKind {
     OpenAi,
     Gemini,
     Xai,
+    OpenRouter,
+    Vercel,
+    Typesafe,
+    #[serde(rename = "openai-compat")]
+    OpenAiCompat,
 }
 
 impl ProviderKind {
@@ -21,6 +26,10 @@ impl ProviderKind {
             Self::OpenAi => "openai",
             Self::Gemini => "gemini",
             Self::Xai => "xai",
+            Self::OpenRouter => "openrouter",
+            Self::Vercel => "vercel",
+            Self::Typesafe => "typesafe",
+            Self::OpenAiCompat => "openai-compat",
         }
     }
 
@@ -31,7 +40,19 @@ impl ProviderKind {
             Self::OpenAi => "codex",
             Self::Gemini => "gemini",
             Self::Xai => "grok",
+            Self::OpenRouter => "openrouter",
+            Self::Vercel => "vercel",
+            Self::Typesafe => "jev",
+            Self::OpenAiCompat => "openai-compat",
         }
+    }
+
+    /// True when this provider speaks the OpenAI wire format (`/v1/chat/completions`, `/v1/responses`).
+    pub fn is_openai_wire(self) -> bool {
+        matches!(
+            self,
+            Self::OpenAi | Self::Xai | Self::OpenRouter | Self::Vercel | Self::OpenAiCompat
+        )
     }
 }
 
@@ -148,6 +169,10 @@ pub struct AccountConfig {
     /// restricted to. Stored lowercase, trimmed, sorted and deduplicated.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// Optional per-account upstream base URL override (used for `openai-compat`,
+    /// custom Vercel/OpenRouter gateways, Ollama/vLLM, or enterprise endpoints).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
 }
 
 fn default_capacity_weight() -> f64 {

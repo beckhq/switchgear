@@ -181,3 +181,54 @@ pub enum LiveFlowEvent {
         detail: String,
     },
 }
+
+/// One quota bucket parsed from a read-only external CLI sensor (e.g., `agy -p "/usage"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SensorBucket {
+    /// Model, tier, or window name (e.g., `"Gemini 4 Neon"`, `"Claude"`, `"Weekly"`).
+    pub name: String,
+    /// Remaining quota percentage (`0.0..=100.0`, burndown convention).
+    pub remaining_pct: f64,
+    /// Optional human-readable or ISO reset hint (e.g., `"in 3h 42m"` or `"2026-12-03T12:00:00Z"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_hint: Option<String>,
+    /// Optional parsed reset timestamp when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<DateTime<Utc>>,
+}
+
+/// Status of an external read-only CLI quota sensor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SensorStatus {
+    Ok,
+    AuthRequired,
+    NotInstalled,
+    Error,
+    Disabled,
+}
+
+/// Snapshot of a read-only external CLI quota sensor (such as Google Antigravity `agy -p "/usage"`).
+/// Read-only observability only — never holds or proxies provider credentials.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalSensorReading {
+    /// Stable sensor identifier (e.g., `"antigravity"`).
+    pub id: String,
+    /// Human-readable label (e.g., `"Antigravity (agy)"`).
+    pub label: String,
+    /// Command description for transparency (e.g., `"agy -p \"/usage\" --output-format json"`).
+    pub source: String,
+    pub status: SensorStatus,
+    /// Overall remaining percentage across buckets (`0.0..=100.0`) when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_remaining_pct: Option<f64>,
+    #[serde(default)]
+    pub buckets: Vec<SensorBucket>,
+    /// Raw sanitized summary text from the CLI response (capped in size, never contains tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<DateTime<Utc>>,
+}

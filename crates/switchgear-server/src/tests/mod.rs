@@ -296,6 +296,7 @@ pub(crate) fn account(id: &str, capacity: f64) -> AccountConfig {
         enabled: true,
         has_session_limit: None,
         tags: Vec::new(),
+        base_url: None,
     }
 }
 
