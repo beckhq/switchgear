@@ -1119,14 +1119,134 @@ pub(crate) fn model_infos_for_accounts(accounts: &[AccountRecord]) -> Vec<ModelI
     out
 }
 
-/// `GET /v1/models` when the compat shim is off: a list readable by both Anthropic-style
-/// (`data[].id`, `type`, `display_name`) and OpenAI-style (`object`, `owned_by`) clients.
+/// True when `GET /v1/models` carries Codex CLI's `client_version=` query parameter.
+///
+/// Codex CLI's `codex_models_manager` expects the Codex backend's `{ "models": [...] }`
+/// schema rather than the OpenAI `{ "object": "list", "data": [...] }` schema.
+fn is_codex_models_query(query: Option<&str>) -> bool {
+    query.is_some_and(|q| q.split('&').any(|pair| pair.starts_with("client_version=")))
+}
+
+async fn try_proxy_codex_models(
+    state: &Arc<HubState>,
+    caller: &auth::Caller,
+    path_and_query: &str,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    let adapter = state.providers.get(ProviderKind::OpenAi)?;
+    let scope = caller.routing_scope();
+    let accounts = state.store.list_accounts();
+    let candidates: Vec<_> = accounts
+        .into_iter()
+        .filter(|a| {
+            a.config.enabled
+                && a.config.provider == ProviderKind::OpenAi
+                && scope.is_none_or(|s| s.allows(&a.config))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let mut saw_oauth = false;
+    for account in candidates {
+        let id = account.config.id;
+        let Some(creds) = state.store.get_credentials(&id) else {
+            continue;
+        };
+        if !matches!(creds, AccountCredentials::OAuth(_)) {
+            continue;
+        }
+        saw_oauth = true;
+        let now = Utc::now();
+        let creds = match ensure_fresh(state, &id, creds, adapter.as_ref()).await {
+            Ok(creds) => creds,
+            Err(Unrefreshed::NotWriter) => continue,
+            Err(Unrefreshed::Provider(err)) => {
+                tracing::warn!(account = %id, error = %err, "OAuth refresh failed during codex models fetch");
+                let cooldown = Some(fallback_cooldown(state, now));
+                record_failure(state, &id, "OAuth refresh failed", cooldown);
+                continue;
+            }
+        };
+        let req = ProxyRequest {
+            method: Method::GET,
+            path_and_query: path_and_query.to_string(),
+            headers: headers.clone(),
+            body: Bytes::new(),
+            model: None,
+            base_url: account.config.base_url.clone(),
+        };
+        let started_at = Utc::now();
+        match adapter.proxy_request(&creds, req).await {
+            Ok(resp) => {
+                record_success(state, &id, started_at, resp.observed_quota.clone());
+                let mut out = Response::new(Body::from_stream(resp.body));
+                *out.status_mut() = resp.status;
+                *out.headers_mut() = resp.headers;
+                if let Ok(v) = HeaderValue::from_str(state.node_id()) {
+                    out.headers_mut().insert(NODE_HEADER, v);
+                }
+                return Some(out);
+            }
+            Err(err) if err.is_retryable_failover() => {
+                tracing::warn!(account = %id, error = %err, "codex models fetch failed; trying next account");
+                handle_retryable(state, &id, err, Utc::now());
+            }
+            Err(ProviderError::UpstreamClientError { status, message }) => {
+                return Some(json_error(status, "upstream_client_error", message));
+            }
+            Err(err) => {
+                tracing::warn!(account = %id, error = %err, "codex models fetch upstream failure");
+                return Some(json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_error",
+                    "the upstream provider request failed",
+                ));
+            }
+        }
+    }
+
+    saw_oauth.then(|| {
+        json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_account_available",
+            "no Codex account can serve the model catalog right now",
+        )
+    })
+}
+
+/// `GET /v1/models`: passes Codex CLI catalog probes (`?client_version=...`) straight to the
+/// Codex backend when an enabled OpenAI OAuth account is in scope; otherwise returns a list
+/// readable by both Anthropic-style (`data[].id`, `type`, `display_name`) and OpenAI-style
+/// (`object`, `owned_by`) clients.
 pub(crate) async fn list_models(
     State(state): State<Arc<HubState>>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if !auth::is_client(&state, &headers) {
+    let Some(caller) = auth::client_caller(&state, &headers) else {
         return unauthorized();
+    };
+    if is_codex_models_query(uri.query()) {
+        let path_and_query = uri
+            .path_and_query()
+            .map_or_else(|| uri.path().to_string(), |pq| pq.as_str().to_string());
+        if let Some(resp) = forward_to_primary(
+            &state,
+            &Method::GET,
+            &path_and_query,
+            &headers,
+            &Bytes::new(),
+        )
+        .await
+        {
+            return resp;
+        }
+        if let Some(resp) = try_proxy_codex_models(&state, &caller, &path_and_query, &headers).await
+        {
+            return resp;
+        }
     }
     let accounts = state.store.list_accounts();
     let data: Vec<Value> = model_infos_for_accounts(&accounts)

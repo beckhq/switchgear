@@ -59,7 +59,8 @@ impl CompatState {
     }
 }
 
-/// Router with the CLIProxy-compatible routes, using the system clock.
+/// Router with the CLIProxy-compatible routes (management endpoints + `GET /v1/models`),
+/// using the system clock.
 pub fn compat_router(source: Arc<dyn CompatDataSource>) -> Router {
     compat_router_with_clock(source, Arc::new(Utc::now))
 }
@@ -67,6 +68,27 @@ pub fn compat_router(source: Arc<dyn CompatDataSource>) -> Router {
 /// Same as [`compat_router`], with an explicit clock for cooldown and pacing evaluation.
 pub fn compat_router_with_clock(source: Arc<dyn CompatDataSource>, clock: Clock) -> Router {
     let state = CompatState { source, clock };
+    compat_management_routes()
+        .route("/v1/models", get(models::list))
+        .with_state(state)
+}
+
+/// Router with only the `/v0/management/*` CLIProxy-compatible routes, for hubs that serve
+/// `GET /v1/models` through their own proxy handler.
+pub fn compat_management_router(source: Arc<dyn CompatDataSource>) -> Router {
+    compat_management_router_with_clock(source, Arc::new(Utc::now))
+}
+
+/// Same as [`compat_management_router`], with an explicit clock for cooldown and pacing evaluation.
+pub fn compat_management_router_with_clock(
+    source: Arc<dyn CompatDataSource>,
+    clock: Clock,
+) -> Router {
+    let state = CompatState { source, clock };
+    compat_management_routes().with_state(state)
+}
+
+fn compat_management_routes() -> Router<CompatState> {
     Router::new()
         .route("/v0/management/auth-files", get(auth_files::list))
         .route(
@@ -74,6 +96,4 @@ pub fn compat_router_with_clock(source: Arc<dyn CompatDataSource>, clock: Clock)
             get(models::account_models),
         )
         .route("/v0/management/api-call", post(api_call::handle))
-        .route("/v1/models", get(models::list))
-        .with_state(state)
 }

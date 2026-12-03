@@ -13,18 +13,14 @@ use tokio::net::TcpListener;
 
 /// Builds the hub's full HTTP surface. See the crate docs for the route list.
 pub fn build_hub_router(state: Arc<HubState>) -> Router {
-    let mut proxy_routes = Router::new()
+    let proxy_routes = Router::new()
         .route("/v1/messages", post(proxy::proxy))
         .route("/v1/messages/count_tokens", post(proxy::proxy))
         .route("/v1/responses", post(proxy::proxy_openai_wire))
         .route("/v1/chat/completions", post(proxy::proxy_openai_wire))
+        .route("/v1/models", get(proxy::list_models))
         .route("/v1beta/{*rest}", any(proxy::proxy_gemini))
-        .route("/v1/typesafe/{*rest}", any(proxy::proxy_typesafe));
-    // The compat shim owns `GET /v1/models` when enabled; never register it twice.
-    if !state.config.compat.cliproxy {
-        proxy_routes = proxy_routes.route("/v1/models", get(proxy::list_models));
-    }
-    let proxy_routes = proxy_routes
+        .route("/v1/typesafe/{*rest}", any(proxy::proxy_typesafe))
         .layer(DefaultBodyLimit::max(MAX_PROXY_BODY_BYTES))
         .with_state(state.clone());
 
@@ -35,9 +31,9 @@ pub fn build_hub_router(state: Arc<HubState>) -> Router {
         .merge(api::router(state.clone()));
 
     if state.config.compat.cliproxy {
-        app = app.merge(switchgear_compat::compat_router(Arc::new(HubCompatSource(
-            state.clone(),
-        ))));
+        app = app.merge(switchgear_compat::compat_management_router(Arc::new(
+            HubCompatSource(state.clone()),
+        )));
     }
     if let Some(coordinator) = &state.coordinator {
         app = app

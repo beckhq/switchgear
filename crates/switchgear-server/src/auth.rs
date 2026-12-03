@@ -100,12 +100,6 @@ pub(crate) fn goog_api_key(headers: &HeaderMap) -> Option<&str> {
     (!value.is_empty()).then_some(value)
 }
 
-/// Proxy routes accept a client key or the management key, as a bearer token or `x-api-key`.
-/// Every presented key is checked against every stored key, without stopping early.
-pub(crate) fn is_client(state: &HubState, headers: &HeaderMap) -> bool {
-    client_caller(state, headers).is_some()
-}
-
 /// The management API accepts only the management key, as a bearer token.
 pub(crate) fn is_management(state: &HubState, headers: &HeaderMap) -> bool {
     bearer(headers).is_some_and(|key| state.store.verify_management_key(key))

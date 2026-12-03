@@ -55,6 +55,7 @@ async fn codex_import_proxies_to_codex_backend_captures_quota_refreshes_and_reje
     let log = Arc::new(CodexUpstreamLog::default());
     let l1 = log.clone();
     let l2 = log.clone();
+    let l3 = log.clone();
 
     let fresh_access = fake_jwt(&json!({
         "exp": (Utc::now() + Duration::hours(2)).timestamp(),
@@ -108,6 +109,34 @@ async fn codex_import_proxies_to_codex_backend_captures_quota_refreshes_and_reje
                             .header("x-codex-secondary-reset-after-seconds", "172800")
                             .body(Body::from(sse))
                             .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/backend-api/codex/models",
+                axum::routing::get(move |uri: Uri, headers: HeaderMap| {
+                    let l = l3.clone();
+                    async move {
+                        l.requests.lock().unwrap().push(RecordedCodexRequest {
+                            uri: uri.to_string(),
+                            auth: headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string),
+                            account_id: headers
+                                .get("chatgpt-account-id")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string),
+                            originator: headers
+                                .get("originator")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string),
+                        });
+                        axum::Json(json!({
+                            "models": [
+                                { "slug": "gpt-5.4", "display_name": "gpt-5.4" }
+                            ]
+                        }))
                     }
                 }),
             )
@@ -371,6 +400,33 @@ async fn codex_import_proxies_to_codex_backend_captures_quota_refreshes_and_reje
     assert!((util_7d - 0.64).abs() < 1e-6, "got {util_7d}");
     assert_eq!(acct["quota"]["session_5h"]["window_secs"], 18_000);
     assert_eq!(acct["quota"]["weekly_7d"]["window_secs"], 604_800);
+
+    // 4b. GET /v1/models?client_version=... passes through to the Codex backend's native
+    //     `{ "models": [...] }` catalog, while plain GET /v1/models returns the OpenAI list.
+    let codex_models = call(
+        &router_p,
+        get("/v1/models?client_version=0.118.0", Some(&client_key)),
+    )
+    .await;
+    assert_eq!(
+        codex_models.status,
+        StatusCode::OK,
+        "{}",
+        codex_models.text()
+    );
+    assert_eq!(codex_models.json()["models"][0]["slug"], "gpt-5.4");
+    {
+        let reqs = log.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            reqs[1].uri,
+            "/backend-api/codex/models?client_version=0.118.0"
+        );
+        assert_eq!(reqs[1].account_id.as_deref(), Some("acct-codex-live-77"));
+    }
+    let plain_models = call(&router_p, get("/v1/models", Some(&client_key))).await;
+    assert_eq!(plain_models.status, StatusCode::OK);
+    assert_eq!(plain_models.json()["object"], "list");
 
     // 5. Re-importing is idempotent and preserves existing tags when omitted.
     let reimport = call(
