@@ -1206,10 +1206,15 @@ select:focus-visible {
 .window-line {
   display: flex;
   justify-content: space-between;
+  align-items: baseline;
   gap: 8px;
   font: 11px var(--font-mono);
   color: var(--ink-3);
   font-variant-numeric: tabular-nums;
+}
+
+.window-line > span {
+  white-space: nowrap;
 }
 
 .window-line b {
@@ -1231,8 +1236,100 @@ select:focus-visible {
 .surplus.pos {
   color: var(--ok);
 }
+.surplus.flat {
+  color: var(--ink-2);
+}
 .surplus.neg {
   color: var(--bad);
+}
+
+.provider-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 18px 12px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.provider-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+  color: var(--ink-2);
+  font: 500 11px var(--font-mono);
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+}
+
+.provider-chip:hover:not(:disabled) {
+  border-color: var(--copper);
+  color: var(--ink);
+}
+
+.provider-chip:disabled {
+  cursor: default;
+  opacity: 0.65;
+}
+
+.provider-chip.active {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
+  color: var(--ink);
+}
+
+.provider-chip.inactive {
+  opacity: 0.72;
+}
+
+.provider-chip.inactive:hover:not(:disabled) {
+  opacity: 1;
+}
+
+.provider-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-3);
+  flex-shrink: 0;
+}
+
+.provider-chip.active .provider-dot {
+  background: var(--ok);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--ok) 65%, transparent);
+}
+
+.provider-chip.warn .provider-dot {
+  background: var(--warn);
+}
+
+.provider-chip-meta {
+  color: var(--ink-3);
+  font-size: 10px;
+}
+
+.provider-chip.active .provider-chip-meta {
+  color: var(--ok);
+}
+
+.dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dialog-code {
+  display: block;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--bg-0);
+  color: var(--ink);
+  font: 12px/1.45 var(--font-mono);
+  overflow-x: auto;
 }
 
 .controls {

@@ -488,14 +488,15 @@ function applyApiKeyProviderHints(provider) {
   if (labelInput) labelInput.placeholder = meta.labelPlaceholder || "e.g. provider-work";
 }
 
-function openApiKeyDialog() {
+function openApiKeyDialog(defaultProvider = "anthropic") {
   const dialog = $("api-key-dialog");
   if (!dialog) return;
   const errEl = $("api-key-error");
   errEl.textContent = "";
   errEl.hidden = true;
-  $("api-key-provider").value = "anthropic";
-  applyApiKeyProviderHints("anthropic");
+  const provider = PROVIDER_META[defaultProvider] ? defaultProvider : "anthropic";
+  $("api-key-provider").value = provider;
+  applyApiKeyProviderHints(provider);
   $("api-key-label").value = "";
   $("api-key-secret").value = "";
   const baseUrlInput = $("api-key-base-url");
@@ -1430,20 +1431,30 @@ function weeklyCell(a, now) {
       ),
     );
   }
+  const onPace = info.surplus != null && Math.abs(info.surplus) <= 0.05;
   const pace =
     info.surplus == null
       ? h("span", {}, "pace —")
-      : h(
-          "span",
-          {
-            class: `surplus ${info.surplus >= 0 ? "pos" : "neg"}`,
-            title:
-              info.surplus >= 0
-                ? "Surplus fuel: more quota left than time remaining before reset"
-                : "Deficit: less quota left than time remaining before reset",
-          },
-          `${signed(info.surplus)} ${info.surplus >= 0 ? "surplus" : "deficit"}`,
-        );
+      : onPace
+        ? h(
+            "span",
+            {
+              class: "surplus flat",
+              title: `On pace (${signed(info.surplus)} vs linear burndown target, within ±5%)`,
+            },
+            "on pace",
+          )
+        : h(
+            "span",
+            {
+              class: `surplus ${info.surplus > 0 ? "pos" : "neg"}`,
+              title:
+                info.surplus > 0
+                  ? "Surplus fuel: more quota left than time remaining before reset"
+                  : "Deficit: less quota left than time remaining before reset",
+            },
+            `${signed(info.surplus)} ${info.surplus > 0 ? "surplus" : "deficit"}`,
+          );
   return h(
     "div",
     { class: "window" },
@@ -1564,7 +1575,90 @@ function accountRow(a, now) {
   );
 }
 
+function renderProviderStrip() {
+  const strip = $("provider-strip");
+  if (!strip) return;
+  const role = String(state.status?.role || state.status?.cluster_role || "unknown").toLowerCase();
+  const isStandby = role === "standby";
+
+  const counts = new Map();
+  for (const a of state.accounts) {
+    const entry = counts.get(a.provider) || { active: 0, total: 0 };
+    entry.total += 1;
+    if (a.enabled) entry.active += 1;
+    counts.set(a.provider, entry);
+  }
+
+  const shortNames = {
+    anthropic: "Anthropic",
+    openai: "OpenAI / Codex",
+    gemini: "Gemini API",
+    xai: "xAI / Grok",
+    openrouter: "OpenRouter",
+    vercel: "Vercel AI",
+    typesafe: "TypeSafe Jev",
+    "openai-compat": "Custom OpenAI",
+  };
+
+  const chips = PROVIDER_ORDER.map((id) => {
+    const c = counts.get(id) || { active: 0, total: 0 };
+    const cls = c.active > 0 ? "active" : c.total > 0 ? "warn" : "inactive";
+    const meta = c.active > 0 ? String(c.active) : c.total > 0 ? `0/${c.total}` : "+";
+    const title = isStandby
+      ? `${shortNames[id] || id} (add accounts on the Primary hub)`
+      : c.active > 0
+        ? `${shortNames[id] || id}: ${c.active} active account${c.active === 1 ? "" : "s"} — click to add an API key`
+        : `Add ${shortNames[id] || id} API key account`;
+    return h(
+      "button",
+      {
+        type: "button",
+        class: `provider-chip ${cls}`,
+        disabled: isStandby,
+        title,
+        onclick: () => openApiKeyDialog(id),
+      },
+      h("span", { class: "provider-dot", "aria-hidden": "true" }),
+      h("span", {}, shortNames[id] || id),
+      h("span", { class: "provider-chip-meta" }, meta),
+    );
+  });
+
+  // Also show Antigravity (agy) read-only CLI sensor chip so users discover Section-6-compliant setup.
+  const agy = (Array.isArray(state.sensors) ? state.sensors : []).find(
+    (s) => s && String(s.id || "").toLowerCase() === "antigravity",
+  );
+  const agyStatus = String(agy?.status || "disabled").toLowerCase();
+  const agyCls = agyStatus === "ok" ? "active" : agyStatus === "auth_required" ? "warn" : "inactive";
+  const agyMeta =
+    agyStatus === "ok" && agy?.overall_remaining_pct != null
+      ? `${Math.round(Number(agy.overall_remaining_pct))}%`
+      : agyStatus === "auth_required"
+        ? "auth"
+        : "CLI";
+  chips.push(
+    h(
+      "button",
+      {
+        type: "button",
+        class: `provider-chip ${agyCls}`,
+        title: "Google Antigravity read-only CLI usage sensor (agy -p \"/usage\") — click for setup info",
+        onclick: () => {
+          const dlg = $("agy-sensor-dialog");
+          if (dlg && !dlg.open) dlg.showModal();
+        },
+      },
+      h("span", { class: "provider-dot", "aria-hidden": "true" }),
+      h("span", {}, "Antigravity"),
+      h("span", { class: "provider-chip-meta" }, agyMeta),
+    ),
+  );
+
+  strip.replaceChildren(...chips);
+}
+
 function renderBoard() {
+  renderProviderStrip();
   const board = $("board");
   const now = Date.now();
   if (!state.accounts.length) {
@@ -2992,6 +3086,13 @@ function startPolling() {
 wireKeyDialog();
 wireApiKeyDialog();
 wireLoginClaudeDialog();
+const agyClose = $("agy-sensor-close");
+if (agyClose) {
+  agyClose.addEventListener("click", () => {
+    const dlg = $("agy-sensor-dialog");
+    if (dlg && dlg.open) dlg.close();
+  });
+}
 wireRouting();
 wireCluster();
 wireFeed();

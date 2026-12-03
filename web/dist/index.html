@@ -58,6 +58,7 @@
             <button class="btn btn-small btn-copper" id="add-api-key-btn" type="button" aria-haspopup="dialog">+ Add API Key</button>
           </div>
         </header>
+        <div id="provider-strip" class="provider-strip" aria-label="Configured and available providers"></div>
         <div id="board" class="board-body">
           <p class="empty">Waiting for accounts…</p>
         </div>
@@ -228,6 +229,26 @@
           <button class="btn btn-copper" type="submit" id="login-claude-submit" disabled>Finish login</button>
         </div>
       </form>
+    </dialog>
+
+    <dialog id="agy-sensor-dialog" aria-label="Antigravity CLI usage sensor setup">
+      <div class="dialog-body">
+        <h2>Antigravity (agy) read-only quota sensor</h2>
+        <p>Switchgear follows Google Antigravity Additional Terms (Section 6): it never extracts OAuth tokens or proxies Antigravity directly. Instead, it can poll the official unmodified <code>agy</code> CLI for read-only quota visibility on your Fuel Gauge.</p>
+        <div class="dialog-field">
+          <span>1. Sign in the unmodified <code>agy</code> CLI once on this hub</span>
+          <code class="dialog-code">agy -p "/usage"</code>
+        </div>
+        <div class="dialog-field">
+          <span>2. Enable the sensor in <code>config.toml</code> and reload the hub</span>
+          <pre class="dialog-code">[sensors.antigravity]
+enabled = true</pre>
+        </div>
+        <p class="panel-note">For direct Gemini model routing through Switchgear, use <strong>+ Add API Key → Google Gemini</strong> with an official Google AI Studio or Vertex AI key.</p>
+        <div class="dialog-actions">
+          <button class="btn btn-copper" type="button" id="agy-sensor-close">Got it</button>
+        </div>
+      </div>
     </dialog>
 
     <div class="toast" id="toast" role="status" hidden></div>
