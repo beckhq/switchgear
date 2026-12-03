@@ -12,7 +12,7 @@ How the `quarterback` and `quarterback-review` skills apply to `switchgear`. Cor
   3. Flipping the repository from Private to Public / tagging `v0.1.0` OSS release (upgrade stage to `production`).
 - Per-PR step-up rule: Any change touching cryptographic vault (`switchgear-store`), peer replication/fencing (`switchgear-cluster`), OAuth token refresh or header scrubbing (`switchgear-providers`), auth middleware (`switchgear-compat`, `switchgear-server`), or OS service installation requires full independent cross-model review.
 - Default branch: `main` (always compiling and test-green).
-- Branch & push policy: Push verified work to `origin` (`rogerneel/switchgear`, private until launch); never commit `.internal/` or personal fleet hostnames/emails/secrets.
+- Branch & push policy: Push verified work to `origin` (`beckhq/switchgear`, private until launch); never commit `.internal/` or personal fleet hostnames/emails/secrets.
 - Read first: `AGENTS.md`, `CLAUDE.md`, `docs/review-checklist.md`, `skills/switchgear/SKILL.md`.
 
 ## Gate
