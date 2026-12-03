@@ -3,16 +3,16 @@
 use crate::FORWARD_HEADER_TIMEOUT;
 use crate::error::ServerError;
 use chrono::{DateTime, Utc};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use switchgear_cluster::{ClusterCoordinator, EdgeForwarder};
 use switchgear_core::{
-    AccountId, ClusterRole, EdgeConfig, ExternalSensorReading, LiveFlowEvent, SecretString,
-    SwitchgearConfig,
+    AccountCredentials, AccountId, ClusterRole, EdgeConfig, ExternalSensorReading, LiveFlowEvent,
+    ProviderKind, SecretString, SwitchgearConfig,
 };
 use switchgear_providers::anthropic_oauth::PkceChallenge;
-use switchgear_providers::{AnthropicProvider, ProviderRegistry};
+use switchgear_providers::{AnthropicProvider, OpenAiConfig, ProviderRegistry};
 use switchgear_scheduler::{Scheduler, TelemetryTracker};
 use switchgear_store::{FileStore, VaultCrypto};
 
@@ -91,6 +91,11 @@ impl HubState {
         let (flow_tx, _rx) = tokio::sync::broadcast::channel(256);
         let login_provider = AnthropicProvider::from_config(&config.providers.anthropic)
             .map_err(|e| ServerError::Config(format!("anthropic provider: {e}")))?;
+        let refresh_providers =
+            compute_oauth_refresh_providers(&login_provider, &config.providers.openai);
+        if let Some(coord) = &coordinator {
+            coord.set_oauth_refresh_providers(refresh_providers);
+        }
         Ok(Self {
             config,
             store,
@@ -112,7 +117,112 @@ impl HubState {
     /// Uses `provider` for `switchgear login` code exchanges (tests point it at a mock).
     pub fn with_login_provider(mut self, provider: AnthropicProvider) -> Self {
         self.login_provider = Arc::new(provider);
+        if let Some(coord) = &self.coordinator {
+            coord.set_oauth_refresh_providers(self.oauth_refresh_providers());
+        }
         self
+    }
+
+    /// Providers for which this hub has OAuth refresh configured (non-secret capability flags).
+    pub fn oauth_refresh_providers(&self) -> Vec<ProviderKind> {
+        compute_oauth_refresh_providers(&self.login_provider, &self.config.providers.openai)
+    }
+
+    /// Actionable HA mirror parity and OAuth refresh readiness warnings for this hub and its peers.
+    pub fn mirror_warnings(&self) -> Vec<String> {
+        let local_refresh = self.oauth_refresh_providers();
+        let mut oauth_accounts_by_provider: BTreeMap<ProviderKind, Vec<String>> = BTreeMap::new();
+        for account in self.store.list_accounts() {
+            if !account.config.enabled {
+                continue;
+            }
+            if matches!(
+                self.store.get_credentials(&account.config.id),
+                Some(AccountCredentials::OAuth(_))
+            ) {
+                oauth_accounts_by_provider
+                    .entry(account.config.provider)
+                    .or_default()
+                    .push(account.config.id.to_string());
+            }
+        }
+
+        let mut warnings = Vec::new();
+        let peers = self
+            .coordinator
+            .as_ref()
+            .map(|c| c.status().peers)
+            .unwrap_or_default();
+
+        for (provider, ids) in &oauth_accounts_by_provider {
+            let Some(cfg_key) = oauth_client_id_config_key(*provider) else {
+                continue;
+            };
+            if !local_refresh.contains(provider) {
+                warnings.push(format!(
+                    "this hub ({}) is missing `{cfg_key}` needed to refresh OAuth account(s): {}",
+                    self.node_id(),
+                    ids.join(", ")
+                ));
+            }
+            for peer in &peers {
+                if !peer.reachable {
+                    continue;
+                }
+                if let Some(peer_refresh) = &peer.oauth_refresh_providers
+                    && !peer_refresh.contains(provider)
+                {
+                    warnings.push(format!(
+                        "peer '{}' ({}) is missing `{cfg_key}` — OAuth refresh for {} will fail on failover",
+                        peer.id,
+                        peer.role,
+                        ids.join(", ")
+                    ));
+                }
+            }
+        }
+
+        // Flag capability asymmetry even before an OAuth account for that provider is imported.
+        for peer in &peers {
+            if !peer.reachable {
+                continue;
+            }
+            let Some(peer_refresh) = &peer.oauth_refresh_providers else {
+                continue;
+            };
+            for provider in &local_refresh {
+                if oauth_accounts_by_provider.contains_key(provider) {
+                    continue;
+                }
+                if !peer_refresh.contains(provider)
+                    && let Some(cfg_key) = oauth_client_id_config_key(*provider)
+                {
+                    warnings.push(format!(
+                        "peer '{}' ({}) is missing `{cfg_key}` configured on this hub ({})",
+                        peer.id,
+                        peer.role,
+                        self.node_id()
+                    ));
+                }
+            }
+            for provider in peer_refresh {
+                if oauth_accounts_by_provider.contains_key(provider) {
+                    continue;
+                }
+                if !local_refresh.contains(provider)
+                    && let Some(cfg_key) = oauth_client_id_config_key(*provider)
+                {
+                    warnings.push(format!(
+                        "this hub ({}) is missing `{cfg_key}` configured on peer '{}' ({})",
+                        self.node_id(),
+                        peer.id,
+                        peer.role
+                    ));
+                }
+            }
+        }
+
+        warnings
     }
 
     /// This hub's current role (Standalone without a coordinator).
@@ -225,4 +335,30 @@ pub async fn refresh_sensors(state: &Arc<HubState>) -> Vec<ExternalSensorReading
     let mut guard = state.sensors.lock().unwrap_or_else(|e| e.into_inner());
     *guard = readings.clone();
     readings
+}
+
+fn compute_oauth_refresh_providers(
+    anthropic: &AnthropicProvider,
+    openai_cfg: &switchgear_core::OpenAiProviderConfig,
+) -> Vec<ProviderKind> {
+    let mut providers = Vec::new();
+    if anthropic.has_oauth_client_id() {
+        providers.push(ProviderKind::Anthropic);
+    }
+    if !OpenAiConfig::from_provider_config(openai_cfg)
+        .oauth_client_id
+        .trim()
+        .is_empty()
+    {
+        providers.push(ProviderKind::OpenAi);
+    }
+    providers
+}
+
+fn oauth_client_id_config_key(provider: ProviderKind) -> Option<&'static str> {
+    match provider {
+        ProviderKind::Anthropic => Some("providers.anthropic.oauth_client_id"),
+        ProviderKind::OpenAi => Some("providers.openai.oauth_client_id"),
+        _ => None,
+    }
 }

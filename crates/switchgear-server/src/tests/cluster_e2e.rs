@@ -387,3 +387,148 @@ async fn edge_injects_stored_key_only_on_proxy_paths_and_reports_no_hub() {
     assert_eq!(r.status, StatusCode::BAD_GATEWAY);
     assert_eq!(r.json()["error"], "no_hub_available");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mirror_parity_flags_missing_oauth_client_id_and_protocol_error_does_not_cooldown() {
+    let psk = VaultCrypto::generate_psk();
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url1 = format!("http://{}", l1.local_addr().unwrap());
+    let url2 = format!("http://{}", l2.local_addr().unwrap());
+
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let store1 = Arc::new(FileStore::open_or_init(dir1.path(), "hub1").unwrap());
+    let store2 = Arc::new(FileStore::open_or_init(dir2.path(), "hub2").unwrap());
+    store1.set_cluster_psk(Some(psk.clone())).unwrap();
+    store2.set_cluster_psk(Some(psk.clone())).unwrap();
+
+    // Add an expired Anthropic OAuth account on hub1.
+    store1.upsert_account(account("oauth-a", 20.0)).unwrap();
+    store1
+        .update_credentials(
+            &AccountId::new("oauth-a"),
+            AccountCredentials::OAuth(OAuthTokens {
+                access_token: SecretString::new("expired-access"),
+                refresh_token: Some(SecretString::new("refresh-tok")),
+                expires_at: Some(Utc::now() - Duration::minutes(10)),
+                scopes: vec![],
+                token_type: "Bearer".into(),
+                last_refresh: None,
+                chatgpt_account_id: None,
+            }),
+        )
+        .unwrap();
+    let client_key = store1
+        .mint_client_key("tester")
+        .unwrap()
+        .expose_secret()
+        .to_string();
+    let mgmt1 = store1.key_ring().management_key.expose_secret().to_string();
+    let mgmt2 = store2.key_ring().management_key.expose_secret().to_string();
+
+    let c1 = cluster("hub1", ClusterRole::Primary, &url1, 10, ("hub2", &url2, 20));
+    let c2 = cluster("hub2", ClusterRole::Standby, &url2, 20, ("hub1", &url1, 10));
+    let coord1 = Arc::new(
+        ClusterCoordinator::new(
+            c1.clone(),
+            store1.clone(),
+            VaultCrypto::from_psk(&psk).unwrap(),
+        )
+        .unwrap(),
+    );
+    let coord2 = Arc::new(
+        ClusterCoordinator::new(
+            c2.clone(),
+            store2.clone(),
+            VaultCrypto::from_psk(&psk).unwrap(),
+        )
+        .unwrap(),
+    );
+
+    // hub1 has providers.anthropic.oauth_client_id set; hub2 intentionally omits it.
+    let mut cfg1 = hub_config(c1);
+    cfg1.providers.anthropic.oauth_client_id = Some("test-anthropic-cid".into());
+    let cfg2 = hub_config(c2);
+
+    let providers1 =
+        Arc::new(switchgear_providers::ProviderRegistry::from_config(&cfg1.providers).unwrap());
+    let providers2 =
+        Arc::new(switchgear_providers::ProviderRegistry::from_config(&cfg2.providers).unwrap());
+    let state1 = Arc::new(HubState::new(cfg1, store1.clone(), providers1, Some(coord1)).unwrap());
+    let state2 = Arc::new(HubState::new(cfg2, store2.clone(), providers2, Some(coord2)).unwrap());
+
+    let router1 = build_hub_router(state1.clone());
+    let router2 = build_hub_router(state2.clone());
+    let srv1 = Server::start_on(l1, router1.clone());
+    let srv2 = Server::start_on(l2, router2.clone());
+    let mut bg1 = spawn_hub_background_tasks(state1.clone());
+    let mut bg2 = spawn_hub_background_tasks(state2.clone());
+
+    // Wait for replication + heartbeat exchange so both hubs know each other's capabilities.
+    wait_for(
+        5,
+        "hub2 replicates oauth-a and hub1 sees mirror drift",
+        || !state1.mirror_warnings().is_empty() && !state2.mirror_warnings().is_empty(),
+    )
+    .await;
+
+    let s1 = call(&router1, get("/api/v1/status", Some(&mgmt1)))
+        .await
+        .json();
+    let w1: Vec<&str> = s1["mirror_warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        w1.iter()
+            .any(|w| w.contains("hub2") && w.contains("providers.anthropic.oauth_client_id")),
+        "expected hub1 to warn about hub2 drift, got {w1:?}"
+    );
+
+    let s2 = call(&router2, get("/api/v1/status", Some(&mgmt2)))
+        .await
+        .json();
+    let w2: Vec<&str> = s2["mirror_warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        w2.iter()
+            .any(|w| w.contains("hub2") && w.contains("providers.anthropic.oauth_client_id")),
+        "expected hub2 to warn about its own missing client_id, got {w2:?}"
+    );
+
+    // Now stop hub1 so hub2 promotes to Primary, then send a request that triggers refresh
+    // against hub2's missing client_id: it returns 503 WITHOUT applying a cluster cooldown!
+    bg1.abort();
+    srv1.stop().await;
+    wait_for(5, "hub2 promotes to primary", || {
+        state2.role() == ClusterRole::Primary
+    })
+    .await;
+
+    let resp = call(
+        &router2,
+        send_json("POST", "/v1/messages", Some(&client_key), messages_body()),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+    let acct = store2
+        .list_accounts()
+        .into_iter()
+        .find(|a| a.config.id.as_str() == "oauth-a")
+        .unwrap();
+    assert!(
+        acct.health.cooldown_until.is_none(),
+        "local hub Protocol misconfiguration must not poison account cooldown: {:?}",
+        acct.health
+    );
+
+    bg2.abort();
+    srv2.stop().await;
+}

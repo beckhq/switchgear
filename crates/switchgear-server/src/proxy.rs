@@ -533,6 +533,17 @@ async fn serve_locally(
                 exclude.push(id);
                 continue;
             }
+            Err(Unrefreshed::Provider(ProviderError::Protocol(msg))) => {
+                // Local hub configuration error (e.g. missing oauth_client_id): do NOT apply
+                // a cluster-replicated cooldown onto the healthy account.
+                tracing::error!(
+                    account = %id,
+                    error = %msg,
+                    "local hub misconfiguration prevented OAuth refresh; skipping account without applying cooldown"
+                );
+                exclude.push(id);
+                continue;
+            }
             Err(Unrefreshed::Provider(err)) => {
                 tracing::warn!(account = %id, error = %err, "OAuth refresh failed; failing over");
                 let cooldown = Some(fallback_cooldown(state, now));
@@ -1162,6 +1173,14 @@ async fn try_proxy_codex_models(
         let creds = match ensure_fresh(state, &id, creds, adapter.as_ref()).await {
             Ok(creds) => creds,
             Err(Unrefreshed::NotWriter) => continue,
+            Err(Unrefreshed::Provider(ProviderError::Protocol(msg))) => {
+                tracing::error!(
+                    account = %id,
+                    error = %msg,
+                    "local hub misconfiguration prevented OAuth refresh during codex models fetch"
+                );
+                continue;
+            }
             Err(Unrefreshed::Provider(err)) => {
                 tracing::warn!(account = %id, error = %err, "OAuth refresh failed during codex models fetch");
                 let cooldown = Some(fallback_cooldown(state, now));

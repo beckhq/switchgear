@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use switchgear_core::{ClusterRole, CredentialVersion, PeerStatus};
+use switchgear_core::{ClusterRole, CredentialVersion, PeerStatus, ProviderKind};
 use switchgear_store::{ReconcileOutcome, ReplicatedSnapshot};
 
 /// Header carrying the HKDF-derived cluster bearer token.
@@ -27,6 +27,9 @@ pub struct NodeInfo {
     pub term: u64,
     pub priority: u32,
     pub version: CredentialVersion,
+    /// Providers for which this node has OAuth refresh configured (non-secret capability flags).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_refresh_providers: Option<Vec<ProviderKind>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use switchgear_core::{
-    AccountId, ClusterConfig, ClusterRole, CredentialVersion, PeerStatus, SecretString,
+    AccountId, ClusterConfig, ClusterRole, CredentialVersion, PeerStatus, ProviderKind,
+    SecretString,
 };
 use switchgear_store::{FileStore, ReconcileOutcome, ReplicatedSnapshot, VaultCrypto};
 use tokio::sync::{RwLock, RwLockReadGuard};
@@ -89,6 +90,8 @@ struct Inner {
     last_replicated: Option<(CredentialVersion, u64)>,
     /// When a peer last answered one of our requests.
     last_peer_ack: Option<DateTime<Utc>>,
+    /// Providers for which this node has OAuth token refresh configured.
+    oauth_refresh_providers: Option<Vec<ProviderKind>>,
 }
 
 /// Coordinates this hub's role within a Primary/Standby pair (or larger peer set).
@@ -160,6 +163,7 @@ impl ClusterCoordinator {
                         last_seen: None,
                         rtt_ms: None,
                         sync_lag_ms: None,
+                        oauth_refresh_providers: None,
                     },
                 )
             })
@@ -187,6 +191,7 @@ impl ClusterCoordinator {
                 silent_since: None,
                 last_replicated: None,
                 last_peer_ack: None,
+                oauth_refresh_providers: None,
             }),
             refresh_gate: RwLock::new(()),
             stepping_down: AtomicBool::new(false),
@@ -197,6 +202,13 @@ impl ClusterCoordinator {
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Advertises which providers can refresh OAuth tokens on this node (non-secret flags).
+    pub fn set_oauth_refresh_providers(&self, mut providers: Vec<ProviderKind>) {
+        providers.sort();
+        providers.dedup();
+        self.lock().oauth_refresh_providers = Some(providers);
     }
 
     pub fn config(&self) -> &ClusterConfig {
@@ -771,6 +783,7 @@ impl ClusterCoordinator {
             term: inner.term,
             priority: self.config.priority,
             version: self.store.cluster_version(),
+            oauth_refresh_providers: inner.oauth_refresh_providers.clone(),
         }
     }
 
@@ -791,6 +804,7 @@ impl ClusterCoordinator {
             term: snapshot.version.generation,
             priority: peer.map_or(u32::MAX, |p| p.priority),
             version: snapshot.version,
+            oauth_refresh_providers: None,
         }
     }
 
@@ -877,6 +891,7 @@ impl ClusterCoordinator {
                 last_seen: None,
                 rtt_ms: None,
                 sync_lag_ms: None,
+                oauth_refresh_providers: None,
             });
         entry.role = info.role;
         entry.reachable = true;
@@ -887,6 +902,9 @@ impl ClusterCoordinator {
             entry.rtt_ms = rtt_ms;
         }
         entry.sync_lag_ms = (info.version == local).then_some(0);
+        if let Some(providers) = &info.oauth_refresh_providers {
+            entry.oauth_refresh_providers = Some(providers.clone());
+        }
     }
 
     /// Folds a peer's reply into our view, resolving dual-Primary claims.

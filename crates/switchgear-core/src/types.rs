@@ -531,6 +531,9 @@ pub struct PeerStatus {
     pub last_seen: Option<DateTime<Utc>>,
     pub rtt_ms: Option<u64>,
     pub sync_lag_ms: Option<u64>,
+    /// Providers for which this peer has OAuth token refresh configured (non-secret capability flags).
+    #[serde(default)]
+    pub oauth_refresh_providers: Option<Vec<ProviderKind>>,
 }
 
 #[cfg(test)]

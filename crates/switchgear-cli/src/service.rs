@@ -94,6 +94,8 @@ pub fn render_launchd_plist(
   <key>ProgramArguments</key>
   <array>
 {args_xml}  </array>
+  <key>LimitLoadToSessionType</key>
+  <string>Background</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -186,7 +188,7 @@ fn run_checked(cmd: &str, args: &[&str]) -> Result<()> {
 pub fn install_commands(platform: Platform, role: ServiceRole, file: &Path) -> Vec<Vec<String>> {
     match platform {
         Platform::MacOs => {
-            let domain = "gui/$UID".to_string();
+            let domain = "user/$UID".to_string();
             vec![
                 vec![
                     "launchctl".into(),
@@ -259,15 +261,19 @@ pub fn install(role: ServiceRole, config: &Path, dry_run: bool) -> Result<()> {
     match platform {
         Platform::MacOs => {
             std::fs::create_dir_all(home()?.join("Library/Logs/switchgear"))?;
-            let domain = format!("gui/{}", uid()?);
-            let service = format!("{domain}/{}", launchd_label(role));
+            let id = uid()?;
+            let label = launchd_label(role);
+            let domain = format!("user/{id}");
+            let service = format!("{domain}/{label}");
+            let legacy_gui_service = format!("gui/{id}/{label}");
             if unchanged
                 && run("launchctl", &["kickstart", "-k", &service])
                     .is_ok_and(|out| out.status.success())
             {
                 // Service was already loaded with identical plist; restarted in place.
             } else {
-                // Unload any previous instance; failure just means it was not loaded.
+                // Unload any previous instance from both user/ and legacy gui/ domains.
+                let _ = run("launchctl", &["bootout", &legacy_gui_service]);
                 let _ = run("launchctl", &["bootout", &service]);
                 let plist = file.display().to_string();
                 let mut last_err = None;
@@ -314,13 +320,17 @@ pub fn stop(role: ServiceRole, dry_run: bool) -> Result<()> {
     let platform = Platform::current()?;
     match platform {
         Platform::MacOs => {
-            let target = format!("gui/{}/{}", uid()?, launchd_label(role));
+            let id = uid()?;
+            let label = launchd_label(role);
+            let target = format!("user/{id}/{label}");
+            let legacy_target = format!("gui/{id}/{label}");
             if dry_run {
                 println!("# would run: launchctl bootout {target}");
                 return Ok(());
             }
-            let out = run("launchctl", &["bootout", &target])?;
-            if !out.status.success() {
+            let out_user = run("launchctl", &["bootout", &target])?;
+            let out_gui = run("launchctl", &["bootout", &legacy_target])?;
+            if !out_user.status.success() && !out_gui.status.success() {
                 println!("{} service was not running", role.as_str());
                 return Ok(());
             }
@@ -347,11 +357,14 @@ pub fn status(role: ServiceRole) -> Result<(PathBuf, bool, bool)> {
     let file = service_file(platform, role)?;
     let installed = file.exists();
     let running = match platform {
-        Platform::MacOs => run(
-            "launchctl",
-            &["print", &format!("gui/{}/{}", uid()?, launchd_label(role))],
-        )
-        .is_ok_and(|o| o.status.success()),
+        Platform::MacOs => {
+            let id = uid()?;
+            let label = launchd_label(role);
+            run("launchctl", &["print", &format!("user/{id}/{label}")])
+                .is_ok_and(|o| o.status.success())
+                || run("launchctl", &["print", &format!("gui/{id}/{label}")])
+                    .is_ok_and(|o| o.status.success())
+        }
         Platform::Linux => run(
             "systemctl",
             &["--user", "is-active", "--quiet", &systemd_unit_name(role)],
@@ -379,6 +392,7 @@ mod tests {
         assert!(plist.contains("    <string>hub</string>\n    <string>--config</string>"));
         assert!(plist.contains("a&amp;b.toml"));
         assert!(!plist.contains("a&b"));
+        assert!(plist.contains("<key>LimitLoadToSessionType</key>\n  <string>Background</string>"));
         assert!(plist.contains("<key>KeepAlive</key>\n  <true/>"));
         assert!(plist.contains("Logs/switchgear/hub.log"));
         assert!(!plist.contains("sudo"));
@@ -477,5 +491,6 @@ mod tests {
         );
         let cmds = install_commands(Platform::MacOs, ServiceRole::Hub, &mac);
         assert_eq!(cmds[1][1], "bootstrap");
+        assert_eq!(cmds[1][2], "user/$UID");
     }
 }

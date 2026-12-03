@@ -110,6 +110,7 @@ fn peer_info(role: ClusterRole, term: u64) -> NodeInfo {
         term,
         priority: 20,
         version: CredentialVersion::new(term, 1),
+        oauth_refresh_providers: None,
     }
 }
 

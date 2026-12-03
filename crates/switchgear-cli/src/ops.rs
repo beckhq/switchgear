@@ -185,6 +185,12 @@ pub async fn status(config_path: &Path, json_out: bool, url: Option<&str>) -> Re
         status["affinity_count"],
         passthrough_suffix,
     );
+    if let Some(warnings) = status["mirror_warnings"].as_array() {
+        for w in warnings.iter().filter_map(Value::as_str) {
+            println!("WARNING: {w}");
+        }
+    }
+    let now = chrono::Utc::now();
     println!(
         "{:<20} {:>6} {:>8} {:>8} {:<10} NOTE",
         "ACCOUNT", "CAP", "5H", "7D", "STATE"
@@ -192,9 +198,13 @@ pub async fn status(config_path: &Path, json_out: bool, url: Option<&str>) -> Re
     for a in accounts["accounts"].as_array().into_iter().flatten() {
         let c = &a["config"];
         let q = &a["quota"];
+        let in_cooldown = a["health"]["cooldown_until"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|dt| dt.with_timezone(&chrono::Utc) > now);
         let state = if c["enabled"] == false {
             "disabled".to_string()
-        } else if a["health"]["cooldown_until"].is_string() {
+        } else if in_cooldown {
             "cooldown".to_string()
         } else {
             "ready".to_string()
@@ -205,10 +215,11 @@ pub async fn status(config_path: &Path, json_out: bool, url: Option<&str>) -> Re
                 o.get("kind").and_then(Value::as_str).unwrap_or("?"),
                 o.get("expires_at").and_then(Value::as_str).unwrap_or("?")
             ),
-            _ => a["health"]["cooldown_reason"]
+            _ if in_cooldown => a["health"]["cooldown_reason"]
                 .as_str()
                 .unwrap_or_default()
                 .to_string(),
+            _ => String::new(),
         };
         let tags = tags_of(&c["tags"]);
         if !tags.is_empty() {

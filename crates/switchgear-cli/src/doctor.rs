@@ -6,7 +6,8 @@ use crate::util::{Result, load_config, local_url, state_dir};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::Path;
-use switchgear_core::{ClusterRole, SwitchgearConfig};
+use switchgear_core::{AccountCredentials, ClusterRole, ProviderKind, SwitchgearConfig};
+use switchgear_providers::{AnthropicConfig, OpenAiConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -215,6 +216,63 @@ fn account_checks(config: &SwitchgearConfig, out: &mut Vec<Check>) {
             "no client keys; mint one per machine with `switchgear keys mint <name>`",
         ));
     }
+
+    let has_anthropic_cid = !AnthropicConfig::from_provider_config(&config.providers.anthropic)
+        .client_id
+        .trim()
+        .is_empty();
+    let has_openai_cid = !OpenAiConfig::from_provider_config(&config.providers.openai)
+        .oauth_client_id
+        .trim()
+        .is_empty();
+    let mut missing_oauth_cfg = Vec::new();
+    for (provider, has_cid, key_name) in [
+        (
+            ProviderKind::Anthropic,
+            has_anthropic_cid,
+            "providers.anthropic.oauth_client_id",
+        ),
+        (
+            ProviderKind::OpenAi,
+            has_openai_cid,
+            "providers.openai.oauth_client_id",
+        ),
+    ] {
+        if has_cid {
+            continue;
+        }
+        let oauth_ids: Vec<String> = accounts
+            .iter()
+            .filter(|a| {
+                a.config.enabled
+                    && a.config.provider == provider
+                    && matches!(
+                        store.get_credentials(&a.config.id),
+                        Some(AccountCredentials::OAuth(_))
+                    )
+            })
+            .map(|a| a.config.id.to_string())
+            .collect();
+        if !oauth_ids.is_empty() {
+            missing_oauth_cfg.push(format!(
+                "missing `{key_name}` for OAuth account(s): {}",
+                oauth_ids.join(", ")
+            ));
+        }
+    }
+    if missing_oauth_cfg.is_empty() {
+        out.push(check(
+            "oauth_refresh",
+            Level::Ok,
+            "all OAuth accounts have provider client_id configured locally",
+        ));
+    } else {
+        out.push(check(
+            "oauth_refresh",
+            Level::Fail,
+            missing_oauth_cfg.join("; "),
+        ));
+    }
 }
 
 async fn live_account_checks(config: &SwitchgearConfig, out: &mut Vec<Check>) {
@@ -279,6 +337,24 @@ async fn live_account_checks(config: &SwitchgearConfig, out: &mut Vec<Check>) {
                 threshold * 100.0
             ),
         ));
+    }
+
+    if let Ok(status_val) = api.get("/status").await {
+        let warnings: Vec<String> = status_val["mirror_warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w.as_str().map(str::to_string))
+            .collect();
+        if warnings.is_empty() {
+            out.push(check(
+                "mirror_parity",
+                Level::Ok,
+                "local hub and reachable peers have matching OAuth refresh capabilities",
+            ));
+        } else {
+            out.push(check("mirror_parity", Level::Fail, warnings.join("; ")));
+        }
     }
 }
 

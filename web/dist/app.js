@@ -2659,7 +2659,20 @@ function renderCluster() {
     return;
   }
   const now = Date.now();
+  const warnings = Array.isArray(state.status?.mirror_warnings) ? state.status.mirror_warnings : [];
+  const warningEls = warnings.map((w) =>
+    h(
+      "div",
+      {
+        class: "node",
+        style: "border-color: var(--danger, #e05252); background: rgba(224,82,82,0.08);",
+      },
+      lamp("bad"),
+      h("span", { style: "font-size: 12px; color: var(--fg);" }, `Mirror parity warning: ${w}`),
+    ),
+  );
   box.replaceChildren(
+    ...warningEls,
     ...nodes.map((n) => {
       const id = String(n.id || "peer");
       const role = String(n.role || "unknown").toLowerCase();
