@@ -298,9 +298,18 @@ impl QuotaSnapshot {
             changed = true;
         }
 
-        if let Some(w) = incoming.session_5h
-            && merge_window(&mut self.session_5h, w, incoming.observed_at)
+        const WEEKLY_WINDOW_THRESHOLD_SECS: u64 = 24 * 3600;
+        if let Some(w) = incoming.session_5h {
+            if merge_window(&mut self.session_5h, w, incoming.observed_at) {
+                changed = true;
+            }
+        } else if self
+            .session_5h
+            .as_ref()
+            .is_some_and(|w| w.window_secs >= WEEKLY_WINDOW_THRESHOLD_SECS)
         {
+            // Clear legacy misclassified weekly-only caps previously stored in `session_5h`.
+            self.session_5h = None;
             changed = true;
         }
         if let Some(w) = incoming.weekly_7d
@@ -337,7 +346,16 @@ impl QuotaSnapshot {
             self.representative_claim = Some(claim);
             changed = true;
         }
+        let prev_raw_len = self.raw_signals.len();
+        self.raw_signals
+            .retain(|k, _| !k.eq_ignore_ascii_case("x-codex-turn-state"));
+        if self.raw_signals.len() != prev_raw_len {
+            changed = true;
+        }
         for (k, v) in incoming.raw_signals {
+            if k.eq_ignore_ascii_case("x-codex-turn-state") {
+                continue;
+            }
             if self.raw_signals.get(&k) != Some(&v) {
                 self.raw_signals.insert(k, v);
                 changed = true;
@@ -513,4 +531,80 @@ pub struct PeerStatus {
     pub last_seen: Option<DateTime<Utc>>,
     pub rtt_ms: Option<u64>,
     pub sync_lag_ms: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_observation_clears_legacy_weekly_session_and_turn_state_only() {
+        let t1 = Utc::now();
+        let t2 = t1 + chrono::Duration::seconds(10);
+
+        let mut legacy = QuotaSnapshot {
+            observed_at: Some(t1),
+            session_5h: Some(WindowState {
+                utilization: 0.03,
+                reset_at: Some(t1 + chrono::Duration::days(6)),
+                status: WindowStatus::Allowed,
+                window_secs: 604_800,
+            }),
+            weekly_7d: None,
+            raw_signals: BTreeMap::from([
+                ("X-Codex-Turn-State".into(), "opaque-token".into()),
+                ("X-Codex-Plan-Type".into(), "prolite".into()),
+            ]),
+            ..Default::default()
+        };
+
+        let incoming = QuotaSnapshot {
+            observed_at: Some(t2),
+            session_5h: None,
+            weekly_7d: Some(WindowState {
+                utilization: 0.04,
+                reset_at: Some(t1 + chrono::Duration::days(6)),
+                status: WindowStatus::Allowed,
+                window_secs: 604_800,
+            }),
+            raw_signals: BTreeMap::from([("X-Codex-Turn-State".into(), "ignored".into())]),
+            ..Default::default()
+        };
+
+        assert!(legacy.merge_observation(incoming));
+        assert!(legacy.session_5h.is_none());
+        assert_eq!(legacy.weekly_7d.as_ref().unwrap().utilization, 0.04);
+        assert!(!legacy.raw_signals.contains_key("X-Codex-Turn-State"));
+        assert_eq!(
+            legacy
+                .raw_signals
+                .get("X-Codex-Plan-Type")
+                .map(String::as_str),
+            Some("prolite")
+        );
+
+        // Genuine 5h session caps survive partial weekly-only updates.
+        let mut with_5h = QuotaSnapshot {
+            observed_at: Some(t1),
+            session_5h: Some(WindowState {
+                utilization: 0.2,
+                reset_at: Some(t1 + chrono::Duration::hours(4)),
+                status: WindowStatus::Allowed,
+                window_secs: 18_000,
+            }),
+            ..Default::default()
+        };
+        let partial = QuotaSnapshot {
+            observed_at: Some(t2),
+            weekly_7d: Some(WindowState {
+                utilization: 0.5,
+                reset_at: Some(t1 + chrono::Duration::days(5)),
+                status: WindowStatus::Allowed,
+                window_secs: 604_800,
+            }),
+            ..Default::default()
+        };
+        assert!(with_5h.merge_observation(partial));
+        assert_eq!(with_5h.session_5h.as_ref().unwrap().window_secs, 18_000);
+    }
 }
