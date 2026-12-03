@@ -772,19 +772,20 @@ pub fn parse_codex_quota_headers_at(
         }
         let Ok(value) = value.to_str() else { continue };
         let value = value.trim();
-        raw_signals.insert(title_case(name), value.to_string());
+        // Never persist opaque turn-state session tokens in raw quota signals.
+        if name != "x-codex-turn-state" {
+            raw_signals.insert(title_case(name), value.to_string());
+        }
 
         match name {
             "x-codex-primary-used-percent" => primary.used_percent = parse_percent(value),
-            "x-codex-primary-window-minutes" => primary.window_minutes = parse_positive_f64(value),
+            "x-codex-primary-window-minutes" => primary.set_window_minutes(value),
             "x-codex-primary-reset-at" => primary.reset_at = parse_codex_reset_at(value),
             "x-codex-primary-reset-after-seconds" => {
                 primary.reset_after_secs = parse_non_negative_f64(value);
             }
             "x-codex-secondary-used-percent" => secondary.used_percent = parse_percent(value),
-            "x-codex-secondary-window-minutes" => {
-                secondary.window_minutes = parse_positive_f64(value);
-            }
+            "x-codex-secondary-window-minutes" => secondary.set_window_minutes(value),
             "x-codex-secondary-reset-at" => secondary.reset_at = parse_codex_reset_at(value),
             "x-codex-secondary-reset-after-seconds" => {
                 secondary.reset_after_secs = parse_non_negative_f64(value);
@@ -793,8 +794,24 @@ pub fn parse_codex_quota_headers_at(
         }
     }
 
-    let session_5h = primary.into_window(CODEX_PRIMARY_DEFAULT_WINDOW_SECS, now);
-    let weekly_7d = secondary.into_window(CODEX_SECONDARY_DEFAULT_WINDOW_SECS, now);
+    // Classify each present Codex window by its actual duration (>= 24h -> weekly_7d, < 24h -> session_5h).
+    // Weekly-only plans (e.g. business/prolite) report their 7-day cap (10080m) in `primary`
+    // with `secondary-window-minutes: 0`, whereas 5h+7d plans report 300m in `primary` and 10080m in `secondary`.
+    const WEEKLY_THRESHOLD_SECS: u64 = 24 * 3600;
+    let primary_win = primary.into_window(CODEX_PRIMARY_DEFAULT_WINDOW_SECS, now);
+    let secondary_win = secondary.into_window(CODEX_SECONDARY_DEFAULT_WINDOW_SECS, now);
+
+    let mut session_5h: Option<WindowState> = None;
+    let mut weekly_7d: Option<WindowState> = None;
+    for win in [primary_win, secondary_win].into_iter().flatten() {
+        if win.window_secs >= WEEKLY_THRESHOLD_SECS {
+            if weekly_7d.is_none() {
+                weekly_7d = Some(win);
+            }
+        } else if session_5h.is_none() {
+            session_5h = Some(win);
+        }
+    }
 
     if session_5h.is_none() && weekly_7d.is_none() {
         return None;
@@ -838,12 +855,30 @@ pub fn parse_openai_or_codex_quota_headers_at(
 struct CodexWindowParts {
     used_percent: Option<f64>,
     window_minutes: Option<f64>,
+    disabled: bool,
     reset_at: Option<DateTime<Utc>>,
     reset_after_secs: Option<f64>,
 }
 
 impl CodexWindowParts {
+    fn set_window_minutes(&mut self, raw: &str) {
+        if let Ok(v) = raw.trim().parse::<f64>()
+            && v.is_finite()
+        {
+            if v <= 0.0 {
+                self.disabled = true;
+                self.window_minutes = None;
+            } else {
+                self.disabled = false;
+                self.window_minutes = Some(v);
+            }
+        }
+    }
+
     fn into_window(self, default_window_secs: u64, now: DateTime<Utc>) -> Option<WindowState> {
+        if self.disabled {
+            return None;
+        }
         let used_percent = self.used_percent?;
         let utilization = (used_percent / 100.0).clamp(0.0, 1.0);
         let status = if utilization >= 1.0 {
@@ -860,6 +895,7 @@ impl CodexWindowParts {
             .unwrap_or(default_window_secs);
         let reset_at = self.reset_at.or_else(|| {
             self.reset_after_secs
+                .filter(|&secs| secs > 0.0)
                 .map(|secs| now + ChronoDuration::milliseconds((secs * 1000.0).round() as i64))
         });
         Some(WindowState {
@@ -876,13 +912,6 @@ fn parse_percent(raw: &str) -> Option<f64> {
     raw.parse::<f64>()
         .ok()
         .filter(|v| v.is_finite() && *v >= 0.0)
-}
-
-fn parse_positive_f64(raw: &str) -> Option<f64> {
-    raw.trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite() && *v > 0.0)
 }
 
 fn parse_non_negative_f64(raw: &str) -> Option<f64> {
@@ -1351,5 +1380,56 @@ mod tests {
             }
             other => panic!("expected ProviderError::Protocol, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn weekly_only_codex_plan_maps_primary_10080m_to_weekly_and_strips_turn_state() {
+        let now = DateTime::from_timestamp(1_796_279_500, 0).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-codex-plan-type",
+            HeaderValue::from_static("self_serve_business_prolite"),
+        );
+        headers.insert(
+            "x-codex-primary-used-percent",
+            HeaderValue::from_static("3"),
+        );
+        headers.insert(
+            "x-codex-primary-window-minutes",
+            HeaderValue::from_static("10080"),
+        );
+        headers.insert(
+            "x-codex-primary-reset-at",
+            HeaderValue::from_static("1796791661"),
+        );
+        headers.insert(
+            "x-codex-primary-reset-after-seconds",
+            HeaderValue::from_static("512159"),
+        );
+        headers.insert(
+            "x-codex-secondary-used-percent",
+            HeaderValue::from_static("0"),
+        );
+        headers.insert(
+            "x-codex-secondary-window-minutes",
+            HeaderValue::from_static("0"),
+        );
+        headers.insert(
+            "x-codex-secondary-reset-after-seconds",
+            HeaderValue::from_static("0"),
+        );
+        headers.insert(
+            "x-codex-turn-state",
+            HeaderValue::from_static("gAAAAABrSecretTurnStateBlob"),
+        );
+
+        let snap = parse_codex_quota_headers_at(&headers, None, now).expect("parsed quota");
+        assert!(snap.session_5h.is_none(), "weekly-only plan has no 5h cap");
+        let weekly = snap.weekly_7d.expect("weekly_7d present");
+        assert!((weekly.utilization - 0.03).abs() < 1e-6);
+        assert_eq!(weekly.window_secs, 604_800);
+        assert_eq!(weekly.reset_at, DateTime::from_timestamp(1_796_791_661, 0));
+        assert_eq!(snap.representative_claim.as_deref(), Some("seven_day"));
+        assert!(!snap.raw_signals.contains_key("X-Codex-Turn-State"));
     }
 }
