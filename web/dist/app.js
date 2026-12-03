@@ -1184,9 +1184,11 @@ async function refreshSensors() {
 function renderSensors() {
   const strip = $("sensors-strip");
   if (!strip) return;
-  const visible = (Array.isArray(state.sensors) ? state.sensors : []).filter(
-    (s) => s && String(s.status || "").toLowerCase() !== "disabled",
-  );
+  const visible = (Array.isArray(state.sensors) ? state.sensors : []).filter((s) => {
+    if (!s) return false;
+    const status = String(s.status || "").toLowerCase();
+    return status !== "disabled" && status !== "not_installed";
+  });
   if (!visible.length) {
     strip.replaceChildren();
     strip.hidden = true;

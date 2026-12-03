@@ -12,9 +12,12 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::io::ErrorKind;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use switchgear_core::{AntigravitySensorConfig, ExternalSensorReading, SensorBucket, SensorStatus};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::sync::Notify;
 
 /// Stable sensor identifier reported in [`ExternalSensorReading::id`].
 pub const ANTIGRAVITY_SENSOR_ID: &str = "antigravity";
@@ -68,7 +71,7 @@ async fn poll_antigravity_sensor_with_timeout(
     .stderr(Stdio::piped())
     .kill_on_drop(true);
 
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) if err.kind() == ErrorKind::NotFound => {
             return ExternalSensorReading {
@@ -100,9 +103,73 @@ async fn poll_antigravity_sensor_with_timeout(
         }
     };
 
-    let output = match tokio::time::timeout(hard_timeout, child.wait_with_output()).await {
-        Ok(Ok(output)) => output,
+    const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+    let auth_notify = Arc::new(Notify::new());
+    let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+    let spawn_reader = |stream: Option<tokio::process::ChildStdout>,
+                        buf: Arc<Mutex<Vec<u8>>>,
+                        notify: Arc<Notify>| {
+        tokio::spawn(async move {
+            let Some(mut stream) = stream else { return };
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = stream.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+                let avail = MAX_CAPTURE_BYTES.saturating_sub(guard.len());
+                if avail > 0 {
+                    guard.extend_from_slice(&chunk[..n.min(avail)]);
+                }
+                if contains_auth_required(&String::from_utf8_lossy(&guard)) {
+                    notify.notify_waiters();
+                }
+            }
+        })
+    };
+    let spawn_err_reader = |stream: Option<tokio::process::ChildStderr>,
+                            buf: Arc<Mutex<Vec<u8>>>,
+                            notify: Arc<Notify>| {
+        tokio::spawn(async move {
+            let Some(mut stream) = stream else { return };
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = stream.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+                let avail = MAX_CAPTURE_BYTES.saturating_sub(guard.len());
+                if avail > 0 {
+                    guard.extend_from_slice(&chunk[..n.min(avail)]);
+                }
+                if contains_auth_required(&String::from_utf8_lossy(&guard)) {
+                    notify.notify_waiters();
+                }
+            }
+        })
+    };
+
+    let out_task = spawn_reader(child.stdout.take(), stdout_buf.clone(), auth_notify.clone());
+    let err_task = spawn_err_reader(child.stderr.take(), stderr_buf.clone(), auth_notify.clone());
+
+    let wait_outcome = tokio::select! {
+        res = tokio::time::timeout(hard_timeout, child.wait()) => res,
+        _ = auth_notify.notified() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            out_task.abort();
+            err_task.abort();
+            return auth_required_reading(cfg, observed_at);
+        }
+    };
+
+    let status = match wait_outcome {
+        Ok(Ok(status)) => status,
         Ok(Err(err)) => {
+            out_task.abort();
+            err_task.abort();
             return ExternalSensorReading {
                 id: ANTIGRAVITY_SENSOR_ID.to_string(),
                 label,
@@ -116,6 +183,19 @@ async fn poll_antigravity_sensor_with_timeout(
             };
         }
         Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = tokio::time::timeout(Duration::from_millis(200), out_task).await;
+            let _ = tokio::time::timeout(Duration::from_millis(200), err_task).await;
+            let partial_out =
+                String::from_utf8_lossy(&stdout_buf.lock().unwrap_or_else(|e| e.into_inner()))
+                    .into_owned();
+            let partial_err =
+                String::from_utf8_lossy(&stderr_buf.lock().unwrap_or_else(|e| e.into_inner()))
+                    .into_owned();
+            if contains_auth_required(&partial_out) || contains_auth_required(&partial_err) {
+                return auth_required_reading(cfg, observed_at);
+            }
             return ExternalSensorReading {
                 id: ANTIGRAVITY_SENSOR_ID.to_string(),
                 label,
@@ -132,8 +212,12 @@ async fn poll_antigravity_sensor_with_timeout(
         }
     };
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let _ = tokio::time::timeout(Duration::from_secs(1), out_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), err_task).await;
+    let stdout =
+        String::from_utf8_lossy(&stdout_buf.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
+    let stderr =
+        String::from_utf8_lossy(&stderr_buf.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
 
     if contains_auth_required(&stdout) || contains_auth_required(&stderr) {
         return auth_required_reading(cfg, observed_at);
@@ -141,15 +225,15 @@ async fn poll_antigravity_sensor_with_timeout(
 
     if !stdout.trim().is_empty() {
         let reading = parse_antigravity_usage_output(&stdout, cfg, observed_at);
-        if reading.status != SensorStatus::Error || output.status.success() {
+        if reading.status != SensorStatus::Error || status.success() {
             return reading;
         }
     }
 
-    if !output.status.success() {
+    if !status.success() {
         let detail = sanitize_summary(&stderr)
             .or_else(|| sanitize_summary(&stdout))
-            .unwrap_or_else(|| format!("exited with status {}", output.status));
+            .unwrap_or_else(|| format!("exited with status {status}"));
         return ExternalSensorReading {
             id: ANTIGRAVITY_SENSOR_ID.to_string(),
             label,
