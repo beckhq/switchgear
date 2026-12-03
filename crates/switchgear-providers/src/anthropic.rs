@@ -176,6 +176,11 @@ impl AnthropicProvider {
         Self::new(AnthropicConfig::from_provider_config(cfg))
     }
 
+    /// True when an Anthropic OAuth `client_id` is configured on this provider.
+    pub fn has_oauth_client_id(&self) -> bool {
+        !self.config.client_id.trim().is_empty()
+    }
+
     /// Uses a caller-supplied client (shared pools, custom TLS). It should not follow redirects.
     pub fn with_client(config: AnthropicConfig, client: reqwest::Client) -> Self {
         Self { config, client }

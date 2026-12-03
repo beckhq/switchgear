@@ -161,6 +161,7 @@ async fn status(State(state): State<Arc<HubState>>) -> Json<Value> {
         "accounts_active": active,
         "compat_cliproxy": state.config.compat.cliproxy,
         "passthrough": state.config.server.passthrough,
+        "oauth_login_enabled": state.login_provider.has_oauth_client_id(),
         "primary_url": primary_url,
         "started_at": state.started_at,
     }))

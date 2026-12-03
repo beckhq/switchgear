@@ -508,6 +508,145 @@ function wireApiKeyDialog() {
   });
 }
 
+function wireLoginClaudeDialog() {
+  const dialog = $("login-claude-dialog");
+  const openBtn = $("login-claude-btn");
+  if (!dialog || !openBtn) return;
+
+  let pendingLoginId = null;
+  let pendingAuthorizeUrl = "";
+
+  const errEl = $("login-claude-error");
+  const startWrap = $("login-claude-step-start");
+  const finishWrap = $("login-claude-step-finish");
+  const startBtn = $("login-claude-start-btn");
+  const openLink = $("login-claude-open-link");
+  const copyBtn = $("login-claude-copy-btn");
+  const codeInput = $("login-claude-code");
+  const submitBtn = $("login-claude-submit");
+
+  const showErr = (msg) => {
+    errEl.textContent = msg;
+    errEl.hidden = false;
+  };
+  const reset = () => {
+    pendingLoginId = null;
+    pendingAuthorizeUrl = "";
+    errEl.hidden = true;
+    errEl.textContent = "";
+    if (codeInput) codeInput.value = "";
+    startWrap.hidden = false;
+    finishWrap.hidden = true;
+    startBtn.disabled = false;
+    submitBtn.disabled = true;
+    openLink.setAttribute("href", "#");
+  };
+
+  openBtn.addEventListener("click", () => {
+    reset();
+    $("login-claude-label").value = "";
+    $("login-claude-capacity").value = "6.5";
+    $("login-claude-tags").value = "";
+    dialog.showModal();
+    $("login-claude-label").focus();
+  });
+
+  $("login-claude-cancel").addEventListener("click", () => {
+    reset();
+    dialog.close();
+  });
+  dialog.addEventListener("close", reset);
+
+  startBtn.addEventListener("click", async () => {
+    errEl.hidden = true;
+    startBtn.disabled = true;
+    try {
+      const data = await api("POST", "/login/claude/start", {});
+      if (!data?.login_id || !data?.authorize_url) {
+        throw new Error("Hub did not return a login URL.");
+      }
+      pendingLoginId = String(data.login_id);
+      pendingAuthorizeUrl = String(data.authorize_url);
+      openLink.setAttribute("href", pendingAuthorizeUrl);
+      startWrap.hidden = true;
+      finishWrap.hidden = false;
+      submitBtn.disabled = false;
+      codeInput.focus();
+    } catch (err) {
+      if (err.status === 401) {
+        dialog.close();
+      } else if (!err.quiet) {
+        showErr(err.message || "Could not start Claude login.");
+      }
+      startBtn.disabled = false;
+    }
+  });
+
+  copyBtn.addEventListener("click", async () => {
+    if (!pendingAuthorizeUrl) return;
+    try {
+      await navigator.clipboard.writeText(pendingAuthorizeUrl);
+      toast("Sign-in URL copied", "ok");
+    } catch {
+      toast("Copy failed — use the Open Anthropic sign-in button", "bad");
+    }
+  });
+
+  $("login-claude-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const label = $("login-claude-label").value.trim();
+    const capacityRaw = Number($("login-claude-capacity").value);
+    const rawTags = $("login-claude-tags").value;
+    const code = codeInput.value.trim();
+
+    if (!pendingLoginId) {
+      showErr("Generate a sign-in link first.");
+      return;
+    }
+    if (!label) {
+      showErr("Account label is required.");
+      return;
+    }
+    if (!Number.isFinite(capacityRaw) || capacityRaw <= 0) {
+      showErr("Capacity weight must be a positive number.");
+      return;
+    }
+    if (!code) {
+      showErr("Paste the code#state string returned by Anthropic.");
+      return;
+    }
+    const tags = rawTags
+      .split(",")
+      .map((t) => t.trim())
+      .filter(Boolean);
+
+    errEl.hidden = true;
+    submitBtn.disabled = true;
+    codeInput.value = "";
+    try {
+      await mutate(async () => {
+        const created = await api("POST", "/login/claude/finish", {
+          login_id: pendingLoginId,
+          code,
+          label,
+          capacity: capacityRaw,
+          tags: tags.length ? tags : undefined,
+        });
+        const shownLabel = created?.config?.label || label;
+        toast(`Signed in Claude account ${shownLabel}`, "ok");
+      });
+      dialog.close();
+    } catch (err) {
+      if (err.status === 401) {
+        dialog.close();
+      } else if (!err.quiet) {
+        showErr(err.message || "Could not complete Claude login.");
+        submitBtn.disabled = false;
+      }
+    }
+  });
+}
+
 // ---------------------------------------------------------------- toast
 
 let toastTimer;
@@ -585,21 +724,25 @@ function normalizeAccount(raw) {
   };
 }
 
-/** Utilization, reset countdown and linear pace for one quota window at `now` (ms). */
+/** Utilization, remaining burndown, reset countdown and linear pace for one quota window at `now` (ms). */
 function windowInfo(w, now) {
   if (!w) return null;
   const reset = w.reset_at ? Date.parse(w.reset_at) : NaN;
   const known = Number.isFinite(reset);
   const elapsedReset = known && now >= reset;
   const used = elapsedReset ? 0 : clamp(Number(w.utilization) || 0, 0, 1.5);
+  const remaining = clamp(1 - used, 0, 1);
   const secsLeft = known && !elapsedReset ? (reset - now) / 1000 : null;
   const span = Number(w.window_secs) || null;
   const elapsed = secsLeft != null && span ? clamp(1 - secsLeft / span, 0, 1) : null;
+  const expectedRemaining = elapsed != null ? clamp(1 - elapsed, 0, 1) : null;
   return {
     used,
+    remaining,
     secsLeft,
     elapsed,
-    surplus: elapsed != null ? elapsed - used : null, // > 0: under linear pace
+    expectedRemaining,
+    surplus: elapsed != null ? elapsed - used : null, // > 0: more fuel left than time left
     rejected: w.status === "rejected" && !elapsedReset,
   };
 }
@@ -645,7 +788,16 @@ function aggregate(accounts, pick, now) {
     }
   }
   if (!count) return null;
-  return { used: used / weight, elapsed: paced ? elapsed / paced : null, count, capacity: weight };
+  const avgUsed = used / weight;
+  const avgElapsed = paced ? elapsed / paced : null;
+  return {
+    used: avgUsed,
+    remaining: clamp(1 - avgUsed, 0, 1),
+    elapsed: avgElapsed,
+    expectedRemaining: avgElapsed != null ? clamp(1 - avgElapsed, 0, 1) : null,
+    count,
+    capacity: weight,
+  };
 }
 
 // ---------------------------------------------------------------- rendering: header
@@ -658,6 +810,11 @@ function renderStatus() {
   badge.textContent = role === "unknown" ? "—" : role.toUpperCase();
   const passthroughBadge = $("passthrough-badge");
   if (passthroughBadge) passthroughBadge.hidden = !s.passthrough;
+  const loginClaudeBtn = $("login-claude-btn");
+  if (loginClaudeBtn) {
+    loginClaudeBtn.hidden = !s.oauth_login_enabled;
+    loginClaudeBtn.disabled = role === "standby";
+  }
   const addKeyBtn = $("add-api-key-btn");
   if (addKeyBtn) {
     const isStandby = role === "standby";
@@ -882,7 +1039,8 @@ function renderTelemetry() {
 
 function meter(info, { tall = false, pace = false } = {}) {
   const lvl = info ? level(info) : "off";
-  const fill = h("span", { class: "meter-fill", style: { "--pct": pct(info ? Math.min(info.used, 1) : 0, 1) } });
+  const remaining = info ? clamp(info.remaining ?? 1 - info.used, 0, 1) : 0;
+  const fill = h("span", { class: "meter-fill", style: { "--pct": pct(remaining, 1) } });
   const el = h(
     "div",
     {
@@ -891,21 +1049,40 @@ function meter(info, { tall = false, pace = false } = {}) {
       role: "meter",
       "aria-valuemin": "0",
       "aria-valuemax": "100",
-      "aria-valuenow": info ? String(Math.round(info.used * 100)) : "0",
+      "aria-valuenow": info ? String(Math.round(remaining * 100)) : "0",
     },
     fill,
   );
-  if (pace && info?.elapsed != null) {
-    el.append(h("span", { class: "pace-tick", style: { "--pace": pct(info.elapsed, 2) }, title: `Linear pace: ${pct(info.elapsed)} of the window elapsed` }));
+  if (pace && info?.expectedRemaining != null) {
+    el.append(
+      h("span", {
+        class: "pace-tick",
+        style: { "--pace": pct(info.expectedRemaining, 2) },
+        title: `Linear burndown pace: ${pct(info.expectedRemaining)} left expected (${pct(info.elapsed)} of window elapsed)`,
+      }),
+    );
   }
   return el;
 }
 
 function aggregateCard(title, agg, withPace) {
   const value = agg
-    ? h("span", { class: "aggregate-value" }, pct(agg.used), h("small", {}, `${agg.count} acct · ${capacity(agg.capacity)}`))
+    ? h(
+        "span",
+        { class: "aggregate-value" },
+        `${pct(agg.remaining)} left`,
+        h("small", {}, `${agg.count} acct · ${capacity(agg.capacity)}`),
+      )
     : h("span", { class: "aggregate-value" }, "—");
-  const info = agg ? { used: agg.used, elapsed: withPace ? agg.elapsed : null, rejected: false } : null;
+  const info = agg
+    ? {
+        used: agg.used,
+        remaining: agg.remaining,
+        elapsed: withPace ? agg.elapsed : null,
+        expectedRemaining: withPace ? agg.expectedRemaining : null,
+        rejected: false,
+      }
+    : null;
   return h(
     "div",
     { class: "aggregate" },
@@ -934,7 +1111,7 @@ function sessionCell(a, now) {
     h(
       "div",
       { class: "window-line" },
-      h("span", {}, h("b", {}, pct(info.used)), " used"),
+      h("span", {}, h("b", {}, pct(info.remaining)), " left"),
       h("span", { title: "Resets in" }, `↻ ${duration(info.secsLeft)}`),
     ),
   );
@@ -952,7 +1129,10 @@ function weeklyCell(a, now) {
           "span",
           {
             class: `surplus ${info.surplus >= 0 ? "pos" : "neg"}`,
-            title: info.surplus >= 0 ? "Under linear pace: quota left to spend before reset" : "Ahead of linear pace",
+            title:
+              info.surplus >= 0
+                ? "Surplus fuel: more quota left than time remaining before reset"
+                : "Deficit: less quota left than time remaining before reset",
           },
           `${signed(info.surplus)} ${info.surplus >= 0 ? "surplus" : "deficit"}`,
         );
@@ -964,7 +1144,7 @@ function weeklyCell(a, now) {
     h(
       "div",
       { class: "window-line" },
-      h("span", {}, h("b", {}, pct(info.used)), " · ", pace),
+      h("span", {}, h("b", {}, `${pct(info.remaining)} left`), " · ", pace),
       h("span", { title: "Resets in" }, `↻ ${duration(info.secsLeft)}`),
     ),
   );
@@ -2480,6 +2660,7 @@ function startPolling() {
 
 wireKeyDialog();
 wireApiKeyDialog();
+wireLoginClaudeDialog();
 wireRouting();
 wireCluster();
 wireFeed();

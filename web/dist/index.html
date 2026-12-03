@@ -53,6 +53,7 @@
           <h2 id="board-title"><span class="plate">01</span>Quota &amp; pacing</h2>
           <div class="board-head-actions">
             <span class="panel-note" id="board-note"></span>
+            <button class="btn btn-small" id="login-claude-btn" type="button" aria-haspopup="dialog" hidden>+ Login Claude</button>
             <button class="btn btn-small btn-copper" id="add-api-key-btn" type="button" aria-haspopup="dialog">+ Add API Key</button>
           </div>
         </header>
@@ -174,6 +175,48 @@
         <div class="dialog-actions">
           <button class="btn btn-ghost" type="button" id="api-key-cancel">Cancel</button>
           <button class="btn btn-copper" type="submit" id="api-key-submit">Add API Key</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="login-claude-dialog" aria-label="Sign in Claude account">
+      <form id="login-claude-form" autocomplete="off">
+        <h2>Sign in Claude account</h2>
+        <p>Start a PKCE login on this hub, sign in using a private/separate browser profile for the target account, then paste the <code>code#state</code> string back here.</p>
+        <p class="key-reason" id="login-claude-error" hidden></p>
+        <div class="dialog-row">
+          <label class="dialog-field" for="login-claude-label">
+            <span>Account label</span>
+            <input type="text" id="login-claude-label" name="label" required autocomplete="off" spellcheck="false" placeholder="e.g. work, personal" />
+          </label>
+          <label class="dialog-field dialog-field-narrow" for="login-claude-capacity">
+            <span>Capacity</span>
+            <input type="number" id="login-claude-capacity" name="capacity" min="0.1" step="0.1" value="6.5" required />
+          </label>
+        </div>
+        <label class="dialog-field" for="login-claude-tags">
+          <span>Tags (optional, comma-separated)</span>
+          <input type="text" id="login-claude-tags" name="tags" autocomplete="off" spellcheck="false" placeholder="work, personal" />
+        </label>
+        <div class="dialog-field" id="login-claude-step-start">
+          <button class="btn btn-copper" type="button" id="login-claude-start-btn">1. Generate sign-in link</button>
+        </div>
+        <div id="login-claude-step-finish" hidden>
+          <div class="dialog-field">
+            <span>Open in an incognito or dedicated browser profile</span>
+            <div class="dialog-row">
+              <a class="btn btn-small btn-copper" id="login-claude-open-link" href="#" target="_blank" rel="noopener noreferrer">Open Anthropic sign-in ↗</a>
+              <button class="btn btn-small btn-ghost" type="button" id="login-claude-copy-btn">Copy URL</button>
+            </div>
+          </div>
+          <label class="dialog-field" for="login-claude-code">
+            <span>2. Paste <code>code#state</code> from Anthropic</span>
+            <input type="password" id="login-claude-code" name="code" autocomplete="off" spellcheck="false" placeholder="code#state" />
+          </label>
+        </div>
+        <div class="dialog-actions">
+          <button class="btn btn-ghost" type="button" id="login-claude-cancel">Cancel</button>
+          <button class="btn btn-copper" type="submit" id="login-claude-submit" disabled>Finish login</button>
         </div>
       </form>
     </dialog>
