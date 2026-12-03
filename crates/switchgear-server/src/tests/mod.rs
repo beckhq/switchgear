@@ -3,6 +3,7 @@
 
 mod auth_ui;
 mod cluster_e2e;
+mod codex_e2e;
 mod hardening;
 mod hub_e2e;
 mod scope_e2e;
@@ -311,6 +312,7 @@ pub(crate) fn oauth(access: &str, refresh: &str, expires_in_secs: i64) -> Accoun
         scopes: vec!["user:inference".into()],
         token_type: "Bearer".into(),
         last_refresh: None,
+        chatgpt_account_id: None,
     })
 }
 

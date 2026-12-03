@@ -35,6 +35,7 @@ fn oauth(access: &str, refresh: &str) -> AccountCredentials {
         scopes: vec!["user:inference".into()],
         token_type: "Bearer".into(),
         last_refresh: None,
+        chatgpt_account_id: None,
     })
 }
 
@@ -926,4 +927,136 @@ fn older_concurrent_observation_cannot_regress_exhausted_reading() {
     assert_eq!(quota.session_5h, Some(exhausted));
     assert_eq!(quota.observed_at, Some(t));
     assert_eq!(store.observation_rev(), rev);
+}
+
+#[test]
+fn chatgpt_account_id_persists_replicates_and_loads_legacy_state_without_it() {
+    let tmp_a = tempfile::tempdir().unwrap();
+    let tmp_b = tempfile::tempdir().unwrap();
+    let crypto = cluster_crypto();
+
+    // 1. Round-trip chatgpt_account_id to disk and replicate to a peer store.
+    {
+        let store_a = open(tmp_a.path(), "hub-a");
+        let mut cfg = account("codex-a");
+        cfg.provider = ProviderKind::OpenAi;
+        store_a.upsert_account(cfg).unwrap();
+        let codex_creds = AccountCredentials::OAuth(OAuthTokens {
+            access_token: SecretString::new(ACCESS_V1),
+            refresh_token: Some(SecretString::new(REFRESH_V1)),
+            expires_at: None,
+            scopes: vec!["openid".into()],
+            token_type: "Bearer".into(),
+            last_refresh: None,
+            chatgpt_account_id: Some("acct-chatgpt-workspace-42".into()),
+        });
+        store_a
+            .update_credentials(&AccountId::new("codex-a"), codex_creds)
+            .unwrap();
+
+        let snap = store_a
+            .export_replication_snapshot(&crypto, "hub-a")
+            .unwrap();
+        let store_b = open(tmp_b.path(), "hub-b");
+        let outcome = store_b.apply_replication_snapshot(&crypto, &snap).unwrap();
+        assert_eq!(outcome.adopted, vec![AccountId::new("codex-a")]);
+        match store_b.get_credentials(&AccountId::new("codex-a")).unwrap() {
+            AccountCredentials::OAuth(tokens) => {
+                assert_eq!(
+                    tokens.chatgpt_account_id.as_deref(),
+                    Some("acct-chatgpt-workspace-42")
+                );
+            }
+            AccountCredentials::ApiKey(_) => panic!("expected oauth"),
+        }
+    }
+
+    // Reopen hub-a from disk and confirm chatgpt_account_id survived state.enc persistence.
+    {
+        let reopened = open(tmp_a.path(), "hub-a");
+        match reopened
+            .get_credentials(&AccountId::new("codex-a"))
+            .unwrap()
+        {
+            AccountCredentials::OAuth(tokens) => {
+                assert_eq!(
+                    tokens.chatgpt_account_id.as_deref(),
+                    Some("acct-chatgpt-workspace-42")
+                );
+            }
+            AccountCredentials::ApiKey(_) => panic!("expected oauth"),
+        }
+    }
+
+    // 2. Backwards compatibility: a legacy state.enc written BEFORE chatgpt_account_id
+    //    existed (field absent from the encrypted JSON) deserializes seamlessly as None.
+    let legacy_dir = tempfile::tempdir().unwrap();
+    let master_key = VaultCrypto::generate_psk();
+    fs::write(
+        legacy_dir.path().join(MASTER_KEY_FILE),
+        master_key.expose_secret().as_bytes(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(legacy_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            legacy_dir.path().join(MASTER_KEY_FILE),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    let local = VaultCrypto::from_psk(&master_key).unwrap();
+    let now = Utc::now();
+    let legacy_record = AccountRecord {
+        config: account("legacy-claude"),
+        quota: QuotaSnapshot::default(),
+        health: AccountHealth::default(),
+        version: CredentialVersion::new(1, 2),
+        created_at: now,
+        updated_at: now,
+        last_refresh: Some(now),
+        auth_type: "oauth".into(),
+    };
+    let legacy_json = serde_json::json!({
+        "format": STATE_FORMAT,
+        "cluster": {
+            "node_id": "legacy-node",
+            "version": { "generation": 1, "seq": 2 }
+        },
+        "observation_rev": 0,
+        "accounts": [legacy_record],
+        "credentials": {
+            "legacy-claude": {
+                "version": { "generation": 1, "seq": 2 },
+                "credentials": {
+                    "type": "oauth",
+                    "access_token": ACCESS_V2,
+                    "refresh_token": REFRESH_V2,
+                    "expires_at": null,
+                    "scopes": ["user:inference"],
+                    "token_type": "Bearer",
+                    "last_refresh": now
+                }
+            }
+        }
+    });
+    let env = local
+        .encrypt(legacy_json.to_string().as_bytes(), STATE_AAD)
+        .unwrap();
+    fs::write(legacy_dir.path().join(STATE_FILE), env.to_json().as_bytes()).unwrap();
+
+    let loaded = open(legacy_dir.path(), "legacy-node");
+    match loaded
+        .get_credentials(&AccountId::new("legacy-claude"))
+        .unwrap()
+    {
+        AccountCredentials::OAuth(tokens) => {
+            assert_eq!(tokens.access_token.expose_secret(), ACCESS_V2);
+            assert_eq!(tokens.refresh_token.unwrap().expose_secret(), REFRESH_V2);
+            assert_eq!(tokens.chatgpt_account_id, None);
+        }
+        AccountCredentials::ApiKey(_) => panic!("expected oauth"),
+    }
 }

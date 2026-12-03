@@ -1168,6 +1168,8 @@ enum StoredCredentials {
         scopes: Vec<String>,
         token_type: String,
         last_refresh: Option<DateTime<Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chatgpt_account_id: Option<String>,
     },
     ApiKey {
         key: String,
@@ -1180,10 +1182,12 @@ impl Drop for StoredCredentials {
             Self::OAuth {
                 access_token,
                 refresh_token,
+                chatgpt_account_id,
                 ..
             } => {
                 access_token.zeroize();
                 refresh_token.zeroize();
+                chatgpt_account_id.zeroize();
             }
             Self::ApiKey { key } => key.zeroize(),
         }
@@ -1203,6 +1207,7 @@ impl StoredCredentials {
                 scopes: t.scopes.clone(),
                 token_type: t.token_type.clone(),
                 last_refresh: t.last_refresh,
+                chatgpt_account_id: t.chatgpt_account_id.clone(),
             },
             AccountCredentials::ApiKey(k) => Self::ApiKey {
                 key: k.expose_secret().to_string(),
@@ -1219,6 +1224,7 @@ impl StoredCredentials {
                 scopes,
                 token_type,
                 last_refresh,
+                chatgpt_account_id,
             } => AccountCredentials::OAuth(OAuthTokens {
                 access_token: SecretString::new(access_token.as_str()),
                 refresh_token: refresh_token.as_deref().map(SecretString::new),
@@ -1226,6 +1232,7 @@ impl StoredCredentials {
                 scopes: scopes.clone(),
                 token_type: token_type.clone(),
                 last_refresh: *last_refresh,
+                chatgpt_account_id: chatgpt_account_id.clone(),
             }),
             Self::ApiKey { key } => AccountCredentials::ApiKey(SecretString::new(key.as_str())),
         }

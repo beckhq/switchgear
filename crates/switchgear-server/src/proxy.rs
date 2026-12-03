@@ -1208,6 +1208,7 @@ mod tests {
                 scopes: vec![],
                 token_type: "Bearer".into(),
                 last_refresh: None,
+                chatgpt_account_id: None,
             })
         };
         assert!(needs_refresh(

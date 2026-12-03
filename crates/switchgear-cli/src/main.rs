@@ -146,7 +146,7 @@ enum Commands {
         #[command(flatten)]
         cfg: ConfigArg,
     },
-    /// Account management (API keys, tags)
+    /// Account management (API keys, Codex OAuth import, tags)
     Accounts {
         #[command(subcommand)]
         action: AccountsAction,
@@ -316,6 +316,27 @@ enum AccountsAction {
         /// Read the API key from stdin without prompting
         #[arg(long)]
         api_key_stdin: bool,
+    },
+    /// Import OpenAI Codex subscription OAuth credentials from ~/.codex/auth.json or stdin
+    ImportCodex {
+        /// Human-readable label for this account
+        #[arg(long)]
+        label: String,
+        /// Relative plan/rate-limit capacity weight (default: 1.0)
+        #[arg(long)]
+        capacity: Option<f64>,
+        /// Allow routing into paid overage once subscription quota hits 100%
+        #[arg(long)]
+        allow_overage: bool,
+        /// Tag the account (repeatable or comma-separated, e.g. `--tag work`)
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Read raw Codex auth.json from stdin (e.g. piped over ssh)
+        #[arg(long, conflicts_with = "file")]
+        stdin: bool,
+        /// Path to Codex auth.json (default: ~/.codex/auth.json)
+        #[arg(long, conflicts_with = "stdin")]
+        file: Option<PathBuf>,
     },
     /// Replace an account's tags (repeatable or comma-separated), or clear them
     Tag {
@@ -564,6 +585,28 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                             allow_overage,
                             tags,
                             api_key_stdin,
+                        },
+                    )
+                    .await?;
+                }
+                AccountsAction::ImportCodex {
+                    label,
+                    capacity,
+                    allow_overage,
+                    tags,
+                    stdin,
+                    file,
+                } => {
+                    let tags = ops::parse_tags(&tags, "--tag")?;
+                    ops::accounts_import_codex(
+                        &path,
+                        ops::ImportCodexArgs {
+                            label,
+                            capacity,
+                            allow_overage,
+                            tags,
+                            stdin,
+                            file,
                         },
                     )
                     .await?;
@@ -1070,5 +1113,102 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn parses_accounts_import_codex_variants() {
+        let cli = Cli::try_parse_from([
+            "switchgear",
+            "accounts",
+            "import-codex",
+            "--label",
+            "codex-main",
+            "--capacity",
+            "4.5",
+            "--allow-overage",
+            "--tag",
+            "work,codex",
+            "--stdin",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Accounts {
+                action:
+                    AccountsAction::ImportCodex {
+                        label,
+                        capacity,
+                        allow_overage,
+                        tags,
+                        stdin,
+                        file,
+                    },
+                ..
+            } => {
+                assert_eq!(label, "codex-main");
+                assert_eq!(capacity, Some(4.5));
+                assert!(allow_overage);
+                assert!(stdin);
+                assert!(file.is_none());
+                assert_eq!(
+                    ops::parse_tags(&tags, "--tag").unwrap(),
+                    vec!["codex", "work"]
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "switchgear",
+            "accounts",
+            "import-codex",
+            "--label",
+            "codex-file",
+            "--file",
+            "/tmp/codex-auth.json",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Accounts {
+                action:
+                    AccountsAction::ImportCodex {
+                        label,
+                        capacity,
+                        allow_overage,
+                        stdin,
+                        file,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(label, "codex-file");
+                assert!(capacity.is_none());
+                assert!(!allow_overage);
+                assert!(!stdin);
+                assert_eq!(file, Some(PathBuf::from("/tmp/codex-auth.json")));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Default (neither --stdin nor --file) parses cleanly.
+        assert!(
+            Cli::try_parse_from(["switchgear", "accounts", "import-codex", "--label", "codex"])
+                .is_ok()
+        );
+        // --stdin and --file conflict.
+        assert!(
+            Cli::try_parse_from([
+                "switchgear",
+                "accounts",
+                "import-codex",
+                "--label",
+                "codex",
+                "--stdin",
+                "--file",
+                "/tmp/auth.json",
+            ])
+            .is_err()
+        );
+        // --label is required.
+        assert!(Cli::try_parse_from(["switchgear", "accounts", "import-codex"]).is_err());
     }
 }

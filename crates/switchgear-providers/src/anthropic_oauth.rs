@@ -148,6 +148,7 @@ pub async fn exchange_authorization_code(
             .unwrap_or_else(|| config.scopes.clone()),
         token_type: token.token_type.unwrap_or_else(|| "Bearer".into()),
         last_refresh: Some(now),
+        chatgpt_account_id: None,
     })
 }
 
@@ -192,6 +193,7 @@ pub async fn refresh_oauth_tokens(
             .token_type
             .unwrap_or_else(|| current.token_type.clone()),
         last_refresh: Some(now),
+        chatgpt_account_id: current.chatgpt_account_id.clone(),
     })
 }
 

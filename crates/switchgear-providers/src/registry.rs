@@ -110,7 +110,9 @@ pub fn default_registry() -> ProviderRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use switchgear_core::{AccountCredentials, SecretString, UpstreamProviderConfig};
+    use switchgear_core::{
+        AccountCredentials, OpenAiProviderConfig, SecretString, UpstreamProviderConfig,
+    };
 
     #[test]
     fn default_registry_has_all_eight_providers() {
@@ -139,8 +141,9 @@ mod tests {
     #[test]
     fn from_config_registers_all_eight_providers_with_custom_base_urls() {
         let cfg = ProvidersConfig {
-            openai: UpstreamProviderConfig {
+            openai: OpenAiProviderConfig {
                 base_url: Some("https://openai.example.test".into()),
+                ..Default::default()
             },
             openrouter: UpstreamProviderConfig {
                 base_url: Some("https://openrouter.example.test/api/v1".into()),
@@ -171,8 +174,9 @@ mod tests {
 
         // Invalid base URL scheme is rejected cleanly.
         let bad = ProvidersConfig {
-            openai: UpstreamProviderConfig {
+            openai: OpenAiProviderConfig {
                 base_url: Some("ftp://invalid.example.test".into()),
+                ..Default::default()
             },
             ..Default::default()
         };

@@ -3,17 +3,19 @@
 
 use crate::client::{Api, healthz, local_hub, open_existing_store, open_store, segment};
 use crate::util::{
-    Result, err, load_config, local_url, parse_duration, prompt_secret_line, read_stdin_secret,
-    sanitize_id, stdin_is_terminal, stdout_is_terminal, take_secret_field, wipe_json,
+    Result, err, expand, home, load_config, local_url, parse_duration, prompt_secret_line,
+    read_stdin_secret, sanitize_id, stdin_is_terminal, stdout_is_terminal, take_secret_field,
+    wipe_json,
 };
 use serde_json::{Value, json};
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use switchgear_core::{
     AccountConfig, AccountCredentials, AccountId, ClientKeyScope, ClusterRole, ProviderKind,
     SecretString, SwitchgearConfig, normalize_tags,
 };
-use switchgear_providers::AnthropicProvider;
 use switchgear_providers::anthropic_oauth::PkceChallenge;
+use switchgear_providers::{AnthropicProvider, parse_codex_auth_json};
 use switchgear_store::FileStore;
 
 fn print_json(value: &Value) -> Result<()> {
@@ -789,6 +791,133 @@ pub async fn accounts_add_key(config_path: &Path, args: AddKeyArgs) -> Result<()
         "added API-key account {account_id} ({label}) [{}]",
         provider.as_str()
     );
+    Ok(())
+}
+
+/// Maximum accepted size for a Codex CLI `auth.json` payload (256 KiB).
+const MAX_CODEX_AUTH_JSON_BYTES: usize = 256 * 1024;
+
+pub struct ImportCodexArgs {
+    pub label: String,
+    pub capacity: Option<f64>,
+    pub allow_overage: bool,
+    pub tags: Vec<String>,
+    pub stdin: bool,
+    pub file: Option<PathBuf>,
+}
+
+fn read_codex_auth_json(stdin: bool, file: Option<&Path>) -> Result<Value> {
+    let raw = if stdin {
+        let mut buf = String::new();
+        let read = std::io::stdin()
+            .lock()
+            .take((MAX_CODEX_AUTH_JSON_BYTES + 1) as u64)
+            .read_to_string(&mut buf);
+        let secret = SecretString::new(buf);
+        read?;
+        if secret.expose_secret().len() > MAX_CODEX_AUTH_JSON_BYTES {
+            return err("Codex auth JSON on stdin exceeds 256 KiB limit");
+        }
+        secret
+    } else {
+        let path = match file {
+            Some(p) => expand(p)?,
+            None => home()?.join(".codex/auth.json"),
+        };
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| crate::util::CliError(format!("cannot read {}: {e}", path.display())))?;
+        if meta.len() > MAX_CODEX_AUTH_JSON_BYTES as u64 {
+            return err(format!(
+                "{} exceeds 256 KiB limit for Codex auth.json",
+                path.display()
+            ));
+        }
+        let buf = std::fs::read_to_string(&path)
+            .map_err(|e| crate::util::CliError(format!("cannot read {}: {e}", path.display())))?;
+        SecretString::new(buf)
+    };
+
+    let trimmed = raw.expose_secret().trim();
+    if trimmed.is_empty() {
+        return err("Codex auth JSON input is empty");
+    }
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|_| crate::util::CliError("invalid JSON in Codex auth input".into()))?;
+    if !parsed.is_object() {
+        return err("Codex auth JSON must be a JSON object");
+    }
+    Ok(parsed)
+}
+
+pub async fn accounts_import_codex(config_path: &Path, args: ImportCodexArgs) -> Result<()> {
+    let config = load_config(config_path)?;
+    match config.cluster.role {
+        ClusterRole::Edge => {
+            return err(
+                "accounts live on hubs; run `switchgear accounts import-codex` on the primary",
+            );
+        }
+        ClusterRole::Standby => {
+            return err("import accounts on the primary hub; it replicates them to this standby");
+        }
+        _ => {}
+    }
+    let label = args.label.trim();
+    if label.is_empty() {
+        return err("--label must not be empty");
+    }
+    let id = sanitize_id(label);
+    if id.is_empty() {
+        return err("--label must contain letters or digits");
+    }
+    let capacity = args.capacity.unwrap_or(1.0);
+    if !capacity.is_finite() || capacity <= 0.0 {
+        return err("--capacity must be a positive number");
+    }
+
+    let mut auth_json = read_codex_auth_json(args.stdin, args.file.as_deref())?;
+
+    let account_id = match hub_api(&config).await? {
+        Some(api) => {
+            let mut body = json!({
+                "label": label,
+                "auth_json": auth_json.take(),
+                "capacity_weight": capacity,
+            });
+            if args.allow_overage {
+                body["allow_overage"] = json!(true);
+            }
+            if !args.tags.is_empty() {
+                body["tags"] = json!(args.tags);
+            }
+            let sent = api.post("/accounts/import-codex", &body).await;
+            wipe_json(&mut body);
+            let record = sent?;
+            record["config"]["id"].as_str().unwrap_or(&id).to_string()
+        }
+        None => {
+            let parsed = parse_codex_auth_json(&auth_json);
+            wipe_json(&mut auth_json);
+            let parsed = parsed.map_err(crate::util::CliError)?;
+            let store = open_store(&config)?;
+            let account = AccountConfig {
+                id: AccountId::new(id.clone()),
+                provider: ProviderKind::OpenAi,
+                label: label.to_string(),
+                email: parsed.email,
+                capacity_weight: capacity,
+                priority: 100,
+                allow_overage: args.allow_overage,
+                enabled: true,
+                has_session_limit: None,
+                tags: args.tags,
+                base_url: None,
+            };
+            save_local(&store, account, AccountCredentials::OAuth(parsed.tokens))?;
+            id
+        }
+    };
+    println!("imported Codex OAuth account {account_id} ({label}) [openai]");
     Ok(())
 }
 

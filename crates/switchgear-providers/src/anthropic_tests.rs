@@ -47,6 +47,7 @@ fn oauth_creds() -> AccountCredentials {
         scopes: vec!["user:inference".into()],
         token_type: "Bearer".into(),
         last_refresh: None,
+        chatgpt_account_id: None,
     })
 }
 
@@ -1037,6 +1038,7 @@ async fn default_oauth_client_id_is_empty_and_oauth_ops_return_actionable_protoc
         scopes: vec![],
         token_type: "Bearer".into(),
         last_refresh: None,
+        chatgpt_account_id: None,
     };
     check_err(provider.refresh_oauth(&tokens).await.unwrap_err());
 }

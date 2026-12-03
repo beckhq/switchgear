@@ -28,6 +28,7 @@ async fn hub_fails_over_on_429_streams_sse_and_reports_quota_everywhere() {
                 scopes: vec!["user:inference".into()],
                 token_type: "Bearer".into(),
                 last_refresh: None,
+                chatgpt_account_id: None,
             }),
         )
         .unwrap();

@@ -120,6 +120,8 @@ pub struct OAuthTokens {
     pub scopes: Vec<String>,
     pub token_type: String,
     pub last_refresh: Option<DateTime<Utc>>,
+    /// Optional ChatGPT/Codex workspace account identifier sent as `ChatGPT-Account-Id`.
+    pub chatgpt_account_id: Option<String>,
 }
 
 /// Credentials attached to an account (stored exclusively in the encrypted vault).

@@ -164,6 +164,7 @@ async fn mock_token_endpoint_rejects_reused_refresh_tokens() {
         scopes: vec![],
         token_type: "Bearer".into(),
         last_refresh: None,
+        chatgpt_account_id: None,
     };
     let first = provider.refresh_oauth(&tokens("ref-z-1")).await.unwrap();
     assert_eq!(first.refresh_token.unwrap().expose_secret(), "ref-z-2");

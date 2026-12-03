@@ -28,7 +28,7 @@ pub struct ProvidersConfig {
     #[serde(default)]
     pub anthropic: AnthropicProviderConfig,
     #[serde(default)]
-    pub openai: UpstreamProviderConfig,
+    pub openai: OpenAiProviderConfig,
     #[serde(default)]
     pub gemini: UpstreamProviderConfig,
     #[serde(default)]
@@ -98,6 +98,26 @@ pub struct AnthropicProviderConfig {
     /// Optional Anthropic API origin override (default: `https://api.anthropic.com`).
     #[serde(default)]
     pub base_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OpenAiProviderConfig {
+    /// Optional OpenAI API base URL override for official API-key accounts
+    /// (default: `https://api.openai.com`).
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// Optional ChatGPT/Codex backend base URL override for OAuth subscription accounts
+    /// (default: `https://chatgpt.com/backend-api/codex`).
+    #[serde(default)]
+    pub codex_base_url: Option<String>,
+    /// Optional OpenAI OAuth token endpoint override
+    /// (default: `https://auth.openai.com/oauth/token`).
+    #[serde(default)]
+    pub oauth_token_url: Option<String>,
+    /// Explicit OAuth client ID opt-in for OpenAI Codex OAuth token refresh.
+    /// Falls back to `SWITCHGEAR_OPENAI_OAUTH_CLIENT_ID` when omitted.
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -319,6 +339,10 @@ mod tests {
         assert!(!parsed.server.passthrough);
         assert_eq!(parsed.providers.anthropic.oauth_client_id, None);
         assert_eq!(parsed.providers.anthropic.base_url, None);
+        assert_eq!(parsed.providers.openai.base_url, None);
+        assert_eq!(parsed.providers.openai.codex_base_url, None);
+        assert_eq!(parsed.providers.openai.oauth_token_url, None);
+        assert_eq!(parsed.providers.openai.oauth_client_id, None);
         assert_eq!(parsed.routing.policy, RoutingPolicy::DrainExpiring);
     }
 
@@ -333,6 +357,10 @@ port = 8317
         assert!(!parsed.server.passthrough);
         assert!(parsed.providers.anthropic.oauth_client_id.is_none());
         assert!(parsed.providers.anthropic.base_url.is_none());
+        assert!(parsed.providers.openai.base_url.is_none());
+        assert!(parsed.providers.openai.codex_base_url.is_none());
+        assert!(parsed.providers.openai.oauth_token_url.is_none());
+        assert!(parsed.providers.openai.oauth_client_id.is_none());
 
         let with_new = r#"
 [server]
@@ -343,6 +371,12 @@ passthrough = true
 [providers.anthropic]
 oauth_client_id = "custom-client-id"
 base_url = "https://api.example.test"
+
+[providers.openai]
+base_url = "https://openai.example.test"
+codex_base_url = "https://codex.example.test/backend-api/codex"
+oauth_token_url = "https://auth.example.test/oauth/token"
+oauth_client_id = "openai-client-id"
 "#;
         let parsed: SwitchgearConfig = toml::from_str(with_new).expect("parse new toml");
         assert!(parsed.server.passthrough);
@@ -353,6 +387,22 @@ base_url = "https://api.example.test"
         assert_eq!(
             parsed.providers.anthropic.base_url.as_deref(),
             Some("https://api.example.test")
+        );
+        assert_eq!(
+            parsed.providers.openai.base_url.as_deref(),
+            Some("https://openai.example.test")
+        );
+        assert_eq!(
+            parsed.providers.openai.codex_base_url.as_deref(),
+            Some("https://codex.example.test/backend-api/codex")
+        );
+        assert_eq!(
+            parsed.providers.openai.oauth_token_url.as_deref(),
+            Some("https://auth.example.test/oauth/token")
+        );
+        assert_eq!(
+            parsed.providers.openai.oauth_client_id.as_deref(),
+            Some("openai-client-id")
         );
     }
 }

@@ -31,6 +31,7 @@ use switchgear_core::{
     TelemetrySnapshot, TemporaryOverride, normalize_tags,
 };
 use switchgear_providers::anthropic_oauth::PkceChallenge;
+use switchgear_providers::parse_codex_auth_json;
 use switchgear_scheduler::compute_pool_forecast;
 use switchgear_store::VaultCrypto;
 
@@ -46,6 +47,7 @@ pub(crate) fn router(state: Arc<HubState>) -> Router {
         .route("/api/v1/status", get(status))
         .route("/api/v1/accounts", get(accounts).post(create_account))
         .route("/api/v1/accounts/api-key", post(create_api_key_account))
+        .route("/api/v1/accounts/import-codex", post(import_codex_account))
         .route("/api/v1/accounts/{id}", delete(remove_account))
         .route("/api/v1/accounts/{id}/toggle", post(toggle_account))
         .route("/api/v1/accounts/{id}/tags", post(set_account_tags))
@@ -497,6 +499,77 @@ async fn create_api_key_account(State(state): State<Arc<HubState>>, body: Bytes)
         Some(record) => (StatusCode::CREATED, Json(record)).into_response(),
         None => not_found("account vanished after saving"),
     }
+}
+
+#[derive(Deserialize)]
+struct ImportCodexAccountBody {
+    #[serde(default)]
+    id: Option<String>,
+    label: String,
+    auth_json: Value,
+    #[serde(default, alias = "capacity")]
+    capacity_weight: Option<f64>,
+    #[serde(default)]
+    priority: Option<i32>,
+    #[serde(default)]
+    allow_overage: Option<bool>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+}
+
+/// Wipes every string inside a JSON value by moving it into a `SecretString` (zeroized on drop).
+fn wipe_json_value(value: &mut Value) {
+    match value {
+        Value::String(s) => drop(SecretString::new(std::mem::take(s))),
+        Value::Array(items) => items.iter_mut().for_each(wipe_json_value),
+        Value::Object(map) => map.values_mut().for_each(wipe_json_value),
+        _ => {}
+    }
+}
+
+/// `POST /api/v1/accounts/import-codex`: imports Codex CLI OAuth credentials (`~/.codex/auth.json`)
+/// as a `ProviderKind::OpenAi` subscription account. Idempotent on re-import, replicates to Standby
+/// immediately, rejects writes on Standby with `409`, and never echoes tokens.
+async fn import_codex_account(State(state): State<Arc<HubState>>, body: Bytes) -> Response {
+    if let Err(r) = require_active_writer(&state) {
+        return *r;
+    }
+    let mut body: ImportCodexAccountBody = match parse_json(&body) {
+        Ok(b) => b,
+        Err(r) => return *r,
+    };
+    let parsed = parse_codex_auth_json(&body.auth_json);
+    wipe_json_value(&mut body.auth_json);
+    let parsed = match parsed {
+        Ok(p) => p,
+        Err(msg) => return bad_request(msg),
+    };
+    let mut config = match account_config(
+        body.id.as_deref(),
+        ProviderKind::OpenAi,
+        &body.label,
+        parsed.email,
+        body.capacity_weight,
+        body.priority,
+    ) {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if let Some(allow_overage) = body.allow_overage {
+        config.allow_overage = allow_overage;
+    }
+    let tags = match body.tags.map(|t| validate_tags(t, "tags")).transpose() {
+        Ok(t) => t,
+        Err(r) => return *r,
+    };
+    let id = config.id.clone();
+    tracing::info!(account = %id, provider = "openai", "Codex OAuth account imported");
+    save_account(
+        &state,
+        config,
+        tags,
+        AccountCredentials::OAuth(parsed.tokens),
+    )
 }
 
 pub(crate) fn account_config(

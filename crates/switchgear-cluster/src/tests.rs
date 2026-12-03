@@ -148,6 +148,7 @@ fn oauth(access: &str, refresh: &str) -> AccountCredentials {
         scopes: vec!["user:inference".into()],
         token_type: "Bearer".into(),
         last_refresh: None,
+        chatgpt_account_id: None,
     })
 }
 

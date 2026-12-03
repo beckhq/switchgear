@@ -10,8 +10,8 @@ use crate::{
 use http::Uri;
 use switchgear_cluster::ClusterCoordinator;
 use switchgear_core::{
-    AntigravitySensorConfig, ClusterConfig, ClusterRole, EdgeConfig, PeerConfig, ProvidersConfig,
-    UpstreamProviderConfig,
+    AntigravitySensorConfig, ClusterConfig, ClusterRole, EdgeConfig, OpenAiProviderConfig,
+    PeerConfig, ProvidersConfig, UpstreamProviderConfig,
 };
 use switchgear_providers::ProviderRegistry;
 use switchgear_store::VaultCrypto;
@@ -137,8 +137,9 @@ async fn openai_chat_and_responses_route_and_capture_cached_token_telemetry() {
     let mut config = SwitchgearConfig::default();
     config.cluster.node_id = "hub-oa".into();
     config.providers = ProvidersConfig {
-        openai: UpstreamProviderConfig {
+        openai: OpenAiProviderConfig {
             base_url: Some(upstream.url.clone()),
+            ..Default::default()
         },
         ..Default::default()
     };

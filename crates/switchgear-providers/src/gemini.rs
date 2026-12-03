@@ -681,6 +681,7 @@ mod tests {
             scopes: vec![],
             token_type: "Bearer".into(),
             last_refresh: None,
+            chatgpt_account_id: None,
         });
         assert!(matches!(
             provider.proxy_request(&oauth, req("/v1beta/400")).await,

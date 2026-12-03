@@ -33,7 +33,13 @@ pub use antigravity_sensor::{
     ANTIGRAVITY_SENSOR_ID, parse_antigravity_usage_output, poll_antigravity_sensor,
 };
 pub use gemini::{GEMINI_DEFAULT_BASE_URL, GEMINI_FALLBACK_MODELS, GeminiConfig, GeminiProvider};
-pub use openai::{OPENAI_DEFAULT_BASE_URL, OPENAI_FALLBACK_MODELS, OpenAiProvider};
+pub use openai::{
+    CODEX_PRIMARY_DEFAULT_WINDOW_SECS, CODEX_SECONDARY_DEFAULT_WINDOW_SECS,
+    OPENAI_CODEX_DEFAULT_BASE_URL, OPENAI_DEFAULT_BASE_URL, OPENAI_FALLBACK_MODELS,
+    OPENAI_OAUTH_CLIENT_ID_ENV, OPENAI_OAUTH_TOKEN_DEFAULT_URL, OpenAiConfig, OpenAiProvider,
+    ParsedCodexAuth, decode_jwt_claims, parse_codex_auth_json, parse_codex_quota_headers,
+    parse_codex_quota_headers_at, parse_openai_or_codex_quota_headers_at, rewrite_codex_path,
+};
 pub use openai_compat::{
     OPENAI_COMPAT_DEFAULT_BASE_URL, OpenAiCompatConfig, OpenAiCompatProvider,
     parse_openai_quota_headers, parse_openai_quota_headers_at,
