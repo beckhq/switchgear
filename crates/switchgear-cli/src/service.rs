@@ -140,8 +140,6 @@ pub fn render_systemd_unit(role: ServiceRole, exe: &Path, config: &Path) -> Resu
     Ok(format!(
         "[Unit]\n\
          Description=switchgear {role} (LLM account router)\n\
-         Wants=network-online.target\n\
-         After=network-online.target\n\
          \n\
          [Service]\n\
          Type=simple\n\
@@ -263,7 +261,10 @@ pub fn install(role: ServiceRole, config: &Path, dry_run: bool) -> Result<()> {
             std::fs::create_dir_all(home()?.join("Library/Logs/switchgear"))?;
             let domain = format!("gui/{}", uid()?);
             let service = format!("{domain}/{}", launchd_label(role));
-            if unchanged && run("launchctl", &["kickstart", "-k", &service]).is_ok() {
+            if unchanged
+                && run("launchctl", &["kickstart", "-k", &service])
+                    .is_ok_and(|out| out.status.success())
+            {
                 // Service was already loaded with identical plist; restarted in place.
             } else {
                 // Unload any previous instance; failure just means it was not loaded.
