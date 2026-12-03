@@ -1020,10 +1020,13 @@ fn into_response(state: &Arc<HubState>, ctx: TelemetryContext, resp: ProxyRespon
     let content_type = resp
         .headers
         .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok());
-    let streaming = content_type.is_some_and(|v| v.trim_start().starts_with("text/event-stream"));
-    let is_json = content_type.is_some_and(|v| v.to_ascii_lowercase().contains("json"));
-    let body: ProxyBodyStream = if streaming {
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase);
+    let streaming = content_type
+        .as_deref()
+        .is_some_and(|v| v.contains("event-stream"));
+    let is_json = content_type.as_deref().is_some_and(|v| v.contains("json"));
+    let body: ProxyBodyStream = if streaming || (resp.status.is_success() && !is_json) {
         let (tapped, usage) = tap_usage(resp.body);
         Box::pin(SseTelemetryStream {
             inner: tapped,
