@@ -15,7 +15,7 @@ use switchgear_core::{
     SensorStatus,
 };
 
-use crate::evaluate::{self, next_wake_at};
+use crate::evaluate::{self, WEEK_HOURS, next_wake_at};
 use crate::{SURPLUS_SCORE_OFFSET, Scheduler};
 
 /// Query sent to the capacity oracle to choose the best candidate for a role.
@@ -418,19 +418,35 @@ fn evaluate_sensor_candidate(
         }
     }
 
-    let score = if primary.remaining_pct > 20.0 {
-        SURPLUS_SCORE_OFFSET + primary.remaining_pct
+    // Score on the exact same pacing-surplus scale as pooled accounts in `drain-expiring`
+    // (using a neutral default capacity weight of 10.0) so sensor-backed providers and
+    // pooled providers compete apples-to-apples rather than sensors dominating unconditionally.
+    const DEFAULT_SENSOR_WEIGHT: f64 = 10.0;
+    let remaining_frac = (primary.remaining_pct / 100.0).clamp(0.0, 1.0);
+    let hours_left = hours_to_reset.unwrap_or(WEEK_HOURS).max(1.0);
+    let linear_remaining = (hours_left / WEEK_HOURS).clamp(0.0, 1.0);
+    let pacing_surplus = remaining_frac - linear_remaining;
+    let effective_5h_util = session
+        .as_ref()
+        .map_or(0.0, |s| (1.0 - s.remaining_pct / 100.0).clamp(0.0, 1.0));
+    let score = if pacing_surplus > 0.0 {
+        SURPLUS_SCORE_OFFSET + (pacing_surplus * DEFAULT_SENSOR_WEIGHT / hours_left) * 100.0
     } else {
-        primary.remaining_pct
+        (remaining_frac * DEFAULT_SENSOR_WEIGHT / hours_left) * (1.0 - 0.5 * effective_5h_util)
     };
 
     let rationale = match hours_to_reset {
         Some(h) => format!(
-            "sensor {} ({}): {:.1}% remaining, {:.1}h to reset",
-            sensor.id, primary.label, primary.remaining_pct, h
+            "sensor {} ({}): {:.1}% left vs {:.1}% linear, {:.1}h to reset, surplus {:+.3}",
+            sensor.id,
+            primary.label,
+            primary.remaining_pct,
+            linear_remaining * 100.0,
+            h,
+            pacing_surplus
         ),
         None => format!(
-            "sensor {} ({}): {:.1}% remaining",
+            "sensor {} ({}): {:.1}% left",
             sensor.id, primary.label, primary.remaining_pct
         ),
     };

@@ -268,7 +268,11 @@ fn sensor_candidate_handles_buckets_status_and_wake_reserve() {
     assert_eq!(pick.provider, "antigravity");
     assert_eq!(pick.model, "gemini-4-neon");
     assert_eq!(pick.account_id, None);
-    assert!((pick.score - 20.0).abs() < 1e-9);
+    assert!(
+        pick.score > 1000.0 && pick.score < 1010.0,
+        "got {}",
+        pick.score
+    );
 
     // Sensor resetting BEFORE wake (3h away) -> background can burn freely!
     let burning_sensor = antigravity_sensor(
