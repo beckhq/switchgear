@@ -929,6 +929,30 @@ function mergedClients() {
 
 // ---------------------------------------------------------------- masthead & banners
 
+const MARK_ANGLES = [-60, -30, 0, 30, 60];
+let lastBrandDetent = -1;
+
+function renderBrandMark(activeIdx = 1) {
+  const mark = $("mark");
+  if (!mark || lastBrandDetent === activeIdx) return;
+  lastBrandDetent = activeIdx;
+  const deg = MARK_ANGLES[activeIdx % MARK_ANGLES.length];
+  const gapDeg = 19.5;
+  const r = 20;
+  const polar = (d) => {
+    const rad = (d * Math.PI) / 180;
+    return [32 + r * Math.cos(rad), 32 + r * Math.sin(rad)];
+  };
+  const [x0, y0] = polar(deg + gapDeg);
+  const [x1, y1] = polar(deg - gapDeg);
+  const teeth = MARK_ANGLES.map((a, i) =>
+    i === activeIdx
+      ? ""
+      : `<rect x="52.8" y="28.9" width="7.4" height="6.2" fill="currentColor" transform="rotate(${a} 32 32)"/>`,
+  ).join("");
+  mark.innerHTML = `${teeth}<path d="M${x0.toFixed(2)} ${y0.toFixed(2)} A20 20 0 1 1 ${x1.toFixed(2)} ${y1.toFixed(2)}" stroke="currentColor" stroke-width="6" stroke-linecap="butt"/><g transform="rotate(${deg} 32 32)" fill="var(--copper)"><path d="M36.8 28.9 H48.4 V35.1 H36.8 Z"/><path d="M51.6 28.9 H60.2 V35.1 H51.6 Z"/><path fill-rule="evenodd" d="M38.2 32 A6.2 6.2 0 1 0 25.8 32 A6.2 6.2 0 1 0 38.2 32 Z M34.6 32 A2.6 2.6 0 1 1 29.4 32 A2.6 2.6 0 1 1 34.6 32 Z"/></g>`;
+}
+
 function renderStatus() {
   const s = state.status || {};
   const role = currentRole();
@@ -945,14 +969,8 @@ function renderStatus() {
   $("node-id").textContent = nodeId || "—";
   $("node-ver").textContent = s.version ? ` · v${s.version}` : "";
 
-  // Knife switch tilts when viewing Standby
-  const mark = $("mark");
-  if (mark) {
-    const flipped = role === "standby";
-    mark.classList.toggle("flip", flipped);
-    mark.querySelector(".c2")?.setAttribute("stroke", flipped ? "#d9844b" : "#4a525e");
-    mark.querySelector(".c1")?.setAttribute("stroke", flipped ? "#4a525e" : "#d9844b");
-  }
+  // Center-pivot V3 Machined Keyway Detent mark: tooth 2 (-30°) on Primary/Standalone, tooth 4 (+30°) on Standby
+  renderBrandMark(role === "standby" ? 3 : 1);
 
   // Standby read-only banner
   const ro = isStandby();

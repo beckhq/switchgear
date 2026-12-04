@@ -107,7 +107,11 @@ async fn console_is_served_and_never_shadows_apis() {
     assert_eq!(css.status, StatusCode::OK);
 
     // Self-hosted OFL fonts are embedded and served with font/woff2 + immutable caching.
-    for font in ["/fonts/figtree-400.woff2", "/fonts/commit-mono-400.woff2"] {
+    for font in [
+        "/fonts/figtree-400.woff2",
+        "/fonts/commit-mono-400.woff2",
+        "/fonts/big-shoulders-800.woff2",
+    ] {
         let f = call(&app, get(font, None)).await;
         assert_eq!(f.status, StatusCode::OK, "{font}");
         assert_eq!(f.header("content-type"), Some("font/woff2"), "{font}");

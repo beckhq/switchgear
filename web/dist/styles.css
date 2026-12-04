@@ -42,6 +42,13 @@
   font-display: swap;
   src: url('fonts/commit-mono-700.woff2') format('woff2');
 }
+@font-face {
+  font-family: 'Big Shoulders Display';
+  font-style: normal;
+  font-weight: 800;
+  font-display: swap;
+  src: url('fonts/big-shoulders-800.woff2') format('woff2');
+}
 
 :root {
   --bg: #090b0e;
@@ -66,6 +73,7 @@
   --red-dim: rgba(238, 99, 99, 0.14);
   --sans: 'Figtree', ui-sans-serif, system-ui, -apple-system, sans-serif;
   --mono: 'Commit Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+  --display: 'Big Shoulders Display', 'Figtree', ui-sans-serif, system-ui, sans-serif;
   --r: 10px;
   color-scheme: dark;
 }
@@ -153,27 +161,17 @@ a {
   width: 34px;
   height: 34px;
   flex: none;
-}
-
-.mark .blade {
-  transform-box: view-box;
-  transform-origin: 8px 24px;
-  transition: transform 0.6s cubic-bezier(0.6, -0.3, 0.3, 1.4);
-}
-
-.mark.flip .blade {
-  transform: rotate(33deg);
-}
-
-.mark .c1,
-.mark .c2 {
-  transition: stroke 0.4s;
+  color: #eceae4;
 }
 
 .wordmark {
-  font-weight: 700;
-  font-size: 19px;
-  letter-spacing: -0.01em;
+  font-family: var(--display);
+  font-weight: 800;
+  font-size: 27px;
+  letter-spacing: 0.09em;
+  line-height: 1;
+  text-transform: uppercase;
+  color: #f0ede6;
 }
 
 .badge {
