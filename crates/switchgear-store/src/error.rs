@@ -22,6 +22,8 @@ pub enum StoreError {
     UnsupportedVersion(u8),
     #[error("account {0} not found")]
     AccountNotFound(AccountId),
+    #[error("{0} not found")]
+    NotFound(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     /// Another `FileStore` (in this or another process) already has the directory open.

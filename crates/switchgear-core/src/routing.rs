@@ -48,25 +48,52 @@ pub struct RoutingRequest {
     /// outside its scope: when every in-scope account is unavailable, routing fails.
     #[serde(default)]
     pub scope: Option<ClientKeyScope>,
+    /// Marks background/overnight requests subject to wake-time reserve floors.
+    #[serde(default)]
+    pub background: bool,
 }
 
-/// Which accounts a client key may route to.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Which accounts a client key may route to, plus per-key circuit-breaker & reserve settings.
 ///
-/// Empty on both lists means unrestricted. Otherwise an account is allowed when its id is
-/// listed in `allowed_accounts` or any of its tags is listed in `allowed_tags` (tags match
-/// case-insensitively). Everything else is out of scope.
+/// Empty on both lists means unrestricted account visibility. Otherwise an account is
+/// allowed when its id is listed in `allowed_accounts` or any of its tags is listed in
+/// `allowed_tags` (tags match case-insensitively). Everything else is out of scope.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientKeyScope {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_accounts: Vec<AccountId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_tags: Vec<String>,
+    /// Marks background/overnight keys subject to `wake_reserve` floors.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub background: bool,
+    /// One-click pause/unpause circuit breaker, replicated across HA hubs.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paused: bool,
+    /// Optional per-key hourly request cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests_per_hour: Option<u64>,
+    /// Optional per-key hourly token cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens_per_hour: Option<u64>,
 }
 
 impl ClientKeyScope {
-    /// True when the key may use every account.
+    /// True when the key may use every account (account/tag visibility only).
     pub fn is_unrestricted(&self) -> bool {
         self.allowed_accounts.is_empty() && self.allowed_tags.is_empty()
+    }
+
+    /// True when any background, pause, or hourly circuit-breaker limit is configured.
+    pub fn has_limits(&self) -> bool {
+        self.background
+            || self.paused
+            || self.max_requests_per_hour.is_some()
+            || self.max_tokens_per_hour.is_some()
     }
 
     /// Whether `account` is inside this scope.
@@ -99,25 +126,45 @@ impl ClientKeyScope {
         Self {
             allowed_accounts,
             allowed_tags: normalize_tags(self.allowed_tags),
+            background: self.background,
+            paused: self.paused,
+            max_requests_per_hour: self.max_requests_per_hour,
+            max_tokens_per_hour: self.max_tokens_per_hour,
         }
     }
 
     /// One-line summary for CLI/UI listings, e.g. `accounts: acct-a; tags: work` or `all`.
     pub fn summary(&self) -> String {
-        if self.is_unrestricted() {
+        if self.is_unrestricted() && !self.has_limits() {
             return "all".to_string();
         }
         let mut parts = Vec::new();
-        if !self.allowed_accounts.is_empty() {
-            let ids: Vec<&str> = self
-                .allowed_accounts
-                .iter()
-                .map(AccountId::as_str)
-                .collect();
-            parts.push(format!("accounts: {}", ids.join(", ")));
+        if self.is_unrestricted() {
+            parts.push("all".to_string());
+        } else {
+            if !self.allowed_accounts.is_empty() {
+                let ids: Vec<&str> = self
+                    .allowed_accounts
+                    .iter()
+                    .map(AccountId::as_str)
+                    .collect();
+                parts.push(format!("accounts: {}", ids.join(", ")));
+            }
+            if !self.allowed_tags.is_empty() {
+                parts.push(format!("tags: {}", self.allowed_tags.join(", ")));
+            }
         }
-        if !self.allowed_tags.is_empty() {
-            parts.push(format!("tags: {}", self.allowed_tags.join(", ")));
+        if self.background {
+            parts.push("background".to_string());
+        }
+        if self.paused {
+            parts.push("paused".to_string());
+        }
+        if let Some(limit) = self.max_requests_per_hour {
+            parts.push(format!("max {limit} req/h"));
+        }
+        if let Some(limit) = self.max_tokens_per_hour {
+            parts.push(format!("max {limit} tok/h"));
         }
         parts.join("; ")
     }
@@ -154,6 +201,8 @@ pub enum ExclusionReason {
     OverageGuardTripped,
     /// The calling client key's scope does not include this account.
     NotInKeyScope,
+    /// Quota is preserved for wake time against background/overnight traffic.
+    WakeReserveProtected,
 }
 
 /// Detailed, inspectable scoring breakdown for a single account (`route explain`).
@@ -246,8 +295,10 @@ mod tests {
         let scope = ClientKeyScope {
             allowed_accounts: vec![AccountId::new("acct-c")],
             allowed_tags: vec!["Work".to_string()],
+            ..ClientKeyScope::default()
         };
         assert!(!scope.is_unrestricted());
+        assert!(!scope.has_limits());
         assert!(scope.allows(&account("acct-a", &["work"])));
         assert!(scope.allows(&account("acct-a", &[" WORK "])));
         assert!(scope.allows(&account("acct-c", &[])));
@@ -266,6 +317,7 @@ mod tests {
                 AccountId::new("  "),
             ],
             allowed_tags: vec!["Work".into(), " ci ".into(), "work".into(), "".into()],
+            ..ClientKeyScope::default()
         }
         .normalized();
         assert_eq!(
@@ -277,6 +329,46 @@ mod tests {
             vec!["ci".to_string(), "work".to_string()]
         );
         assert_eq!(scope.summary(), "accounts: acct-a, acct-b; tags: ci, work");
+    }
+
+    #[test]
+    fn scope_limits_preserve_unrestricted_and_backwards_compat() {
+        let legacy: ClientKeyScope =
+            toml::from_str(r#"allowed_accounts = ["acct-a"]"#).expect("parse legacy");
+        assert_eq!(legacy.allowed_accounts, vec![AccountId::new("acct-a")]);
+        assert!(!legacy.background);
+        assert!(!legacy.paused);
+        assert_eq!(legacy.max_requests_per_hour, None);
+        assert_eq!(legacy.max_tokens_per_hour, None);
+        assert!(!legacy.has_limits());
+
+        let default_toml = toml::to_string(&ClientKeyScope::default()).expect("serialize");
+        assert!(default_toml.trim().is_empty(), "got: {default_toml}");
+
+        let limited = ClientKeyScope {
+            background: true,
+            paused: true,
+            max_requests_per_hour: Some(60),
+            max_tokens_per_hour: Some(250_000),
+            ..ClientKeyScope::default()
+        }
+        .normalized();
+        assert!(limited.is_unrestricted());
+        assert!(limited.has_limits());
+        assert_eq!(
+            limited.summary(),
+            "all; background; paused; max 60 req/h; max 250000 tok/h"
+        );
+
+        #[derive(Serialize, Deserialize)]
+        struct ReasonWrap {
+            reason: ExclusionReason,
+        }
+        let reason_toml = toml::to_string(&ReasonWrap {
+            reason: ExclusionReason::WakeReserveProtected,
+        })
+        .expect("serialize");
+        assert_eq!(reason_toml.trim(), r#"reason = "wake_reserve_protected""#);
     }
 
     #[test]

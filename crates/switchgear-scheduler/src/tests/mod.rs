@@ -1,9 +1,12 @@
 mod affinity;
+mod breaker;
 mod eligibility;
 mod fixtures;
 mod forecast;
+mod oracle;
 mod overrides;
 mod policies;
+mod reserve;
 mod scope;
 mod simulation;
 mod telemetry;

@@ -28,7 +28,7 @@ use switchgear_providers::{
     TYPESAFE_FALLBACK_MODELS, UsageHandle, VERCEL_FALLBACK_MODELS, XAI_FALLBACK_MODELS, tap_usage,
     usage_from_message_json,
 };
-use switchgear_scheduler::RequestTelemetryInput;
+use switchgear_scheduler::{BreakerTripped, RequestTelemetryInput};
 
 /// Refresh OAuth access tokens this close to expiry.
 const REFRESH_MARGIN_SECS: i64 = 5 * 60;
@@ -148,6 +148,15 @@ async fn handle_proxy(
         .map_or_else(|| uri.path().to_string(), |pq| pq.as_str().to_string());
 
     if let Some(caller) = auth::client_caller(&state, &headers) {
+        if let auth::Caller::Client { name, scope } = &caller {
+            let now = Utc::now();
+            let mut breakers = state.breakers();
+            if let Err(tripped) = breakers.check(name, scope, now) {
+                drop(breakers);
+                return breaker_tripped_response(tripped);
+            }
+            breakers.record_request(name, now);
+        }
         if let Some(resp) =
             forward_to_primary(&state, &method, &path_and_query, &headers, &body).await
         {
@@ -171,6 +180,46 @@ async fn handle_proxy(
     }
 
     unauthorized()
+}
+
+fn breaker_tripped_response(tripped: BreakerTripped) -> Response {
+    match tripped {
+        BreakerTripped::Paused => json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "client_key_paused",
+            "client key is paused by operator",
+        ),
+        BreakerTripped::RequestCap {
+            used,
+            limit,
+            retry_after_secs,
+        } => {
+            let mut resp = json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "client_key_rate_limited",
+                format!("client key exceeded {limit} requests/hour ({used}/{limit})"),
+            );
+            if let Ok(v) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            resp
+        }
+        BreakerTripped::TokenCap {
+            used,
+            limit,
+            retry_after_secs,
+        } => {
+            let mut resp = json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "client_key_token_budget_exceeded",
+                format!("client key exceeded {limit} tokens/hour ({used}/{limit})"),
+            );
+            if let Ok(v) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            resp
+        }
+    }
 }
 
 /// Resolves which OpenAI-wire provider (`/v1/responses`, `/v1/chat/completions`) should handle a
@@ -489,6 +538,7 @@ async fn serve_locally(
     };
 
     let (client_name, scope_summary, restricted) = caller.telemetry_identity();
+    let background = matches!(caller, auth::Caller::Client { scope, .. } if scope.background);
     let prev_bound = session_key
         .as_deref()
         .and_then(|sk| state.scheduler().bound_account(sk, Utc::now()));
@@ -505,6 +555,7 @@ async fn serve_locally(
             session_key: session_key.clone(),
             exclude: exclude.clone(),
             scope: scope.clone(),
+            background,
         };
         let Some(decision) = state.scheduler().select(&accounts, &request, now) else {
             break;
@@ -921,10 +972,22 @@ impl SseTelemetryStream {
             "stream finished"
         );
         if self.record_usage {
+            let now = Utc::now();
+            let total_tokens = event
+                .usage
+                .input_tokens
+                .saturating_add(event.usage.output_tokens)
+                .saturating_add(event.usage.cache_creation_input_tokens)
+                .saturating_add(event.usage.cache_read_input_tokens);
+            if ctx.client_name != "management" && ctx.client_name != PASSTHROUGH_CLIENT_NAME {
+                self.state
+                    .breakers()
+                    .record_tokens(&ctx.client_name, total_tokens, now);
+            }
             self.state
                 .telemetry()
                 .record_request(RequestTelemetryInput {
-                    timestamp: Utc::now(),
+                    timestamp: now,
                     account_id: ctx.account_id,
                     client_name: ctx.client_name,
                     scope_summary: ctx.scope_summary,
@@ -977,6 +1040,18 @@ impl JsonUsageTapStream {
             return;
         }
         if let Some(event) = usage_from_message_json(&self.buf) {
+            let now = Utc::now();
+            let total_tokens = event
+                .usage
+                .input_tokens
+                .saturating_add(event.usage.output_tokens)
+                .saturating_add(event.usage.cache_creation_input_tokens)
+                .saturating_add(event.usage.cache_read_input_tokens);
+            if ctx.client_name != "management" && ctx.client_name != PASSTHROUGH_CLIENT_NAME {
+                self.state
+                    .breakers()
+                    .record_tokens(&ctx.client_name, total_tokens, now);
+            }
             let model = event
                 .model
                 .filter(|m| !m.is_empty())
@@ -984,7 +1059,7 @@ impl JsonUsageTapStream {
             self.state
                 .telemetry()
                 .record_request(RequestTelemetryInput {
-                    timestamp: Utc::now(),
+                    timestamp: now,
                     account_id: ctx.account_id,
                     client_name: ctx.client_name,
                     scope_summary: ctx.scope_summary,

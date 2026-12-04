@@ -20,6 +20,8 @@ pub struct SwitchgearConfig {
     #[serde(default)]
     pub sensors: SensorsConfig,
     #[serde(default)]
+    pub oracle: OracleConfig,
+    #[serde(default)]
     pub observability: ObservabilityConfig,
 }
 
@@ -165,6 +167,9 @@ pub struct RoutingConfig {
     /// Cooldown duration (seconds) after an unexpected 429 when upstream gives no reset timestamp.
     #[serde(default = "default_fallback_cooldown")]
     pub fallback_cooldown_secs: u64,
+    /// Wake-time quota reserve floors for background / overnight client keys.
+    #[serde(default)]
+    pub reserve: ReserveConfig,
 }
 
 impl Default for RoutingConfig {
@@ -176,8 +181,79 @@ impl Default for RoutingConfig {
             overage_guard_threshold: default_overage_guard_threshold(),
             max_failover_attempts: default_max_failovers(),
             fallback_cooldown_secs: default_fallback_cooldown(),
+            reserve: ReserveConfig::default(),
         }
     }
+}
+
+/// Wake-time quota reserve policy for background/overnight traffic.
+///
+/// Interactive requests are never blocked by reserve floors; only requests marked
+/// `background = true` obey these floors, and only when the quota window does not reset
+/// before the next wake time (`active_start_hour:00:00` in `timezone`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReserveConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Timezone for wake/active hours: `"UTC"`, `"local"`, fixed offsets (`"-07:00"`,
+    /// `"+05:30"`, `"UTC-7"`), or common IANA names (`"America/Los_Angeles"`,
+    /// `"America/Denver"`, `"America/Chicago"`, `"America/New_York"`, `"Europe/London"`,
+    /// `"Europe/Berlin"`, `"Asia/Tokyo"`).
+    #[serde(default = "default_reserve_timezone")]
+    pub timezone: String,
+    /// Local hour (`0..=23`) when active/wake hours start (default: `8`).
+    #[serde(default = "default_active_start_hour")]
+    pub active_start_hour: u8,
+    /// Local hour (`0..=23`) when active hours end (default: `22`).
+    #[serde(default = "default_active_end_hour")]
+    pub active_end_hour: u8,
+    /// Fraction (`0.0..=1.0`) of weekly quota preserved for wake time (default: `0.25`).
+    #[serde(default = "default_wake_reserve_floor")]
+    pub wake_reserve_floor: f64,
+    /// Fraction (`0.0..=1.0`) of 5h session quota preserved for background keys (default: `0.20`).
+    #[serde(default = "default_session_reserve_floor")]
+    pub session_reserve_floor: f64,
+}
+
+impl Default for ReserveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            timezone: default_reserve_timezone(),
+            active_start_hour: default_active_start_hour(),
+            active_end_hour: default_active_end_hour(),
+            wake_reserve_floor: default_wake_reserve_floor(),
+            session_reserve_floor: default_session_reserve_floor(),
+        }
+    }
+}
+
+/// One candidate `(provider, model)` pair inside an oracle role matrix.
+///
+/// `provider` is a string so it accepts all pooled [`crate::ProviderKind`] names as well
+/// as read-only CLI sensor identifiers such as `"antigravity"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleCandidate {
+    pub provider: String,
+    pub model: String,
+}
+
+/// Ordered candidate list for a single oracle role (e.g. `"author"`, `"reviewer"`, `"fast"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleMatrixEntry {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct_provider_from: Option<String>,
+    #[serde(default)]
+    pub candidates: Vec<RoleCandidate>,
+}
+
+/// Strict role-matrix configuration for the capacity oracle.
+/// When `roles` is empty, built-in default roles are used.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OracleConfig {
+    #[serde(default)]
+    pub roles: Vec<RoleMatrixEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -320,6 +396,21 @@ fn default_sensor_interval_secs() -> u64 {
 fn default_sensor_timeout_secs() -> u64 {
     20
 }
+fn default_reserve_timezone() -> String {
+    "UTC".to_string()
+}
+fn default_active_start_hour() -> u8 {
+    8
+}
+fn default_active_end_hour() -> u8 {
+    22
+}
+fn default_wake_reserve_floor() -> f64 {
+    0.25
+}
+fn default_session_reserve_floor() -> f64 {
+    0.20
+}
 
 #[cfg(test)]
 mod tests {
@@ -404,5 +495,62 @@ oauth_client_id = "openai-client-id"
             parsed.providers.openai.oauth_client_id.as_deref(),
             Some("openai-client-id")
         );
+    }
+
+    #[test]
+    fn reserve_and_oracle_config_defaults_and_toml_round_trip() {
+        let cfg = SwitchgearConfig::default();
+        assert!(!cfg.routing.reserve.enabled);
+        assert_eq!(cfg.routing.reserve.timezone, "UTC");
+        assert_eq!(cfg.routing.reserve.active_start_hour, 8);
+        assert_eq!(cfg.routing.reserve.active_end_hour, 22);
+        assert!((cfg.routing.reserve.wake_reserve_floor - 0.25).abs() < f64::EPSILON);
+        assert!((cfg.routing.reserve.session_reserve_floor - 0.20).abs() < f64::EPSILON);
+        assert!(cfg.oracle.roles.is_empty());
+
+        let raw = r#"
+[routing.reserve]
+enabled = true
+timezone = "America/Los_Angeles"
+active_start_hour = 7
+active_end_hour = 21
+wake_reserve_floor = 0.30
+session_reserve_floor = 0.15
+
+[[oracle.roles]]
+name = "author"
+candidates = [
+  { provider = "anthropic", model = "claude-opus-5-5" },
+  { provider = "antigravity", model = "gemini-4-neon" },
+]
+
+[[oracle.roles]]
+name = "reviewer"
+distinct_provider_from = "author"
+candidates = [
+  { provider = "openai", model = "gpt-6.2-sol" },
+]
+"#;
+        let parsed: SwitchgearConfig = toml::from_str(raw).expect("parse reserve + oracle");
+        assert!(parsed.routing.reserve.enabled);
+        assert_eq!(parsed.routing.reserve.timezone, "America/Los_Angeles");
+        assert_eq!(parsed.routing.reserve.active_start_hour, 7);
+        assert_eq!(parsed.routing.reserve.active_end_hour, 21);
+        assert!((parsed.routing.reserve.wake_reserve_floor - 0.30).abs() < f64::EPSILON);
+        assert!((parsed.routing.reserve.session_reserve_floor - 0.15).abs() < f64::EPSILON);
+        assert_eq!(parsed.oracle.roles.len(), 2);
+        assert_eq!(parsed.oracle.roles[0].name, "author");
+        assert_eq!(parsed.oracle.roles[0].distinct_provider_from, None);
+        assert_eq!(parsed.oracle.roles[0].candidates.len(), 2);
+        assert_eq!(parsed.oracle.roles[0].candidates[1].provider, "antigravity");
+        assert_eq!(
+            parsed.oracle.roles[1].distinct_provider_from.as_deref(),
+            Some("author")
+        );
+
+        let reserialized = toml::to_string_pretty(&parsed).expect("reserialize");
+        let reparsed: SwitchgearConfig = toml::from_str(&reserialized).expect("reparse");
+        assert_eq!(reparsed.routing.reserve, parsed.routing.reserve);
+        assert_eq!(reparsed.oracle, parsed.oracle);
     }
 }

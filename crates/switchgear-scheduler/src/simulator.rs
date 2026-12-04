@@ -319,5 +319,6 @@ pub fn sim_request(provider: ProviderKind, model: impl Into<String>) -> RoutingR
         session_key: None,
         exclude: Vec::new(),
         scope: None,
+        background: false,
     }
 }

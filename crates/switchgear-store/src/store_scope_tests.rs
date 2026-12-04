@@ -32,6 +32,7 @@ fn work_scope() -> ClientKeyScope {
     ClientKeyScope {
         allowed_accounts: vec![AccountId::new("acct-b"), AccountId::new(" acct-a ")],
         allowed_tags: vec!["Work".into(), "ci".into(), "work".into()],
+        ..ClientKeyScope::default()
     }
 }
 
@@ -39,6 +40,7 @@ fn normalized_work_scope() -> ClientKeyScope {
     ClientKeyScope {
         allowed_accounts: vec![AccountId::new("acct-a"), AccountId::new("acct-b")],
         allowed_tags: vec!["ci".into(), "work".into()],
+        ..ClientKeyScope::default()
     }
 }
 
@@ -112,10 +114,12 @@ fn blank_scope_entries_are_rejected_not_dropped() {
         ClientKeyScope {
             allowed_accounts: Vec::new(),
             allowed_tags: vec!["  ".into()],
+            ..ClientKeyScope::default()
         },
         ClientKeyScope {
             allowed_accounts: vec![AccountId::new("")],
             allowed_tags: Vec::new(),
+            ..ClientKeyScope::default()
         },
     ] {
         let err = store
@@ -185,6 +189,7 @@ fn scopes_and_tags_replicate_and_survive_failover() {
     let narrowed = ClientKeyScope {
         allowed_accounts: vec![AccountId::new("acct-a")],
         allowed_tags: Vec::new(),
+        ..ClientKeyScope::default()
     };
     let key2 = b
         .mint_client_key_with_scope("work-laptop", narrowed.clone())
@@ -308,4 +313,154 @@ fn snapshot_from_a_pre_scope_hub_applies_cleanly() {
     b.apply_replication_snapshot(&crypto, &legacy).unwrap();
     let (_, scope) = b.verify_client_key_scoped(key.expose_secret()).unwrap();
     assert!(scope.is_unrestricted());
+    assert!(!scope.has_limits());
+}
+
+#[test]
+fn legacy_state_and_snapshot_without_key_limit_fields_deserialize_cleanly() {
+    let crypto = cluster_crypto();
+    let (ta, tb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let dir_a = ta.path().join("state");
+    let a = open(&dir_a, "hub-a");
+    a.bump_generation().unwrap();
+    let key = a
+        .mint_client_key_with_scope("work-laptop", work_scope())
+        .unwrap();
+    let snap = a.export_replication_snapshot(&crypto, "hub-a").unwrap();
+    drop(a);
+
+    // Strip the v0.2 limit fields from a persisted scope object in state.enc.
+    rewrite_state(&dir_a, |state| {
+        let entry = &mut state["client_keys"]["work-laptop"]["scope"];
+        let obj = entry.as_object_mut().unwrap();
+        obj.remove("background");
+        obj.remove("paused");
+        obj.remove("max_requests_per_hour");
+        obj.remove("max_tokens_per_hour");
+    });
+
+    let a = open(&dir_a, "hub-a");
+    let (_, loaded) = a.verify_client_key_scoped(key.expose_secret()).unwrap();
+    assert_eq!(loaded, normalized_work_scope());
+    assert!(!loaded.background);
+    assert!(!loaded.paused);
+    assert_eq!(loaded.max_requests_per_hour, None);
+    assert_eq!(loaded.max_tokens_per_hour, None);
+
+    // Also strip them from a replication snapshot payload and apply on Standby.
+    let aad = snapshot_aad(snap.version, &snap.hub_id);
+    let plain = crypto.decrypt(&snap.envelope, aad.as_bytes()).unwrap();
+    let mut value: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+    let obj = value["client_keys"]["work-laptop"]["scope"]
+        .as_object_mut()
+        .unwrap();
+    obj.remove("background");
+    obj.remove("paused");
+    obj.remove("max_requests_per_hour");
+    obj.remove("max_tokens_per_hour");
+    let legacy_snap = ReplicatedSnapshot {
+        envelope: crypto
+            .encrypt(&serde_json::to_vec(&value).unwrap(), aad.as_bytes())
+            .unwrap(),
+        ..snap
+    };
+
+    let b = open(tb.path(), "hub-b");
+    b.apply_replication_snapshot(&crypto, &legacy_snap).unwrap();
+    let (_, replicated) = b.verify_client_key_scoped(key.expose_secret()).unwrap();
+    assert_eq!(replicated, normalized_work_scope());
+    assert!(!replicated.has_limits());
+}
+
+#[test]
+fn update_client_key_scope_persists_and_replicates_without_rotating_secret() {
+    let crypto = cluster_crypto();
+    let (ta, tb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let dir_a = ta.path().join("state");
+    let a = open(&dir_a, "hub-a");
+    let b = open(tb.path(), "hub-b");
+    a.bump_generation().unwrap();
+
+    let key = a.mint_client_key("overnight-bot").unwrap();
+
+    // Sync initial active key to Standby.
+    let snap1 = a.export_replication_snapshot(&crypto, "hub-a").unwrap();
+    b.apply_replication_snapshot(&crypto, &snap1).unwrap();
+    let (_, before_b) = b.verify_client_key_scoped(key.expose_secret()).unwrap();
+    assert!(!before_b.paused);
+    assert!(!before_b.background);
+
+    // Update limits & pause on Primary without changing the secret.
+    let v_before = a.cluster_version();
+    let updated_scope = ClientKeyScope {
+        allowed_accounts: vec![AccountId::new(" acct-a ")],
+        allowed_tags: vec!["Night".into()],
+        background: true,
+        paused: true,
+        max_requests_per_hour: Some(120),
+        max_tokens_per_hour: Some(500_000),
+    };
+    let returned = a
+        .update_client_key_scope("overnight-bot", updated_scope)
+        .unwrap();
+    assert!(a.cluster_version() > v_before);
+    assert_eq!(returned.allowed_accounts, vec![AccountId::new("acct-a")]);
+    assert_eq!(returned.allowed_tags, vec!["night".to_string()]);
+    assert!(returned.background);
+    assert!(returned.paused);
+    assert_eq!(returned.max_requests_per_hour, Some(120));
+    assert_eq!(returned.max_tokens_per_hour, Some(500_000));
+
+    // Reopen Primary from disk and verify secret & updated scope survive.
+    drop(a);
+    let a = open(&dir_a, "hub-a");
+    let (name, persisted) = a.verify_client_key_scoped(key.expose_secret()).unwrap();
+    assert_eq!(name, "overnight-bot");
+    assert_eq!(persisted, returned);
+
+    // Replicate to Standby; key secret is unchanged, scope update still propagates.
+    let snap2 = a.export_replication_snapshot(&crypto, "hub-a").unwrap();
+    let outcome = b.apply_replication_snapshot(&crypto, &snap2).unwrap();
+    assert_eq!(outcome.client_keys_updated, vec!["overnight-bot"]);
+    let (name_b, scope_b) = b.verify_client_key_scoped(key.expose_secret()).unwrap();
+    assert_eq!(name_b, "overnight-bot");
+    assert_eq!(scope_b, returned);
+
+    // Unpause and clear caps; verify replication again.
+    let unpaused = ClientKeyScope {
+        paused: false,
+        background: true,
+        ..ClientKeyScope::default()
+    };
+    let returned2 = a
+        .update_client_key_scope("overnight-bot", unpaused)
+        .unwrap();
+    let snap3 = a.export_replication_snapshot(&crypto, "hub-a").unwrap();
+    let outcome2 = b.apply_replication_snapshot(&crypto, &snap3).unwrap();
+    assert_eq!(outcome2.client_keys_updated, vec!["overnight-bot"]);
+    let (_, scope_b2) = b.verify_client_key_scoped(key.expose_secret()).unwrap();
+    assert_eq!(scope_b2, returned2);
+    assert!(!scope_b2.paused);
+    assert!(scope_b2.background);
+
+    // Unknown and revoked keys fail with NotFound; blank entries fail with InvalidInput.
+    assert!(matches!(
+        a.update_client_key_scope("missing", ClientKeyScope::default()),
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        a.update_client_key_scope(
+            "overnight-bot",
+            ClientKeyScope {
+                allowed_tags: vec!["  ".into()],
+                ..ClientKeyScope::default()
+            }
+        ),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert!(a.revoke_client_key("overnight-bot").unwrap());
+    assert!(matches!(
+        a.update_client_key_scope("overnight-bot", ClientKeyScope::default()),
+        Err(StoreError::NotFound(_))
+    ));
 }

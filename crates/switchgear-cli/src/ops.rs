@@ -62,6 +62,7 @@ pub fn parse_scope(accounts: &[String], tags: &[String]) -> Result<ClientKeyScop
             .map(AccountId::new)
             .collect(),
         allowed_tags: split_list(tags, "--allow-tags")?,
+        ..ClientKeyScope::default()
     }
     .normalized())
 }
@@ -572,16 +573,20 @@ pub async fn keys_mint(config_path: &Path, name: &str, scope: ClientKeyScope) ->
     let config = load_config(config_path)?;
     let key = match hub_api(&config).await? {
         Some(api) => {
-            let mut r = api
-                .post(
-                    "/keys",
-                    &json!({
-                        "name": name,
-                        "allowed_accounts": scope.allowed_accounts,
-                        "allowed_tags": scope.allowed_tags,
-                    }),
-                )
-                .await?;
+            let mut body = json!({
+                "name": name,
+                "allowed_accounts": scope.allowed_accounts,
+                "allowed_tags": scope.allowed_tags,
+                "background": scope.background,
+                "paused": scope.paused,
+            });
+            if let Some(limit) = scope.max_requests_per_hour {
+                body["max_requests_per_hour"] = json!(limit);
+            }
+            if let Some(limit) = scope.max_tokens_per_hour {
+                body["max_tokens_per_hour"] = json!(limit);
+            }
+            let mut r = api.post("/keys", &body).await?;
             take_secret_field(&mut r, "key").unwrap_or_else(|| SecretString::new(""))
         }
         None => {
@@ -599,6 +604,101 @@ pub async fn keys_mint(config_path: &Path, name: &str, scope: ClientKeyScope) ->
         );
     }
     println!("{}", key.expose_secret());
+    Ok(())
+}
+
+pub async fn keys_pause(config_path: &Path, name: &str, paused: bool) -> Result<()> {
+    let config = load_config(config_path)?;
+    match hub_api(&config).await? {
+        Some(api) => {
+            api.patch(
+                &format!("/keys/{}", segment(name)),
+                &json!({ "paused": paused }),
+            )
+            .await?;
+        }
+        None => {
+            refuse_key_edit_on_standby(&config)?;
+            let store = open_existing_store(&config)?;
+            let Some(mut scope) = store.client_key_scope(name) else {
+                return err(format!("no client key named {name:?}"));
+            };
+            scope.paused = paused;
+            store.update_client_key_scope(name, scope)?;
+        }
+    }
+    println!("{} {name}", if paused { "paused" } else { "unpaused" });
+    Ok(())
+}
+
+pub struct KeyLimitsArgs {
+    pub background: Option<bool>,
+    pub max_req_per_hour: Option<u64>,
+    pub clear_max_req: bool,
+    pub max_tokens_per_hour: Option<u64>,
+    pub clear_max_tokens: bool,
+}
+
+pub async fn keys_limits(config_path: &Path, name: &str, args: KeyLimitsArgs) -> Result<()> {
+    if args.background.is_none()
+        && args.max_req_per_hour.is_none()
+        && !args.clear_max_req
+        && args.max_tokens_per_hour.is_none()
+        && !args.clear_max_tokens
+    {
+        return err(
+            "specify at least one limit flag (--background, --max-req-per-hour, --clear-max-req, --max-tokens-per-hour, or --clear-max-tokens)",
+        );
+    }
+    let config = load_config(config_path)?;
+    let summary = match hub_api(&config).await? {
+        Some(api) => {
+            let mut body = serde_json::Map::new();
+            if let Some(bg) = args.background {
+                body.insert("background".into(), json!(bg));
+            }
+            if args.clear_max_req {
+                body.insert("max_requests_per_hour".into(), Value::Null);
+                body.insert("clear_max_requests_per_hour".into(), json!(true));
+            } else if let Some(limit) = args.max_req_per_hour {
+                body.insert("max_requests_per_hour".into(), json!(limit));
+            }
+            if args.clear_max_tokens {
+                body.insert("max_tokens_per_hour".into(), Value::Null);
+                body.insert("clear_max_tokens_per_hour".into(), json!(true));
+            } else if let Some(limit) = args.max_tokens_per_hour {
+                body.insert("max_tokens_per_hour".into(), json!(limit));
+            }
+            let r = api
+                .patch(&format!("/keys/{}", segment(name)), &Value::Object(body))
+                .await?;
+            let scope: ClientKeyScope =
+                serde_json::from_value(r["scope"].clone()).unwrap_or_default();
+            scope.summary()
+        }
+        None => {
+            refuse_key_edit_on_standby(&config)?;
+            let store = open_existing_store(&config)?;
+            let Some(mut scope) = store.client_key_scope(name) else {
+                return err(format!("no client key named {name:?}"));
+            };
+            if let Some(bg) = args.background {
+                scope.background = bg;
+            }
+            if args.clear_max_req {
+                scope.max_requests_per_hour = None;
+            } else if let Some(limit) = args.max_req_per_hour {
+                scope.max_requests_per_hour = Some(limit);
+            }
+            if args.clear_max_tokens {
+                scope.max_tokens_per_hour = None;
+            } else if let Some(limit) = args.max_tokens_per_hour {
+                scope.max_tokens_per_hour = Some(limit);
+            }
+            store.update_client_key_scope(name, scope)?.summary()
+        }
+    };
+    println!("{name}  [{summary}]");
     Ok(())
 }
 
@@ -635,33 +735,265 @@ fn key_summaries_from_api(body: &Value) -> Vec<(String, ClientKeyScope)> {
         .collect()
 }
 
-/// `name  [scope]` lines, names padded to a common width.
+/// `name  [scope]` lines (plus breaker badges/caps when set), names padded to a common width.
 pub fn render_key_list(keys: &[(String, ClientKeyScope)]) -> Vec<String> {
-    let width = keys.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
-    keys.iter()
-        .map(|(name, scope)| format!("{name:<width$}  [{}]", scope.summary()))
+    let rows: Vec<KeyListRow> = keys
+        .iter()
+        .map(|(name, scope)| KeyListRow {
+            name: name.clone(),
+            scope: scope.clone(),
+            requests_1h: 0,
+            tokens_1h: 0,
+            tripped: None,
+            live_metrics: false,
+        })
+        .collect();
+    render_key_rows(&rows)
+}
+
+struct KeyListRow {
+    name: String,
+    scope: ClientKeyScope,
+    requests_1h: u64,
+    tokens_1h: u64,
+    tripped: Option<String>,
+    live_metrics: bool,
+}
+
+fn scope_visibility_summary(scope: &ClientKeyScope) -> String {
+    if scope.is_unrestricted() {
+        return "all".to_string();
+    }
+    let mut parts = Vec::new();
+    if !scope.allowed_accounts.is_empty() {
+        let ids: Vec<&str> = scope
+            .allowed_accounts
+            .iter()
+            .map(AccountId::as_str)
+            .collect();
+        parts.push(format!("accounts: {}", ids.join(", ")));
+    }
+    if !scope.allowed_tags.is_empty() {
+        parts.push(format!("tags: {}", scope.allowed_tags.join(", ")));
+    }
+    parts.join("; ")
+}
+
+fn key_rows_from_api(body: &Value) -> Vec<KeyListRow> {
+    if let Some(entries) = body["entries"].as_array() {
+        return entries
+            .iter()
+            .filter_map(|e| {
+                let name = e["name"].as_str()?.to_string();
+                let mut scope: ClientKeyScope =
+                    serde_json::from_value(e["scope"].clone()).unwrap_or_default();
+                if let Some(paused) = e["paused"].as_bool() {
+                    scope.paused = paused;
+                }
+                if let Some(bg) = e["background"].as_bool() {
+                    scope.background = bg;
+                }
+                if let Some(cap) = e["max_requests_per_hour"].as_u64() {
+                    scope.max_requests_per_hour = Some(cap);
+                }
+                if let Some(cap) = e["max_tokens_per_hour"].as_u64() {
+                    scope.max_tokens_per_hour = Some(cap);
+                }
+                let live_metrics = e.get("requests_1h").is_some() || e.get("tokens_1h").is_some();
+                Some(KeyListRow {
+                    name,
+                    scope,
+                    requests_1h: e["requests_1h"].as_u64().unwrap_or(0),
+                    tokens_1h: e["tokens_1h"].as_u64().unwrap_or(0),
+                    tripped: e["tripped"].as_str().map(str::to_string),
+                    live_metrics,
+                })
+            })
+            .collect();
+    }
+    key_summaries_from_api(body)
+        .into_iter()
+        .map(|(name, scope)| KeyListRow {
+            name,
+            scope,
+            requests_1h: 0,
+            tokens_1h: 0,
+            tripped: None,
+            live_metrics: false,
+        })
+        .collect()
+}
+
+fn render_key_rows(rows: &[KeyListRow]) -> Vec<String> {
+    let width = rows.iter().map(|r| r.name.len()).max().unwrap_or(0);
+    rows.iter()
+        .map(|row| {
+            let mut line = format!(
+                "{:<width$}  [{}]",
+                row.name,
+                scope_visibility_summary(&row.scope)
+            );
+            if row.scope.paused {
+                line.push_str("  PAUSED");
+            }
+            if row.scope.background {
+                line.push_str("  BG");
+            }
+            if row.live_metrics
+                || row.scope.max_requests_per_hour.is_some()
+                || row.scope.max_tokens_per_hour.is_some()
+            {
+                let req_part = match row.scope.max_requests_per_hour {
+                    Some(limit) => format!("{}/{limit} req/h", row.requests_1h),
+                    None => format!("{} req/h", row.requests_1h),
+                };
+                let tok_part = match row.scope.max_tokens_per_hour {
+                    Some(limit) => {
+                        format!("{}/{} tok/h", fmt_tokens(row.tokens_1h), fmt_tokens(limit))
+                    }
+                    None => format!("{} tok/h", fmt_tokens(row.tokens_1h)),
+                };
+                line.push_str(&format!("  1h: {req_part}, {tok_part}"));
+            }
+            if let Some(reason) = &row.tripped
+                && !row.scope.paused
+            {
+                line.push_str(&format!("  TRIPPED({reason})"));
+            }
+            line
+        })
         .collect()
 }
 
 pub async fn keys_list(config_path: &Path, json_out: bool) -> Result<()> {
     let config = load_config(config_path)?;
-    let keys = match hub_api(&config).await? {
-        Some(api) => key_summaries_from_api(&api.get("/keys").await?),
-        None => key_summaries_from_store(&open_existing_store(&config)?),
-    };
-    if json_out {
-        let names: Vec<&str> = keys.iter().map(|(n, _)| n.as_str()).collect();
-        let entries: Vec<Value> = keys
-            .iter()
-            .map(|(name, scope)| json!({ "name": name, "scope": scope }))
-            .collect();
-        return print_json(&json!({ "keys": names, "entries": entries }));
+    match hub_api(&config).await? {
+        Some(api) => {
+            let body = api.get("/keys").await?;
+            if json_out {
+                return print_json(&body);
+            }
+            let rows = key_rows_from_api(&body);
+            if rows.is_empty() {
+                eprintln!("no client keys; mint one with `switchgear keys mint <name>`");
+            }
+            for line in render_key_rows(&rows) {
+                println!("{line}");
+            }
+        }
+        None => {
+            let keys = key_summaries_from_store(&open_existing_store(&config)?);
+            if json_out {
+                let names: Vec<&str> = keys.iter().map(|(n, _)| n.as_str()).collect();
+                let entries: Vec<Value> = keys
+                    .iter()
+                    .map(|(name, scope)| {
+                        json!({
+                            "name": name,
+                            "scope": scope,
+                            "paused": scope.paused,
+                            "background": scope.background,
+                            "max_requests_per_hour": scope.max_requests_per_hour,
+                            "max_tokens_per_hour": scope.max_tokens_per_hour,
+                            "requests_1h": 0,
+                            "tokens_1h": 0,
+                            "tripped": Value::Null,
+                        })
+                    })
+                    .collect();
+                return print_json(&json!({ "keys": names, "entries": entries }));
+            }
+            if keys.is_empty() {
+                eprintln!("no client keys; mint one with `switchgear keys mint <name>`");
+            }
+            for line in render_key_list(&keys) {
+                println!("{line}");
+            }
+        }
     }
-    if keys.is_empty() {
-        eprintln!("no client keys; mint one with `switchgear keys mint <name>`");
+    Ok(())
+}
+
+// ----- capacity oracle recommend ------------------------------------------------------
+
+pub struct RecommendArgs {
+    pub role: String,
+    pub exclude_providers: Vec<String>,
+    pub exclude_models: Vec<String>,
+    pub client: Option<String>,
+    pub background: bool,
+    pub json: bool,
+    pub url: Option<String>,
+}
+
+pub async fn recommend(config_path: &Path, args: RecommendArgs) -> Result<()> {
+    let config = load_config(config_path)?;
+    let api = Api::new(&config, args.url.as_deref())?;
+    let mut body = json!({
+        "role": args.role,
+        "exclude_providers": args.exclude_providers,
+        "exclude_models": args.exclude_models,
+    });
+    if let Some(client) = args.client.as_deref() {
+        body["client_key"] = json!(client);
     }
-    for line in render_key_list(&keys) {
-        println!("{line}");
+    if args.background {
+        body["background"] = json!(true);
+    }
+    let rec = api.post("/recommend", &body).await?;
+    if args.json {
+        return print_json(&rec);
+    }
+
+    let role = rec["role"].as_str().unwrap_or(&args.role);
+    if let Some(win) = rec["recommended"].as_object() {
+        let provider = win.get("provider").and_then(Value::as_str).unwrap_or("?");
+        let model = win.get("model").and_then(Value::as_str).unwrap_or("?");
+        let score = win.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+        let acct = win
+            .get("account_id")
+            .and_then(Value::as_str)
+            .map(|a| format!("  account {a}"))
+            .unwrap_or_default();
+        let weekly = win
+            .get("weekly_remaining_pct")
+            .and_then(Value::as_f64)
+            .map(|p| format!("  7d {p:.1}%"))
+            .unwrap_or_default();
+        let reset = win
+            .get("hours_to_reset")
+            .and_then(Value::as_f64)
+            .map(|h| format!("  reset {}", fmt_hours(h)))
+            .unwrap_or_default();
+        println!("{role} → {provider}/{model}{acct}  score {score:.1}{weekly}{reset}");
+        if let Some(why) = win.get("rationale").and_then(Value::as_str)
+            && !why.is_empty()
+        {
+            println!("  {why}");
+        }
+    } else {
+        println!("{role} → no eligible candidate");
+    }
+
+    let candidates = rec["candidates"].as_array().cloned().unwrap_or_default();
+    if !candidates.is_empty() {
+        let win_prov = rec["recommended"]["provider"].as_str();
+        let win_model = rec["recommended"]["model"].as_str();
+        println!();
+        for c in &candidates {
+            let prov = c["provider"].as_str().unwrap_or("?");
+            let model = c["model"].as_str().unwrap_or("?");
+            let eligible = c["eligible"] == true;
+            let marker = if eligible && win_prov == Some(prov) && win_model == Some(model) {
+                "*"
+            } else {
+                " "
+            };
+            let target = format!("{prov}/{model}");
+            let score = c["score"].as_f64().unwrap_or(0.0);
+            let why = c["rationale"].as_str().unwrap_or_default();
+            println!("{marker} {target:<32} score {:>8.1}  {why}", score);
+        }
     }
     Ok(())
 }

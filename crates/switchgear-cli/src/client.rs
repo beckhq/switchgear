@@ -95,6 +95,16 @@ impl Api {
         })
     }
 
+    #[cfg(test)]
+    pub fn with_key(base: &str, key: SecretString) -> Result<Self> {
+        let base = base.trim_end_matches('/').to_string();
+        Ok(Self {
+            http: http(&base, Duration::from_secs(60))?,
+            base,
+            key,
+        })
+    }
+
     pub fn base(&self) -> &str {
         &self.base
     }
@@ -143,6 +153,10 @@ impl Api {
 
     pub async fn put(&self, path: &str, body: &Value) -> Result<Value> {
         self.call(Method::PUT, path, Some(body)).await
+    }
+
+    pub async fn patch(&self, path: &str, body: &Value) -> Result<Value> {
+        self.call(Method::PATCH, path, Some(body)).await
     }
 
     pub async fn delete(&self, path: &str) -> Result<Value> {

@@ -14,7 +14,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
 use futures_util::StreamExt;
@@ -32,7 +32,9 @@ use switchgear_core::{
 };
 use switchgear_providers::anthropic_oauth::PkceChallenge;
 use switchgear_providers::parse_codex_auth_json;
-use switchgear_scheduler::compute_pool_forecast;
+use switchgear_scheduler::{
+    OracleRequest, compute_pool_forecast, effective_oracle_roles, evaluate_oracle,
+};
 use switchgear_store::VaultCrypto;
 
 /// Longest operator override accepted (30 days).
@@ -43,7 +45,7 @@ pub(crate) const PATH_INTERNAL_PROMOTE: &str = "/internal/cluster/promote";
 const MAX_INTERNAL_RESP_BYTES: usize = 64 * 1024;
 
 pub(crate) fn router(state: Arc<HubState>) -> Router {
-    Router::new()
+    let management_routes = Router::new()
         .route("/api/v1/status", get(status))
         .route("/api/v1/accounts", get(accounts).post(create_account))
         .route("/api/v1/accounts/api-key", post(create_api_key_account))
@@ -51,7 +53,7 @@ pub(crate) fn router(state: Arc<HubState>) -> Router {
         .route("/api/v1/accounts/{id}", delete(remove_account))
         .route("/api/v1/accounts/{id}/toggle", post(toggle_account))
         .route("/api/v1/accounts/{id}/tags", post(set_account_tags))
-        .route("/api/v1/route/explain", get(explain))
+        .route("/api/v1/route/explain", get(explain).post(explain_post))
         .route("/api/v1/route/policy", put(set_policy))
         .route("/api/v1/route/override", post(set_override))
         .route(
@@ -70,14 +72,20 @@ pub(crate) fn router(state: Arc<HubState>) -> Router {
         .route("/api/v1/cluster/drill", post(drill))
         .route("/api/v1/cluster/psk", post(ensure_psk))
         .route("/api/v1/keys", get(list_keys).post(mint_key))
-        .route("/api/v1/keys/{name}", delete(revoke_key))
+        .route("/api/v1/keys/{name}", patch(update_key).delete(revoke_key))
         .route("/api/v1/login/claude/start", post(login_start))
         .route("/api/v1/login/claude/finish", post(login_finish))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_management,
         ))
-        .with_state(state)
+        .with_state(state.clone());
+
+    let client_or_mgmt_routes = Router::new()
+        .route("/api/v1/recommend", post(recommend))
+        .with_state(state);
+
+    management_routes.merge(client_or_mgmt_routes)
 }
 
 async fn require_management(
@@ -168,6 +176,11 @@ async fn status(State(state): State<Arc<HubState>>) -> Json<Value> {
         "oauth_login_enabled": state.login_provider.has_oauth_client_id(),
         "oauth_refresh_providers": state.oauth_refresh_providers(),
         "mirror_warnings": state.mirror_warnings(),
+        "reserve_enabled": state.config.routing.reserve.enabled,
+        "oracle_roles": effective_oracle_roles(&state.config.oracle)
+            .into_iter()
+            .map(|r| r.name)
+            .collect::<Vec<_>>(),
         "primary_url": primary_url,
         "started_at": state.started_at,
     }))
@@ -681,8 +694,21 @@ struct ExplainQuery {
     #[serde(default)]
     model: Option<String>,
     /// Explain as this client key would be routed (under its scope).
-    #[serde(default)]
+    #[serde(default, alias = "client_key")]
     client: Option<String>,
+    #[serde(default)]
+    background: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ExplainBody {
+    #[serde(default)]
+    provider: Option<String>,
+    model: String,
+    #[serde(default, alias = "client")]
+    client_key: Option<String>,
+    #[serde(default)]
+    background: Option<bool>,
 }
 
 pub(crate) fn parse_provider(raw: Option<&str>) -> Result<ProviderKind, Box<Response>> {
@@ -703,18 +729,27 @@ pub(crate) fn parse_provider(raw: Option<&str>) -> Result<ProviderKind, Box<Resp
     }
 }
 
-async fn explain(State(state): State<Arc<HubState>>, Query(q): Query<ExplainQuery>) -> Response {
-    let provider = match parse_provider(q.provider.as_deref()) {
+fn explain_inner(
+    state: &HubState,
+    provider: Option<&str>,
+    model: Option<String>,
+    client_key: Option<&str>,
+    background_override: Option<bool>,
+) -> Response {
+    let provider = match parse_provider(provider) {
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let Some(model) = q.model.filter(|m| !m.trim().is_empty()) else {
+    let Some(model) = model.filter(|m| !m.trim().is_empty()) else {
         return bad_request("model is required");
     };
-    let scope = match q.client.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-        None => None,
+    let (scope, scope_background) = match client_key.map(str::trim).filter(|c| !c.is_empty()) {
+        None => (None, false),
         Some(client) => match state.store.client_key_scope(client) {
-            Some(scope) => (!scope.is_unrestricted()).then_some(scope),
+            Some(scope) => {
+                let bg = scope.background;
+                ((!scope.is_unrestricted()).then_some(scope), bg)
+            }
             None => return not_found(format!("client key {client:?} not found")),
         },
     };
@@ -725,8 +760,125 @@ async fn explain(State(state): State<Arc<HubState>>, Query(q): Query<ExplainQuer
         session_key: None,
         exclude: Vec::new(),
         scope,
+        background: background_override.unwrap_or(scope_background),
     };
     Json(state.scheduler().explain(&accounts, &req, Utc::now())).into_response()
+}
+
+async fn explain(State(state): State<Arc<HubState>>, Query(q): Query<ExplainQuery>) -> Response {
+    explain_inner(
+        &state,
+        q.provider.as_deref(),
+        q.model,
+        q.client.as_deref(),
+        q.background,
+    )
+}
+
+async fn explain_post(State(state): State<Arc<HubState>>, body: Bytes) -> Response {
+    let body: ExplainBody = match parse_json(&body) {
+        Ok(b) => b,
+        Err(r) => return *r,
+    };
+    explain_inner(
+        &state,
+        body.provider.as_deref(),
+        Some(body.model),
+        body.client_key.as_deref(),
+        body.background,
+    )
+}
+
+#[derive(Deserialize)]
+struct RecommendBody {
+    role: String,
+    #[serde(default)]
+    exclude_providers: Vec<String>,
+    #[serde(default)]
+    exclude_models: Vec<String>,
+    #[serde(default)]
+    client_key: Option<String>,
+    #[serde(default)]
+    background: Option<bool>,
+}
+
+/// `POST /api/v1/recommend`: read-only strict role-matrix capacity oracle.
+/// Accepts either the management key or a client key (enforcing the caller's scope fail-closed).
+async fn recommend(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(caller) = auth::client_caller(&state, &headers) else {
+        return unauthorized();
+    };
+    let body: RecommendBody = match parse_json(&body) {
+        Ok(b) => b,
+        Err(r) => return *r,
+    };
+    let role = body.role.trim();
+    if role.is_empty() {
+        return bad_request("role must not be empty");
+    }
+
+    let (scope, background) = match caller {
+        auth::Caller::Client {
+            scope: caller_scope,
+            ..
+        } => {
+            let bg = caller_scope.background || body.background.unwrap_or(false);
+            let routing_scope = (!caller_scope.is_unrestricted()).then_some(caller_scope);
+            (routing_scope, bg)
+        }
+        auth::Caller::Management => {
+            match body
+                .client_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+            {
+                None => (None, body.background.unwrap_or(false)),
+                Some(client) => match state.store.client_key_scope(client) {
+                    Some(scope) => {
+                        let bg = body.background.unwrap_or(scope.background);
+                        ((!scope.is_unrestricted()).then_some(scope), bg)
+                    }
+                    None => return bad_request(format!("unknown client_key {client:?}")),
+                },
+            }
+        }
+    };
+
+    let req = OracleRequest {
+        role: role.to_string(),
+        exclude_providers: body.exclude_providers,
+        exclude_models: body.exclude_models,
+        scope,
+        background,
+    };
+    let accounts = state.store.list_accounts();
+    let sensors = state
+        .sensors
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let recommendation = {
+        let scheduler = state.scheduler();
+        evaluate_oracle(
+            &scheduler,
+            &accounts,
+            &sensors,
+            &state.config.oracle,
+            &req,
+            Utc::now(),
+        )
+    };
+    let mut resp = Json(recommendation).into_response();
+    resp.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp
 }
 
 #[derive(Deserialize)]
@@ -1446,14 +1598,35 @@ async fn ensure_psk(State(state): State<Arc<HubState>>) -> Response {
 
 // ----- client keys ------------------------------------------------------------------
 
-/// `GET /api/v1/keys`: names (`keys`, kept for older clients) and each key's scope
-/// (`entries`). Never values.
+fn key_entry_json(
+    state: &HubState,
+    name: &str,
+    scope: &ClientKeyScope,
+    now: chrono::DateTime<Utc>,
+) -> Value {
+    let status = state.breakers().status(name, scope, now);
+    json!({
+        "name": name,
+        "scope": scope,
+        "paused": scope.paused,
+        "background": scope.background,
+        "max_requests_per_hour": scope.max_requests_per_hour,
+        "max_tokens_per_hour": scope.max_tokens_per_hour,
+        "requests_1h": status.requests_1h,
+        "tokens_1h": status.tokens_1h,
+        "tripped": status.tripped,
+    })
+}
+
+/// `GET /api/v1/keys`: names (`keys`, kept for older clients) and each key's scope plus
+/// live circuit-breaker state (`entries`). Never values.
 async fn list_keys(State(state): State<Arc<HubState>>) -> Json<Value> {
+    let now = Utc::now();
     let summaries = state.store.client_key_summaries();
     let names: Vec<&str> = summaries.iter().map(|(name, _)| name.as_str()).collect();
     let entries: Vec<Value> = summaries
         .iter()
-        .map(|(name, scope)| json!({ "name": name, "scope": scope }))
+        .map(|(name, scope)| key_entry_json(&state, name, scope, now))
         .collect();
     Json(json!({ "keys": names, "entries": entries }))
 }
@@ -1465,6 +1638,14 @@ struct MintBody {
     allowed_accounts: Vec<String>,
     #[serde(default)]
     allowed_tags: Vec<String>,
+    #[serde(default)]
+    background: bool,
+    #[serde(default)]
+    paused: bool,
+    #[serde(default)]
+    max_requests_per_hour: Option<u64>,
+    #[serde(default)]
+    max_tokens_per_hour: Option<u64>,
 }
 
 /// `POST /api/v1/keys`: mints (or rotates) a client key. The only response that ever
@@ -1495,6 +1676,10 @@ async fn mint_key(State(state): State<Arc<HubState>>, body: Bytes) -> Response {
             .map(|a| AccountId::new(a.trim()))
             .collect(),
         allowed_tags,
+        background: body.background,
+        paused: body.paused,
+        max_requests_per_hour: body.max_requests_per_hour,
+        max_tokens_per_hour: body.max_tokens_per_hour,
     }
     .normalized();
     match state.store.mint_client_key_with_scope(name, scope.clone()) {
@@ -1506,6 +1691,94 @@ async fn mint_key(State(state): State<Arc<HubState>>, body: Bytes) -> Response {
                 Json(json!({ "name": name, "key": key.expose_secret(), "scope": scope })),
             )
                 .into_response()
+        }
+        Err(e) => store_error(e),
+    }
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+struct UpdateKeyBody {
+    #[serde(default)]
+    paused: Option<bool>,
+    #[serde(default)]
+    background: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    max_requests_per_hour: Option<Option<u64>>,
+    #[serde(default)]
+    clear_max_requests_per_hour: bool,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    max_tokens_per_hour: Option<Option<u64>>,
+    #[serde(default)]
+    clear_max_tokens_per_hour: bool,
+    #[serde(default)]
+    allowed_accounts: Option<Vec<String>>,
+    #[serde(default)]
+    allowed_tags: Option<Vec<String>>,
+}
+
+/// `PATCH /api/v1/keys/{name}`: updates a client key's scope, pause state, background flag,
+/// or hourly circuit-breaker caps without rotating its secret.
+async fn update_key(
+    State(state): State<Arc<HubState>>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = require_active_writer(&state) {
+        return *r;
+    }
+    let body: UpdateKeyBody = match parse_json(&body) {
+        Ok(b) => b,
+        Err(r) => return *r,
+    };
+    let Some(mut scope) = state.store.client_key_scope(&name) else {
+        return not_found(format!("client key {name:?} not found"));
+    };
+
+    if let Some(paused) = body.paused {
+        scope.paused = paused;
+    }
+    if let Some(background) = body.background {
+        scope.background = background;
+    }
+    if body.clear_max_requests_per_hour {
+        scope.max_requests_per_hour = None;
+    } else if let Some(limit) = body.max_requests_per_hour {
+        scope.max_requests_per_hour = limit;
+    }
+    if body.clear_max_tokens_per_hour {
+        scope.max_tokens_per_hour = None;
+    } else if let Some(limit) = body.max_tokens_per_hour {
+        scope.max_tokens_per_hour = limit;
+    }
+    if let Some(allowed_accounts) = body.allowed_accounts {
+        if allowed_accounts.iter().any(|a| a.trim().is_empty()) {
+            return bad_request("allowed_accounts must not contain empty entries");
+        }
+        scope.allowed_accounts = allowed_accounts
+            .iter()
+            .map(|a| AccountId::new(a.trim()))
+            .collect();
+    }
+    if let Some(allowed_tags) = body.allowed_tags {
+        scope.allowed_tags = match validate_tags(allowed_tags, "allowed_tags") {
+            Ok(t) => t,
+            Err(r) => return *r,
+        };
+    }
+
+    match state.store.update_client_key_scope(&name, scope) {
+        Ok(updated) => {
+            state.push_snapshot_soon();
+            tracing::info!(name, scope = %updated.summary(), "client key scope updated");
+            Json(key_entry_json(&state, &name, &updated, Utc::now())).into_response()
         }
         Err(e) => store_error(e),
     }

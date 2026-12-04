@@ -12,8 +12,10 @@
 //!   calibration.
 //! - [`forecast`] computes the pool fuel gauge, runway classification, and expiry-waste warnings.
 
+pub mod breaker;
 pub mod evaluate;
 pub mod forecast;
+pub mod oracle;
 mod scheduler;
 pub mod simulator;
 pub mod telemetry;
@@ -21,12 +23,19 @@ pub mod telemetry;
 #[cfg(test)]
 mod tests;
 
+pub use breaker::{BREAKER_WINDOW_SECS, BreakerTripped, ClientBreakerStatus, ClientBreakerTracker};
+pub use evaluate::{is_in_active_hours, next_wake_at, parse_timezone_offset};
 pub use forecast::compute_pool_forecast;
+pub use oracle::{
+    EvaluatedCandidate, OracleRecommendation, OracleRequest, RecommendedCandidate,
+    default_oracle_roles, effective_oracle_roles, evaluate_oracle,
+};
 pub use scheduler::{DEFAULT_EVENT_CAPACITY, SURPLUS_SCORE_OFFSET, Scheduler};
 pub use switchgear_core::{
     AccountForecast, AccountRecord, AccountScoreBreakdown, AccountTelemetry, CalibratedCapacity,
-    ClientActivity, ExclusionReason, OverrideKind, PoolForecast, RouteExplanation, RoutingConfig,
-    RoutingDecision, RoutingEvent, RoutingPolicy, RoutingRequest, RunwayStatus, TelemetrySnapshot,
-    TemporaryOverride, UsageMetrics,
+    ClientActivity, ExclusionReason, OracleConfig, OverrideKind, PoolForecast, ReserveConfig,
+    RoleCandidate, RoleMatrixEntry, RouteExplanation, RoutingConfig, RoutingDecision, RoutingEvent,
+    RoutingPolicy, RoutingRequest, RunwayStatus, TelemetrySnapshot, TemporaryOverride,
+    UsageMetrics,
 };
 pub use telemetry::{RequestTelemetryInput, TelemetryTracker};

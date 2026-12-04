@@ -57,6 +57,7 @@ pub(crate) fn conflict(message: impl Into<String>) -> Response {
 pub(crate) fn store_error(err: StoreError) -> Response {
     match err {
         StoreError::AccountNotFound(id) => not_found(format!("account {id} not found")),
+        StoreError::NotFound(what) => not_found(format!("{what} not found")),
         StoreError::InvalidInput(msg) => bad_request(msg),
         other => {
             tracing::error!(error = %other, "state store operation failed");

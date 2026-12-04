@@ -19,7 +19,8 @@
 //   GET    forecast                   PoolForecast
 //   GET    sensors                    { sensors: ExternalSensorReading[] }
 //   POST   sensors/refresh            { sensors: ExternalSensorReading[] }
-//   GET    keys                       { keys: string[], entries: { name, scope }[] }
+//   GET    keys                       { keys: string[], entries: { name, scope, paused, background, max_requests_per_hour, max_tokens_per_hour, requests_1h, tokens_1h, tripped }[] }
+//   PATCH  keys/:name                 { paused?, background?, max_requests_per_hour?, max_tokens_per_hour?, allowed_accounts?, allowed_tags? }
 //   GET    stream                     SSE LiveFlowEvent (request_flow | topology_changed | drill_result)
 
 const API = "/api/v1";
@@ -113,6 +114,7 @@ const EXCLUSION_LABELS = {
   model_bucket_cap_reached: "model cap reached",
   overage_guard_tripped: "overage guard",
   not_in_key_scope: "outside key scope",
+  wake_reserve_protected: "wake reserve",
 };
 
 const state = {
@@ -1876,6 +1878,120 @@ function formatScopeSummary(scope) {
   return parts.join(" · ") || "scoped";
 }
 
+async function toggleKeyPause(entry) {
+  const name = String(entry?.name || "");
+  if (!name) return;
+  const busyKey = `key-pause:${name}`;
+  if (state.busy.has(busyKey)) return;
+  const nextPaused = !(entry.paused ?? entry.scope?.paused ?? false);
+  state.busy.add(busyKey);
+  renderKeys();
+  try {
+    await mutate(async () => {
+      try {
+        await api("PATCH", `/keys/${encodeURIComponent(name)}`, { paused: nextPaused });
+        toast(`${nextPaused ? "Paused" : "Unpaused"} client key ${name}`, "ok");
+      } catch (err) {
+        if (err.status !== 401 && !err.quiet) {
+          toast(err.message || `Failed to ${nextPaused ? "pause" : "unpause"} ${name}`, "bad");
+        }
+      } finally {
+        state.busy.delete(busyKey);
+      }
+    });
+  } finally {
+    renderKeys();
+  }
+}
+
+function renderKeys() {
+  const box = $("keys-list");
+  if (!box) return;
+  const note = $("keys-note");
+  const keys = Array.isArray(state.keys) ? state.keys : [];
+  if (note) {
+    const pausedCount = keys.filter((k) => Boolean(k?.paused ?? k?.scope?.paused)).length;
+    note.textContent = keys.length
+      ? pausedCount > 0
+        ? `${keys.length} key${keys.length === 1 ? "" : "s"} · ${pausedCount} paused`
+        : `${keys.length} key${keys.length === 1 ? "" : "s"}`
+      : "";
+  }
+  if (!keys.length) {
+    box.replaceChildren(h("p", { class: "empty" }, "No client keys minted."));
+    return;
+  }
+
+  const role = String(state.status?.role || state.status?.cluster_role || "").toLowerCase();
+  const isStandby = role === "standby";
+
+  box.replaceChildren(
+    ...keys.map((entry) => {
+      const name = String(entry?.name || "");
+      const scope = entry?.scope || null;
+      const paused = Boolean(entry?.paused ?? scope?.paused);
+      const background = Boolean(entry?.background ?? scope?.background);
+      const maxReq = entry?.max_requests_per_hour ?? scope?.max_requests_per_hour ?? null;
+      const maxTok = entry?.max_tokens_per_hour ?? scope?.max_tokens_per_hour ?? null;
+      const req1h = Number(entry?.requests_1h ?? 0);
+      const tok1h = Number(entry?.tokens_1h ?? 0);
+      const tripped = typeof entry?.tripped === "string" && entry.tripped.trim() ? entry.tripped.trim() : null;
+      const busy = state.busy.has(`key-pause:${name}`);
+
+      const badges = [];
+      if (paused) badges.push(pill("PAUSED", "bad", "Key is paused by operator (429 client_key_paused)"));
+      if (background) badges.push(pill("BG", "info", "Background key: obeys wake-time reserve floors"));
+      if (scope && !isUnrestrictedScope(scope)) {
+        badges.push(pill(formatScopeSummary(scope), "tag", "Scoped client key"));
+      }
+      if (tripped && !paused) {
+        badges.push(pill("TRIPPED", "warn", tripped));
+      }
+
+      const reqText = maxReq != null ? `${req1h}/${maxReq}` : String(req1h);
+      const tokText = maxTok != null ? `${compactNum(tok1h)}/${compactNum(maxTok)}` : compactNum(tok1h);
+
+      return h(
+        "div",
+        { class: `key-row${paused ? " paused" : ""}` },
+        h(
+          "div",
+          { class: "key-head" },
+          h(
+            "div",
+            { class: "key-id" },
+            lamp(paused ? "bad" : tripped ? "warn" : "ok"),
+            h("span", { class: "key-name", title: name }, name),
+            ...badges,
+          ),
+          h(
+            "button",
+            {
+              class: `btn btn-tiny${paused ? " btn-copper" : ""}`,
+              type: "button",
+              disabled: isStandby || busy,
+              title: isStandby
+                ? "Standby hub is read-only; pause or unpause keys on the active primary"
+                : paused
+                  ? `Unpause client key ${name}`
+                  : `Pause client key ${name} immediately`,
+              onclick: () => toggleKeyPause(entry),
+            },
+            busy ? "…" : paused ? "Unpause" : "Pause",
+          ),
+        ),
+        h(
+          "div",
+          { class: "key-meta" },
+          h("span", {}, "1h ", h("b", {}, `${reqText} req/h`)),
+          h("span", {}, h("b", {}, `${tokText} tok/h`)),
+          tripped && !paused ? h("span", {}, tripped) : null,
+        ),
+      );
+    }),
+  );
+}
+
 function mergedClients() {
   const map = new Map();
   const keyScopes = new Map();
@@ -3056,6 +3172,7 @@ async function refreshCore() {
   renderStatus();
   renderTelemetry();
   renderBoard();
+  renderKeys();
   renderTopology();
   renderCluster();
   const sig = state.accounts
@@ -3112,6 +3229,7 @@ wireFeed();
 updateKeyButton();
 renderTelemetry();
 renderBoard();
+renderKeys();
 renderTopology();
 renderCluster();
 refreshAll();

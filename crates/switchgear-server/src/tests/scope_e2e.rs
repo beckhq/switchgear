@@ -199,8 +199,28 @@ async fn work_scoped_key_never_touches_the_personal_account() {
     assert_eq!(
         listed["entries"],
         json!([
-            { "name": "laptop", "scope": {} },
-            { "name": "work-laptop", "scope": { "allowed_tags": ["work"] } },
+            {
+                "name": "laptop",
+                "scope": {},
+                "paused": false,
+                "background": false,
+                "max_requests_per_hour": null,
+                "max_tokens_per_hour": null,
+                "requests_1h": 0,
+                "tokens_1h": 0,
+                "tripped": null,
+            },
+            {
+                "name": "work-laptop",
+                "scope": { "allowed_tags": ["work"] },
+                "paused": false,
+                "background": false,
+                "max_requests_per_hour": null,
+                "max_tokens_per_hour": null,
+                "requests_1h": 0,
+                "tokens_1h": 0,
+                "tripped": null,
+            },
         ])
     );
 

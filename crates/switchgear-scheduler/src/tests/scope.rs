@@ -31,6 +31,7 @@ fn by_accounts() -> ClientKeyScope {
     ClientKeyScope {
         allowed_accounts: vec![id("acct-a"), id("acct-c")],
         allowed_tags: Vec::new(),
+        ..ClientKeyScope::default()
     }
 }
 
@@ -38,6 +39,7 @@ fn by_tag() -> ClientKeyScope {
     ClientKeyScope {
         allowed_accounts: Vec::new(),
         allowed_tags: vec!["work".to_string()],
+        ..ClientKeyScope::default()
     }
 }
 
@@ -290,6 +292,7 @@ fn exhausted_scope_fails_closed() {
     let nothing = scoped(ClientKeyScope {
         allowed_accounts: Vec::new(),
         allowed_tags: vec!["staging".to_string()],
+        ..ClientKeyScope::default()
     });
     let exp = sched.explain(&accounts, &nothing, t0());
     assert_eq!(exp.selected, None);

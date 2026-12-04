@@ -3,6 +3,7 @@
 mod client;
 mod daemon;
 mod doctor;
+mod mcp;
 mod ops;
 mod service;
 mod setup;
@@ -128,6 +129,39 @@ enum Commands {
         json: bool,
         /// Hub base URL (default: the local daemon); key from $SWITCHGEAR_MANAGEMENT_KEY
         #[arg(long)]
+        url: Option<String>,
+        #[command(flatten)]
+        cfg: ConfigArg,
+    },
+    /// Query the strict role-matrix capacity oracle for the best (provider, model) right now
+    Recommend {
+        /// Role declared in the oracle role matrix (e.g. author, reviewer, fast)
+        #[arg(long)]
+        role: String,
+        /// Exclude a provider from consideration (repeatable)
+        #[arg(long = "exclude-provider")]
+        exclude_providers: Vec<String>,
+        /// Exclude a model from consideration (repeatable)
+        #[arg(long = "exclude-model")]
+        exclude_models: Vec<String>,
+        /// Evaluate under this client key's scope and background flag
+        #[arg(long)]
+        client: Option<String>,
+        /// Enforce wake-time reserve floors as background traffic
+        #[arg(long)]
+        background: bool,
+        #[arg(long)]
+        json: bool,
+        /// Hub base URL (default: the local daemon); key from $SWITCHGEAR_MANAGEMENT_KEY
+        #[arg(long)]
+        url: Option<String>,
+        #[command(flatten)]
+        cfg: ConfigArg,
+    },
+    /// Run a read-only MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio
+    Mcp {
+        /// Hub base URL (default: $SWITCHGEAR_HUB_URL or the local daemon)
+        #[arg(long, env = "SWITCHGEAR_HUB_URL")]
         url: Option<String>,
         #[command(flatten)]
         cfg: ConfigArg,
@@ -280,11 +314,43 @@ enum KeysAction {
         /// Limit the key to accounts with any of these tags (repeatable or comma-separated)
         #[arg(long = "allow-tags")]
         allow_tags: Vec<String>,
+        /// Mark this key as background/overnight traffic (obeys wake-time reserve floors)
+        #[arg(long)]
+        background: bool,
+        /// Maximum requests per rolling hour before the circuit breaker trips
+        #[arg(long = "max-req-per-hour")]
+        max_req_per_hour: Option<u64>,
+        /// Maximum tokens per rolling hour before the circuit breaker trips
+        #[arg(long = "max-tokens-per-hour")]
+        max_tokens_per_hour: Option<u64>,
     },
     /// List client key names and scopes (never values)
     List {
         #[arg(long)]
         json: bool,
+    },
+    /// Pause a client key immediately (429 client_key_paused; replicates to standby)
+    Pause { name: String },
+    /// Unpause a paused client key
+    Unpause { name: String },
+    /// Update background flag and hourly circuit-breaker caps for an existing client key
+    Limits {
+        name: String,
+        /// Mark or unmark the key as background traffic (true/false)
+        #[arg(long)]
+        background: Option<bool>,
+        /// Set hourly request cap
+        #[arg(long = "max-req-per-hour", conflicts_with = "clear_max_req")]
+        max_req_per_hour: Option<u64>,
+        /// Clear hourly request cap
+        #[arg(long = "clear-max-req", conflicts_with = "max_req_per_hour")]
+        clear_max_req: bool,
+        /// Set hourly token cap
+        #[arg(long = "max-tokens-per-hour", conflicts_with = "clear_max_tokens")]
+        max_tokens_per_hour: Option<u64>,
+        /// Clear hourly token cap
+        #[arg(long = "clear-max-tokens", conflicts_with = "max_tokens_per_hour")]
+        clear_max_tokens: bool,
     },
     /// Revoke a client key
     Revoke { name: String },
@@ -519,6 +585,35 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             let path = config_path(cfg.config.as_deref())?;
             ops::sensors(&path, refresh, json, url.as_deref()).await?;
         }
+        Commands::Recommend {
+            role,
+            exclude_providers,
+            exclude_models,
+            client,
+            background,
+            json,
+            url,
+            cfg,
+        } => {
+            let path = config_path(cfg.config.as_deref())?;
+            ops::recommend(
+                &path,
+                ops::RecommendArgs {
+                    role,
+                    exclude_providers,
+                    exclude_models,
+                    client,
+                    background,
+                    json,
+                    url,
+                },
+            )
+            .await?;
+        }
+        Commands::Mcp { url, cfg } => {
+            let path = config_path(cfg.config.as_deref())?;
+            mcp::run_stdio(&path, url.as_deref()).await?;
+        }
         Commands::Doctor { json, cfg } => {
             let path = config_path(cfg.config.as_deref())?;
             if !doctor::doctor(&path, json).await? {
@@ -553,11 +648,40 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                     name,
                     allow_accounts,
                     allow_tags,
+                    background,
+                    max_req_per_hour,
+                    max_tokens_per_hour,
                 } => {
-                    let scope = ops::parse_scope(&allow_accounts, &allow_tags)?;
+                    let mut scope = ops::parse_scope(&allow_accounts, &allow_tags)?;
+                    scope.background = background;
+                    scope.max_requests_per_hour = max_req_per_hour;
+                    scope.max_tokens_per_hour = max_tokens_per_hour;
                     ops::keys_mint(&path, &name, scope).await?
                 }
                 KeysAction::List { json } => ops::keys_list(&path, json).await?,
+                KeysAction::Pause { name } => ops::keys_pause(&path, &name, true).await?,
+                KeysAction::Unpause { name } => ops::keys_pause(&path, &name, false).await?,
+                KeysAction::Limits {
+                    name,
+                    background,
+                    max_req_per_hour,
+                    clear_max_req,
+                    max_tokens_per_hour,
+                    clear_max_tokens,
+                } => {
+                    ops::keys_limits(
+                        &path,
+                        &name,
+                        ops::KeyLimitsArgs {
+                            background,
+                            max_req_per_hour,
+                            clear_max_req,
+                            max_tokens_per_hour,
+                            clear_max_tokens,
+                        },
+                    )
+                    .await?
+                }
                 KeysAction::Revoke { name } => ops::keys_revoke(&path, &name).await?,
                 KeysAction::Management => ops::keys_management(&path)?,
             }
@@ -830,10 +954,16 @@ mod tests {
                         name,
                         allow_accounts,
                         allow_tags,
+                        background,
+                        max_req_per_hour,
+                        max_tokens_per_hour,
                     },
                 ..
             } => {
                 assert_eq!(name, "work-laptop");
+                assert!(!background);
+                assert!(max_req_per_hour.is_none());
+                assert!(max_tokens_per_hour.is_none());
                 let scope = ops::parse_scope(&allow_accounts, &allow_tags).unwrap();
                 assert_eq!(scope.summary(), "accounts: acct-a, acct-b; tags: ci, work");
             }
@@ -1210,5 +1340,147 @@ mod tests {
         );
         // --label is required.
         assert!(Cli::try_parse_from(["switchgear", "accounts", "import-codex"]).is_err());
+    }
+
+    #[test]
+    fn parses_wave2_keys_breakers_recommend_and_mcp() {
+        let cli = Cli::try_parse_from([
+            "switchgear",
+            "keys",
+            "mint",
+            "nightly",
+            "--background",
+            "--max-req-per-hour",
+            "50",
+            "--max-tokens-per-hour",
+            "200000",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Keys {
+                action:
+                    KeysAction::Mint {
+                        name,
+                        background,
+                        max_req_per_hour,
+                        max_tokens_per_hour,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(name, "nightly");
+                assert!(background);
+                assert_eq!(max_req_per_hour, Some(50));
+                assert_eq!(max_tokens_per_hour, Some(200_000));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["switchgear", "keys", "pause", "nightly"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Keys {
+                action: KeysAction::Pause { name },
+                ..
+            } if name == "nightly"
+        ));
+
+        let cli = Cli::try_parse_from(["switchgear", "keys", "unpause", "nightly"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Keys {
+                action: KeysAction::Unpause { name },
+                ..
+            } if name == "nightly"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "switchgear",
+            "keys",
+            "limits",
+            "nightly",
+            "--background",
+            "true",
+            "--max-req-per-hour",
+            "25",
+            "--clear-max-tokens",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Keys {
+                action:
+                    KeysAction::Limits {
+                        name,
+                        background,
+                        max_req_per_hour,
+                        clear_max_req,
+                        max_tokens_per_hour,
+                        clear_max_tokens,
+                    },
+                ..
+            } => {
+                assert_eq!(name, "nightly");
+                assert_eq!(background, Some(true));
+                assert_eq!(max_req_per_hour, Some(25));
+                assert!(!clear_max_req);
+                assert!(max_tokens_per_hour.is_none());
+                assert!(clear_max_tokens);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "switchgear",
+                "keys",
+                "limits",
+                "nightly",
+                "--max-req-per-hour",
+                "10",
+                "--clear-max-req",
+            ])
+            .is_err()
+        );
+
+        let cli = Cli::try_parse_from([
+            "switchgear",
+            "recommend",
+            "--role",
+            "reviewer",
+            "--exclude-provider",
+            "anthropic",
+            "--exclude-model",
+            "gpt-6-luna",
+            "--client",
+            "nightly",
+            "--background",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Recommend {
+                role,
+                exclude_providers,
+                exclude_models,
+                client,
+                background,
+                json,
+                ..
+            } => {
+                assert_eq!(role, "reviewer");
+                assert_eq!(exclude_providers, vec!["anthropic"]);
+                assert_eq!(exclude_models, vec!["gpt-6-luna"]);
+                assert_eq!(client.as_deref(), Some("nightly"));
+                assert!(background);
+                assert!(json);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["switchgear", "mcp", "--url", "http://127.0.0.1:8317"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Mcp { url: Some(u), .. } if u == "http://127.0.0.1:8317"
+        ));
     }
 }

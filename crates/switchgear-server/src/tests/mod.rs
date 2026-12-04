@@ -10,6 +10,7 @@ mod scope_e2e;
 mod v015_e2e;
 mod v016_e2e;
 mod v02_e2e;
+mod wave2_e2e;
 
 use crate::HubState;
 use axum::Router;

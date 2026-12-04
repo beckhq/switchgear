@@ -13,7 +13,7 @@ use switchgear_core::{
 };
 use switchgear_providers::anthropic_oauth::PkceChallenge;
 use switchgear_providers::{AnthropicProvider, OpenAiConfig, ProviderRegistry};
-use switchgear_scheduler::{Scheduler, TelemetryTracker};
+use switchgear_scheduler::{ClientBreakerTracker, Scheduler, TelemetryTracker};
 use switchgear_store::{FileStore, VaultCrypto};
 
 /// Pending browser logins are dropped after this long.
@@ -32,6 +32,7 @@ pub struct HubState {
     pub store: Arc<FileStore>,
     pub scheduler: Arc<Mutex<Scheduler>>,
     pub telemetry: Arc<Mutex<TelemetryTracker>>,
+    pub breakers: Arc<Mutex<ClientBreakerTracker>>,
     pub sensors: Arc<Mutex<Vec<ExternalSensorReading>>>,
     pub flow_tx: tokio::sync::broadcast::Sender<LiveFlowEvent>,
     pub providers: Arc<ProviderRegistry>,
@@ -101,6 +102,7 @@ impl HubState {
             store,
             scheduler: Arc::new(Mutex::new(scheduler)),
             telemetry: Arc::new(Mutex::new(TelemetryTracker::new())),
+            breakers: Arc::new(Mutex::new(ClientBreakerTracker::new())),
             sensors: Arc::new(Mutex::new(Vec::new())),
             flow_tx,
             providers,
@@ -278,6 +280,10 @@ impl HubState {
 
     pub(crate) fn telemetry(&self) -> MutexGuard<'_, TelemetryTracker> {
         self.telemetry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn breakers(&self) -> MutexGuard<'_, ClientBreakerTracker> {
+        self.breakers.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn emit_flow(&self, event: LiveFlowEvent) {

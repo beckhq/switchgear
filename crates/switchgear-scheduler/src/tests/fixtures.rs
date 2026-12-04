@@ -42,6 +42,7 @@ pub fn request() -> RoutingRequest {
         session_key: None,
         exclude: Vec::new(),
         scope: None,
+        background: false,
     }
 }
 

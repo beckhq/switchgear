@@ -702,6 +702,43 @@ impl FileStore {
         Ok(out)
     }
 
+    /// Updates the scope (account/tag filters, background flag, pause state, and hourly
+    /// circuit-breaker caps) of an active client key without rotating its secret.
+    ///
+    /// Stamps the entry with the next cluster `seq` and persists atomically in `state.enc`
+    /// so the updated policy replicates to Standby hubs automatically.
+    pub fn update_client_key_scope(
+        &self,
+        name: &str,
+        scope: ClientKeyScope,
+    ) -> Result<ClientKeyScope, StoreError> {
+        if scope
+            .allowed_accounts
+            .iter()
+            .any(|id| id.as_str().trim().is_empty())
+            || scope.allowed_tags.iter().any(|t| t.trim().is_empty())
+        {
+            return Err(StoreError::InvalidInput(
+                "client key scope entries must not be empty".into(),
+            ));
+        }
+        let scope = scope.normalized();
+        self.mutate(|s| {
+            let Some(entry) = s
+                .client_keys
+                .get_mut(name)
+                .filter(|entry| entry.is_active())
+            else {
+                return Err(StoreError::NotFound(format!("client key {name:?}")));
+            };
+            let version = s.cluster.version.next_seq();
+            s.cluster.version = version;
+            entry.version = version;
+            entry.scope = scope.clone();
+            Ok((scope, Dirty::STATE))
+        })
+    }
+
     /// Revokes client key `name` by replacing it with a versioned tombstone, so the
     /// revocation replicates and no older copy of the key can be restored.
     ///

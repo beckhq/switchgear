@@ -315,7 +315,14 @@ impl Scheduler {
         let mut excluded: Vec<Candidate<'a>> = Vec::new();
         for account in accounts {
             let paused = self.override_for(&account.config.id, now) == Some(OverrideKind::Pause);
-            let reason = evaluate::exclusion(account, req, paused, threshold, now);
+            let reason = evaluate::exclusion_with_reserve(
+                account,
+                req,
+                paused,
+                threshold,
+                &self.config.reserve,
+                now,
+            );
             let metrics = evaluate::pacing_metrics(account, now);
             let candidate = Candidate {
                 account,
