@@ -470,6 +470,46 @@ fn extract_overall_remaining(json: &Value) -> Option<f64> {
 
 fn extract_structured_buckets(json: &Value, observed_at: DateTime<Utc>) -> Vec<SensorBucket> {
     let mut out = Vec::new();
+
+    // First check `agy 1.5+` grouped schema: `{ command: { data: { groups: [{ name, buckets }] } } }`
+    // (also tolerating `data.groups` or top-level `groups`).
+    let grouped_arrays = [
+        json.pointer("/command/data/groups")
+            .and_then(Value::as_array),
+        json.pointer("/data/groups").and_then(Value::as_array),
+        json.get("groups").and_then(Value::as_array),
+    ];
+    for groups in grouped_arrays.into_iter().flatten() {
+        for group in groups {
+            let group_name = group
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(group_buckets) = group.get("buckets").and_then(Value::as_array) else {
+                continue;
+            };
+            for item in group_buckets {
+                if let Some(mut bucket) = parse_structured_bucket(item, observed_at) {
+                    if let Some(g) = group_name {
+                        let win_label = item
+                            .get("window")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(format_window_label)
+                            .unwrap_or_else(|| bucket.name.clone());
+                        bucket.name = format!("{g} · {win_label}");
+                    }
+                    out.push(bucket);
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
     let candidate_arrays: Vec<&Vec<Value>> = [
         json.get("buckets").and_then(Value::as_array),
         json.get("quota").and_then(Value::as_array),
@@ -504,6 +544,14 @@ fn extract_structured_buckets(json: &Value, observed_at: DateTime<Utc>) -> Vec<S
         }
     }
     out
+}
+
+fn format_window_label(raw: &str) -> String {
+    match raw.to_ascii_lowercase().as_str() {
+        "weekly" | "7d" | "seven_day" => "Weekly".to_string(),
+        "5h" | "five_hour" | "session" => "5h".to_string(),
+        other => other.to_string(),
+    }
 }
 
 fn parse_structured_bucket(item: &Value, observed_at: DateTime<Utc>) -> Option<SensorBucket> {
@@ -550,11 +598,18 @@ fn parse_structured_bucket(item: &Value, observed_at: DateTime<Utc>) -> Option<S
         }
     };
 
-    let raw_reset_at = ["reset_at", "resets_at", "resetAt", "resetsAt"]
-        .into_iter()
-        .find_map(|k| obj.get(k).and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let raw_reset_at = [
+        "reset_at",
+        "resets_at",
+        "resetAt",
+        "resetsAt",
+        "reset_time",
+        "resetTime",
+    ]
+    .into_iter()
+    .find_map(|k| obj.get(k).and_then(Value::as_str))
+    .map(str::trim)
+    .filter(|s| !s.is_empty());
 
     let raw_reset_hint = [
         "reset_hint",
@@ -568,10 +623,17 @@ fn parse_structured_bucket(item: &Value, observed_at: DateTime<Utc>) -> Option<S
     .map(str::trim)
     .filter(|s| !s.is_empty());
 
-    let mut reset_at = raw_reset_at
+    // Treat epoch sentinel values like `1970-01-01T00:00:00Z` as absent (no active reset window).
+    let parsed_reset_at = raw_reset_at
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| dt.with_timezone(&Utc));
-    let reset_hint = raw_reset_hint.or(raw_reset_at).map(str::to_string);
+    let is_epoch_sentinel = parsed_reset_at.is_some_and(|dt| dt.timestamp() <= 0);
+    let mut reset_at = parsed_reset_at.filter(|dt| dt.timestamp() > 0);
+    let reset_hint = if is_epoch_sentinel {
+        raw_reset_hint.map(str::to_string)
+    } else {
+        raw_reset_hint.or(raw_reset_at).map(str::to_string)
+    };
 
     if reset_at.is_none()
         && let Some(hint) = reset_hint.as_deref()
@@ -978,5 +1040,63 @@ mod tests {
         assert!(reading.error.unwrap().contains("timed out"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_agy_15_grouped_command_data_and_drops_epoch_sentinels() {
+        let raw = r#"{
+            "status": "SUCCESS",
+            "response": "Gemini Models\tWeekly Limit Remaining\t94%\t2026-12-08T06:30:49Z\n",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.941365,
+                                    "reset_time": "2026-12-08T06:30:49Z"
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.977223,
+                                    "reset_time": "2026-12-04T10:01:05Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 1,
+                                    "reset_time": "1970-01-01T00:00:00Z"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let reading = parse_antigravity_usage_output(raw, &enabled_cfg(), Utc::now());
+        assert_eq!(reading.status, SensorStatus::Ok);
+        assert_eq!(reading.buckets.len(), 3);
+        assert_eq!(reading.buckets[0].name, "Gemini Models · Weekly");
+        assert!((reading.buckets[0].remaining_pct - 94.1365).abs() < 1e-4);
+        assert!(reading.buckets[0].reset_at.is_some());
+        assert_eq!(reading.buckets[1].name, "Gemini Models · 5h");
+        assert!((reading.buckets[1].remaining_pct - 97.7223).abs() < 1e-4);
+        assert_eq!(reading.buckets[2].name, "Claude and GPT models · Weekly");
+        assert!((reading.buckets[2].remaining_pct - 100.0).abs() < 1e-6);
+        assert!(reading.buckets[2].reset_at.is_none());
+        assert!(reading.buckets[2].reset_hint.is_none());
     }
 }
