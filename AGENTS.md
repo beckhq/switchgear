@@ -7,7 +7,7 @@
 1. **Git Identity & Clean OSS History**
    - Commit strictly as the repo owner's configured git author (`Roger Neel <940367+rogerneel@users.noreply.github.com>`).
    - **Never** add `Co-Authored-By`, `Generated-by`, or any AI attribution trailer to commit messages, comments, or docs.
-   - **Never** commit personal hostnames, Tailscale tailnet domains, real account emails, tokens, keys, or scratch notes. Private notes belong exclusively in `.internal/` (gitignored).
+   - **Never** commit personal hostnames, Tailscale tailnet domains, real account emails, tokens, keys, or internal planning/scratch notes. Keep private operational notes outside this repository.
    - Keep `main` always green (`cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` must pass).
 
 2. **Secret Hygiene**
