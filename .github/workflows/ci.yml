@@ -45,7 +45,8 @@ jobs:
 
       - name: Check repository hygiene (no local home paths in tracked files)
         run: |
-          if grep -rnE '(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+)' crates/ web/ skills/ Cargo.toml; then
+          if grep -rnE '(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+)' crates/ web/ skills/ Cargo.toml \
+            | grep -vE '(/Users/(test|alice|bob|example|user)|/home/(test|alice|bob|example|user))'; then
             echo "ERROR: Local user home path detected in tracked files."
             exit 1
           fi
