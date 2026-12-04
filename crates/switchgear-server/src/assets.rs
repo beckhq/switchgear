@@ -61,8 +61,16 @@ fn asset(rel: &str) -> Option<Response> {
     if let Ok(v) = HeaderValue::from_str(mime.essence_str()) {
         headers.insert(header::CONTENT_TYPE, v);
     }
-    // The console is tiny and changes with the binary: always revalidate.
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    // Static bundled fonts are immutable; HTML/JS/CSS are tiny and always revalidate.
+    let cache_control = if rel.ends_with(".woff2") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control),
+    );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),

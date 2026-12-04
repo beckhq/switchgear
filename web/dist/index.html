@@ -5,158 +5,403 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="dark" />
     <title>switchgear console</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='3' width='26' height='26' rx='5' fill='%2314191f' stroke='%23d4834a' stroke-width='2'/%3E%3Cpath d='M10 22 L16 10 L22 22' fill='none' stroke='%23d4834a' stroke-width='2.5' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='10' r='2.5' fill='%235fd38d'/%3E%3C/svg%3E" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='1' y='1' width='30' height='30' rx='7.5' fill='%23151921' stroke='%232c333e'/%3E%3Cline x1='8' y1='24' x2='20.7' y2='11.3' stroke='%23d9844b' stroke-width='2.4' stroke-linecap='round'/%3E%3Ccircle cx='8' cy='24' r='2.6' fill='%23d9844b'/%3E%3Ccircle cx='20.73' cy='11.27' r='2.1' fill='none' stroke='%23d9844b' stroke-width='1.2'/%3E%3C/svg%3E"
+    />
     <link rel="stylesheet" href="styles.css" />
     <script type="module" src="app.js"></script>
   </head>
   <body>
-    <header class="masthead">
-      <div class="brand">
-        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
-          <rect x="3" y="3" width="26" height="26" rx="5" />
-          <path d="M10 22 L16 10 L22 22" />
-          <circle cx="16" cy="10" r="2.5" />
-        </svg>
-        <span class="brand-name">switchgear</span>
-        <span class="role-badge" id="role-badge" data-role="unknown">—</span>
-        <span class="passthrough-badge" id="passthrough-badge" hidden title="Transparent Pass-Through Mode active on loopback">PASSTHROUGH</span>
-      </div>
-      <div class="masthead-meta">
-        <span class="node-id" id="node-id"></span>
-        <span class="conn" id="conn" data-state="connecting">
-          <span class="lamp" aria-hidden="true"></span>
-          <span class="conn-text">connecting</span>
-        </span>
-        <button class="btn btn-ghost" id="key-button" type="button" aria-haspopup="dialog">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3" /><path d="M8 8h7M12 8v3M14.5 8v2" /></svg>
-          <span id="key-button-text">Key</span>
-        </button>
-      </div>
-    </header>
-
-    <div class="banner" id="banner" hidden></div>
-
-    <main class="console">
-      <section class="panel telemetry-panel" aria-labelledby="telemetry-title">
-        <header class="panel-head">
-          <h2 id="telemetry-title"><span class="plate">00</span>Pool telemetry &amp; fuel gauge</h2>
-          <span class="panel-note" id="telemetry-note"></span>
-        </header>
-        <div id="waste-banner" class="waste-banner" role="alert" hidden></div>
-        <div id="telemetry-strip" class="telemetry-grid">
-          <p class="empty">Waiting for pool telemetry…</p>
+    <div class="wrap">
+      <!-- ===== masthead ===== -->
+      <header class="masthead">
+        <div class="brand">
+          <svg class="mark" id="mark" viewBox="0 0 32 32" aria-hidden="true">
+            <rect x="1" y="1" width="30" height="30" rx="7.5" fill="#151921" stroke="#2c333e" />
+            <rect x="1.5" y="1.5" width="29" height="29" rx="7" fill="none" stroke="rgba(255,255,255,.04)" />
+            <line x1="3.5" y1="24" x2="8" y2="24" stroke="#6b7380" stroke-width="1.6" stroke-linecap="round" />
+            <line x1="19" y1="11.27" x2="28" y2="11.27" stroke="#4a525e" stroke-width="1.2" stroke-linecap="round" />
+            <line x1="24.5" y1="20.3" x2="28.5" y2="20.3" stroke="#4a525e" stroke-width="1.2" stroke-linecap="round" />
+            <circle class="c1" cx="20.73" cy="11.27" r="2.1" fill="#090b0e" stroke="#d9844b" stroke-width="1.2" />
+            <circle class="c2" cx="25.6" cy="20.3" r="2.1" fill="#090b0e" stroke="#4a525e" stroke-width="1.2" />
+            <g class="blade">
+              <line
+                x1="8"
+                y1="24"
+                x2="26"
+                y2="24"
+                stroke="#d9844b"
+                stroke-width="2.4"
+                stroke-linecap="round"
+                transform="rotate(-45 8 24)"
+              />
+            </g>
+            <circle cx="8" cy="24" r="2.6" fill="#d9844b" />
+            <circle cx="8" cy="24" r="1" fill="#090b0e" />
+          </svg>
+          <span class="wordmark">switchgear</span>
+          <span class="badge standby" id="role-badge" data-role="unknown">—</span>
+          <span
+            class="badge pt-badge"
+            id="passthrough-badge"
+            hidden
+            data-tip="Transparent pass-through mode is active on loopback (switchgear hub --passthrough)."
+          >
+            <span class="led"></span>PASSTHROUGH
+          </span>
         </div>
-        <div id="sensors-strip" class="sensors-strip" hidden></div>
-      </section>
-
-      <section class="panel board" aria-labelledby="board-title">
-        <header class="panel-head">
-          <h2 id="board-title"><span class="plate">01</span>Quota &amp; pacing</h2>
-          <div class="board-head-actions">
-            <span class="panel-note" id="board-note"></span>
-            <button class="btn btn-small" id="login-claude-btn" type="button" aria-haspopup="dialog" hidden>+ Login Claude</button>
-            <button class="btn btn-small btn-copper" id="add-api-key-btn" type="button" aria-haspopup="dialog">+ Add API Key</button>
-          </div>
-        </header>
-        <div id="provider-strip" class="provider-strip" aria-label="Configured and available providers"></div>
-        <div id="board" class="board-body">
-          <p class="empty">Waiting for accounts…</p>
-        </div>
-      </section>
-
-      <div class="side">
-        <section class="panel" aria-labelledby="route-title">
-          <header class="panel-head">
-            <h2 id="route-title"><span class="plate">02</span>Routing policy</h2>
-          </header>
-          <div class="segmented" id="policy" role="radiogroup" aria-label="Routing policy">
-            <button type="button" role="radio" data-policy="drain-expiring" aria-checked="false">Drain expiring</button>
-            <button type="button" role="radio" data-policy="paced-balance" aria-checked="false">Paced balance</button>
-            <button type="button" role="radio" data-policy="fill-first" aria-checked="false">Fill first</button>
-          </div>
-          <form class="explain-form" id="explain-form" autocomplete="off">
-            <label for="explain-model">Route explain</label>
-            <div class="explain-row">
-              <input id="explain-model" name="model" list="model-options" value="claude-opus-5-5" spellcheck="false" />
-              <datalist id="model-options">
-                <option value="claude-opus-5-5"></option>
-                <option value="claude-sonnet-5-5"></option>
-                <option value="claude-haiku-5-5"></option>
-              </datalist>
-              <button class="btn btn-copper" type="submit">Explain</button>
-            </div>
-          </form>
-          <div id="explain" class="explain"></div>
-        </section>
-
-        <section class="panel" aria-labelledby="keys-title">
-          <header class="panel-head">
-            <h2 id="keys-title"><span class="plate">02b</span>Client keys &amp; breakers</h2>
-            <span class="panel-note" id="keys-note"></span>
-          </header>
-          <div id="keys-list" class="keys-list">
-            <p class="empty">No client keys minted.</p>
-          </div>
-        </section>
-      </div>
-
-      <section class="panel topology-panel" aria-labelledby="cluster-title">
-        <header class="panel-head topology-head">
-          <div class="topology-title-group">
-            <h2 id="cluster-title"><span class="plate">03</span>Live topology &amp; cluster flow</h2>
-            <span class="stream-badge" id="stream-badge" data-state="idle" title="Live SSE request &amp; topology stream">
-              <span class="lamp" aria-hidden="true"></span>
-              <span class="stream-badge-text">stream idle</span>
-            </span>
-          </div>
-          <div class="topology-actions">
-            <button class="btn btn-small" id="failover-drill" type="button">Failover drill</button>
-            <button class="btn btn-small" id="failback" type="button">Planned failback</button>
-          </div>
-        </header>
-        <div id="topology-wrap" class="topology-wrap"></div>
-        <div id="flow-ticker" class="flow-ticker" aria-live="polite" hidden></div>
-        <div id="cluster" class="cluster cluster-grid">
-          <p class="empty">No cluster data yet.</p>
-        </div>
-      </section>
-
-      <section class="panel feed-panel" aria-labelledby="feed-title">
-        <header class="panel-head">
-          <h2 id="feed-title"><span class="plate">04</span>Routing decisions</h2>
-          <button class="btn btn-small" id="feed-toggle" type="button" aria-pressed="false">
-            <span class="lamp" aria-hidden="true"></span><span class="feed-toggle-text">Live · 5s</span>
+        <div class="meta">
+          <span id="node-meta"><b id="node-id">—</b><span class="meta-ver" id="node-ver"></span></span>
+          <span class="conn" id="conn" data-state="connecting">
+            <span class="led" aria-hidden="true"></span>
+            <span id="conn-text">connecting</span>
+          </span>
+          <span><b id="clock">--:--:--</b></span>
+          <button class="btn ghost sm" id="key-button" type="button" aria-haspopup="dialog">
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="5" cy="8" r="3" />
+              <path d="M8 8h7M12 8v3M14.5 8v2" />
+            </svg>
+            <span id="key-button-text">Key</span>
           </button>
-        </header>
-        <ol id="feed" class="feed" aria-live="polite">
-          <li class="empty">No routing decisions yet.</li>
-        </ol>
-      </section>
-    </main>
+        </div>
+      </header>
 
-    <dialog id="key-dialog" class="key-dialog">
+      <div class="sys-banner" id="banner" hidden></div>
+
+      <div class="ro-banner" id="ro-banner" hidden>
+        <span class="ic" aria-hidden="true">◐</span>
+        <div class="tx">
+          <b>Standby · read-only.</b> Viewing <span class="mono" id="ro-self">standby</span>, mirrored from
+          <span class="mono" id="ro-primary">primary</span>. Controls that change routing, accounts, or keys are locked
+          here; apply changes on the active primary.
+        </div>
+        <div class="acts">
+          <a class="btn sm" id="ro-open" href="#" target="_blank" rel="noopener noreferrer" hidden>Open Primary ↗</a>
+          <button class="btn sm copper" id="ro-promote" type="button">Make Primary</button>
+        </div>
+      </div>
+
+      <div class="mirror-banner" id="mirror-banner" role="alert" hidden></div>
+
+      <main class="console stack">
+        <!-- ===== 01 pool fuel & telemetry ===== -->
+        <section class="panel" aria-labelledby="h01">
+          <div class="ph">
+            <span class="idx">01</span>
+            <h2 class="ttl" id="h01">Pool fuel &amp; telemetry</h2>
+            <div class="aside" id="hero-aside"></div>
+          </div>
+          <div id="waste-banner"></div>
+          <div class="hero">
+            <div class="gauge-block">
+              <svg class="gauge" id="gauge" viewBox="0 0 280 232" role="img" aria-label="Pool fuel gauge"></svg>
+              <div class="g-read">
+                <div>
+                  <div class="k">Runway</div>
+                  <div class="v" id="g-runway">—</div>
+                  <div class="s" id="g-runway-s">waiting for telemetry</div>
+                </div>
+                <div>
+                  <div class="k">Next refill</div>
+                  <div class="v" id="g-refill">—</div>
+                  <div class="s" id="g-refill-s">—</div>
+                </div>
+              </div>
+            </div>
+            <div class="stats">
+              <div class="stat">
+                <div class="k"><span class="led" id="led-hit"></span>Prompt-cache hit</div>
+                <div class="v dim" id="st-hit">—</div>
+                <div class="s" id="st-hit-s">waiting for traffic</div>
+                <div class="viz">
+                  <svg class="spark" id="spark" viewBox="0 0 200 34" preserveAspectRatio="none"></svg>
+                  <div class="vizcap"><span id="spark-lo">recent</span><span>now</span></div>
+                </div>
+              </div>
+              <div class="stat">
+                <div class="k"><span class="led" id="led-save"></span>Cache savings</div>
+                <div class="v dim" id="st-save">—</div>
+                <div class="s" id="st-save-s">vs. uncached API price</div>
+                <div class="viz">
+                  <div class="hist" id="savehist"></div>
+                  <div class="vizcap"><span>−24h</span><span>hourly savings</span></div>
+                </div>
+              </div>
+              <div class="stat">
+                <div class="k"><span class="led" id="led-ttft"></span>Median TTFT</div>
+                <div class="v dim" id="st-ttft">—</div>
+                <div class="s" id="st-ttft-s">p95 — · no samples yet</div>
+                <div class="viz">
+                  <div class="hist" id="ttfthist"></div>
+                  <div class="vizcap"><span>0.2s</span><span>distribution</span><span>3.0s+</span></div>
+                </div>
+              </div>
+              <div class="stat">
+                <div class="k"><span class="led" id="led-bust"></span>Cache busts</div>
+                <div class="v dim" id="st-bust">—</div>
+                <div class="s" id="st-bust-s">prefix stability · <span class="mono">24h</span></div>
+                <div class="viz">
+                  <div class="bustmap off" id="bustmap"></div>
+                  <div class="vizcap"><span>−24h</span><span>busts / hour</span></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===== 02 live signal flow ===== -->
+        <section class="panel" aria-labelledby="h02">
+          <div class="ph">
+            <span class="idx">02</span>
+            <h2 class="ttl" id="h02">Live signal flow</h2>
+            <div class="legend">
+              <span><i style="background:var(--emerald);box-shadow:0 0 6px var(--emerald)"></i>cache-hit</span>
+              <span><i style="background:var(--copper);box-shadow:0 0 6px var(--copper)"></i>fresh / write</span>
+              <span><i style="background:var(--amber);box-shadow:0 0 6px var(--amber)"></i>cache bust</span>
+              <span><i style="background:repeating-linear-gradient(90deg,var(--red) 0 2px,transparent 2px 5px)"></i>breaker open</span>
+            </div>
+            <div class="aside">
+              <button class="key" id="failover-drill" type="button">
+                <span class="led amber" id="drill-led"></span>Failover Drill
+              </button>
+              <button class="key" id="failback" type="button">
+                <span class="led" id="fb-led"></span>Planned Failback
+              </button>
+            </div>
+          </div>
+          <div class="flow-wrap">
+            <svg
+              id="flow"
+              viewBox="0 0 1200 404"
+              role="img"
+              aria-label="Live request flow from client keys through the hub cluster to pooled accounts"
+            ></svg>
+          </div>
+          <div class="flow-foot">
+            <span>routed <b id="ff-total">0</b></span>
+            <span>req/min <b id="ff-rpm">0</b></span>
+            <span>in flight <b id="ff-flight">0</b></span>
+            <span>mirror <b id="ff-mirror">—</b></span>
+            <span class="r" id="ff-note">click a client node to inspect scope · SSE stream</span>
+          </div>
+        </section>
+
+        <div class="main">
+          <div class="stack">
+            <!-- ===== 03 providers, accounts & cli sensors ===== -->
+            <section class="panel" aria-labelledby="h03">
+              <div class="ph">
+                <span class="idx">03</span>
+                <h2 class="ttl" id="h03">Providers, accounts &amp; CLI sensors</h2>
+                <div class="aside">
+                  <span class="panel-note" id="board-note"></span>
+                  <button class="btn sm" id="login-claude-btn" type="button" aria-haspopup="dialog" hidden>
+                    + Login Claude
+                  </button>
+                  <button class="btn sm copper" id="add-api-key-btn" type="button" aria-haspopup="dialog">
+                    + Add API Key
+                  </button>
+                </div>
+              </div>
+              <div class="pstrip" id="provider-strip" aria-label="Configured and available providers"></div>
+              <div id="board">
+                <p class="empty">Waiting for accounts…</p>
+              </div>
+              <div id="sensors-strip"></div>
+              <div class="footnote" id="acct-foot" hidden>
+                <span><i style="width:16px;height:5px;border-radius:2px;background:var(--emerald)"></i>fill = % left in window</span>
+                <span><i style="width:2px;height:11px;background:#fff;box-shadow:0 0 5px #fff"></i>tick = linear pace</span>
+                <span>fill right of tick = surplus</span>
+              </div>
+            </section>
+
+            <!-- ===== 04 routing policy, explain & capacity oracle ===== -->
+            <section class="panel" aria-labelledby="h04">
+              <div class="ph">
+                <span class="idx">04</span>
+                <h2 class="ttl" id="h04">Routing policy, explain &amp; capacity oracle</h2>
+                <div class="aside">
+                  <span>policy · <b id="pol-q">—</b></span>
+                </div>
+              </div>
+              <div class="rt-top">
+                <div>
+                  <span class="fl">Routing policy</span>
+                  <div class="seg" id="policy" role="radiogroup" aria-label="Routing policy">
+                    <button type="button" role="radio" data-policy="drain-expiring" aria-checked="false">
+                      Drain expiring
+                    </button>
+                    <button type="button" role="radio" data-policy="paced-balance" aria-checked="false">
+                      Paced balance
+                    </button>
+                    <button type="button" role="radio" data-policy="fill-first" aria-checked="false">
+                      Fill first
+                    </button>
+                  </div>
+                  <div class="policy-note" id="policy-note"></div>
+                </div>
+                <div>
+                  <span class="fl">Route explain · GET /route/explain</span>
+                  <form class="explain-form" id="explain-form" autocomplete="off">
+                    <input
+                      class="inp model"
+                      id="explain-model"
+                      name="model"
+                      list="model-options"
+                      value="claude-opus-5-5"
+                      spellcheck="false"
+                      aria-label="Model"
+                    />
+                    <datalist id="model-options">
+                      <option value="claude-opus-5-5"></option>
+                      <option value="claude-sonnet-5-5"></option>
+                      <option value="claude-haiku-5-5"></option>
+                      <option value="gpt-5-codex"></option>
+                      <option value="gpt-6.2-sol"></option>
+                      <option value="gemini-2.5-pro"></option>
+                    </datalist>
+                    <select class="inp" id="explain-key" aria-label="Client key (optional)">
+                      <option value="">any client key</option>
+                    </select>
+                    <button class="btn copper" type="submit">Explain</button>
+                  </form>
+                </div>
+              </div>
+              <div class="explain" id="explain"></div>
+              <div class="oracle">
+                <div class="or-left">
+                  <span class="fl">Capacity oracle · role matrix</span>
+                  <div class="seg mono" role="tablist" aria-label="Oracle role" id="oracle-roles">
+                    <button type="button" role="tab" aria-selected="true" data-role="author">author</button>
+                    <button type="button" role="tab" aria-selected="false" data-role="reviewer">reviewer</button>
+                    <button type="button" role="tab" aria-selected="false" data-role="fast">fast</button>
+                  </div>
+                  <div class="rec" id="or-rec">
+                    <div class="whyp" style="color:var(--muted)">Querying capacity oracle…</div>
+                  </div>
+                </div>
+                <div class="or-right">
+                  <div class="matrix-h"><span>ranked (provider, model)</span><span>score</span></div>
+                  <div id="or-cands"></div>
+                  <div class="factors" id="or-factors"></div>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <div class="stack">
+            <!-- ===== 05 ha cluster ===== -->
+            <section class="panel" aria-labelledby="h05">
+              <div class="ph">
+                <span class="idx">05</span>
+                <h2 class="ttl" id="h05">HA cluster</h2>
+                <div class="aside" id="ha-aside"></div>
+              </div>
+              <div id="cluster">
+                <p class="empty">No cluster data yet.</p>
+              </div>
+              <ul class="log" id="cluster-log"></ul>
+            </section>
+
+            <!-- ===== 06 client keys · breakers ===== -->
+            <section class="panel" aria-labelledby="h06">
+              <div class="ph">
+                <span class="idx">06</span>
+                <h2 class="ttl" id="h06">Client keys · breakers</h2>
+                <div
+                  class="wake off"
+                  id="wake"
+                  data-tip="Wake-time reserve: background keys yield overnight so interactive sessions start the morning with headroom."
+                >
+                  <svg id="wake-dial" viewBox="0 0 40 40" aria-hidden="true"></svg>
+                  <div class="wt">
+                    <div><b id="wake-a">08:00</b> · <span class="em" id="wake-b">reserve off</span></div>
+                    <div id="wake-c">[routing.reserve]</div>
+                  </div>
+                </div>
+              </div>
+              <div class="keybar" id="keybar" hidden></div>
+              <div class="klist" id="keys-list">
+                <p class="empty">No client keys minted.</p>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <!-- ===== 07 live routing decisions ===== -->
+        <section class="panel feed" id="feed-panel" aria-labelledby="h07">
+          <div class="ph">
+            <span class="idx">07</span>
+            <h2 class="ttl" id="h07">Live routing decisions</h2>
+            <span class="feed-h-rate" id="feed-note">click a row to explain</span>
+            <div class="aside">
+              <span class="hold-note">
+                <span class="led amber blink"></span>held · <b id="hold-n">0</b> queued
+                <button class="btn sm" id="feed-resume" type="button">Resume</button>
+              </span>
+              <button class="key" id="feed-toggle" type="button" aria-pressed="true">
+                <span class="led emerald" id="feed-led"></span>
+                <span id="feed-toggle-text">Live · 5s</span>
+              </button>
+            </div>
+          </div>
+          <div class="fhead">
+            <span>time</span>
+            <span>route</span>
+            <span class="c-md">model</span>
+            <span style="text-align:right">mode</span>
+            <span style="text-align:right">ttft</span>
+            <span class="c-hub" style="text-align:right">policy</span>
+            <span></span>
+          </div>
+          <div class="flist" id="feed" aria-live="polite">
+            <div class="frow sys empty-row" style="padding:16px">No routing decisions yet.</div>
+          </div>
+        </section>
+      </main>
+
+      <footer>
+        <span id="footer-left">switchgear · traffic router &amp; quota pacer</span>
+        <span id="footer-right">self-hosted single binary · zero CDN</span>
+      </footer>
+    </div>
+
+    <!-- ===== dialogs ===== -->
+    <dialog id="key-dialog" aria-labelledby="dk-h">
       <form method="dialog" id="key-form">
-        <h2>Management key</h2>
+        <h2 id="dk-h">Management key</h2>
         <p>Kept in this tab only (<code>sessionStorage</code>) and sent as <code>Authorization: Bearer …</code>.</p>
-        <p class="key-reason" id="key-reason" hidden></p>
-        <input type="password" id="key-input" autocomplete="off" spellcheck="false" placeholder="paste management key" />
-        <div class="dialog-actions">
-          <button class="btn btn-ghost" type="button" id="key-clear">Forget key</button>
-          <button class="btn btn-ghost" type="button" id="key-cancel">Cancel</button>
-          <button class="btn btn-copper" type="submit" value="save">Connect</button>
+        <p class="derr" id="key-reason" hidden></p>
+        <input
+          class="inp"
+          type="password"
+          id="key-input"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="paste management key"
+        />
+        <div class="dacts">
+          <button class="btn ghost l" type="button" id="key-clear">Forget key</button>
+          <button class="btn ghost" type="button" id="key-cancel">Cancel</button>
+          <button class="btn copper" type="submit" value="save">Connect</button>
         </div>
       </form>
     </dialog>
 
-    <dialog id="api-key-dialog" class="key-dialog api-key-dialog">
-      <form method="dialog" id="api-key-form" autocomplete="off">
-        <h2>Add API key account</h2>
-        <p>Sent directly to this hub's encrypted vault (<code>POST /api/v1/accounts/api-key</code>). Never stored in browser storage.</p>
-        <p class="key-reason" id="api-key-error" hidden></p>
-        <div class="dialog-row">
-          <label class="dialog-field" for="api-key-provider">
+    <dialog id="api-key-dialog" aria-labelledby="da-h">
+      <form method="dialog" id="api-key-form" autocomplete="off" novalidate>
+        <h2 id="da-h">Add API key account</h2>
+        <p>
+          Sent directly to this hub's encrypted vault (<code>POST /api/v1/accounts/api-key</code>). Never stored in
+          browser storage.
+        </p>
+        <p class="derr" id="api-key-error" hidden></p>
+        <div class="drow">
+          <label class="df" for="api-key-provider">
             <span>Provider</span>
-            <select id="api-key-provider" name="provider">
+            <select class="inp" id="api-key-provider" name="provider">
               <option value="anthropic" selected>Anthropic (x-api-key)</option>
               <option value="openai">OpenAI / Codex</option>
               <option value="gemini">Google Gemini (x-goog-api-key)</option>
@@ -167,100 +412,198 @@
               <option value="openai-compat">Custom OpenAI-Compatible</option>
             </select>
           </label>
-          <label class="dialog-field dialog-field-narrow" for="api-key-capacity">
+          <label class="df" for="api-key-capacity">
             <span>Capacity</span>
-            <input type="number" id="api-key-capacity" name="capacity_weight" min="0.1" step="0.1" value="1" required />
+            <input
+              class="inp"
+              type="number"
+              id="api-key-capacity"
+              name="capacity_weight"
+              min="0.1"
+              step="0.1"
+              value="1"
+              required
+            />
           </label>
         </div>
-        <label class="dialog-field" for="api-key-label">
+        <label class="df" for="api-key-label">
           <span>Account label</span>
-          <input type="text" id="api-key-label" name="label" required autocomplete="off" spellcheck="false" placeholder="e.g. anthropic-work" />
+          <input
+            class="inp"
+            type="text"
+            id="api-key-label"
+            name="label"
+            required
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="e.g. anthropic-work"
+          />
         </label>
-        <label class="dialog-field" for="api-key-secret">
+        <label class="df" for="api-key-secret">
           <span>API key</span>
-          <input type="password" id="api-key-secret" name="api_key" required autocomplete="off" spellcheck="false" placeholder="sk-ant-…" />
+          <input
+            class="inp"
+            type="password"
+            id="api-key-secret"
+            name="api_key"
+            required
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="sk-ant-…"
+          />
         </label>
-        <label class="dialog-field" for="api-key-base-url">
+        <label class="df" for="api-key-base-url">
           <span>Base URL (optional)</span>
-          <input type="text" id="api-key-base-url" name="base_url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://api.anthropic.com" />
+          <input
+            class="inp"
+            type="text"
+            id="api-key-base-url"
+            name="base_url"
+            inputmode="url"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="https://api.anthropic.com"
+          />
         </label>
-        <label class="dialog-field" for="api-key-tags">
+        <label class="df" for="api-key-tags">
           <span>Tags (optional, comma-separated)</span>
-          <input type="text" id="api-key-tags" name="tags" autocomplete="off" spellcheck="false" placeholder="work, prod" />
+          <input
+            class="inp"
+            type="text"
+            id="api-key-tags"
+            name="tags"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="work, prod"
+          />
         </label>
-        <label class="dialog-check" for="api-key-overage-guard">
+        <label class="dcheck" for="api-key-overage-guard">
           <input type="checkbox" id="api-key-overage-guard" name="overage_guard" checked />
           <span>Overage guard enabled (stop routing before paid overage)</span>
         </label>
-        <div class="dialog-actions">
-          <button class="btn btn-ghost" type="button" id="api-key-cancel">Cancel</button>
-          <button class="btn btn-copper" type="submit" id="api-key-submit">Add API Key</button>
+        <div class="dacts">
+          <button class="btn ghost" type="button" id="api-key-cancel">Cancel</button>
+          <button class="btn copper" type="submit" id="api-key-submit">Add API Key</button>
         </div>
       </form>
     </dialog>
 
-    <dialog id="login-claude-dialog" aria-label="Sign in Claude account">
-      <form id="login-claude-form" autocomplete="off">
-        <h2>Sign in Claude account</h2>
-        <p>Start a PKCE login on this hub, sign in using a private/separate browser profile for the target account, then paste the <code>code#state</code> string back here.</p>
-        <p class="key-reason" id="login-claude-error" hidden></p>
-        <div class="dialog-row">
-          <label class="dialog-field" for="login-claude-label">
+    <dialog id="login-claude-dialog" aria-labelledby="dl-h">
+      <form id="login-claude-form" autocomplete="off" novalidate>
+        <h2 id="dl-h">Sign in Claude account</h2>
+        <p>
+          Start a PKCE login on this hub, sign in using a private or dedicated browser profile for the target account,
+          then paste the <code>code#state</code> string back here.
+        </p>
+        <p class="derr" id="login-claude-error" hidden></p>
+        <div class="drow">
+          <label class="df" for="login-claude-label">
             <span>Account label</span>
-            <input type="text" id="login-claude-label" name="label" required autocomplete="off" spellcheck="false" placeholder="e.g. work, personal" />
+            <input
+              class="inp"
+              type="text"
+              id="login-claude-label"
+              name="label"
+              required
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="e.g. work, personal"
+            />
           </label>
-          <label class="dialog-field dialog-field-narrow" for="login-claude-capacity">
+          <label class="df" for="login-claude-capacity">
             <span>Capacity</span>
-            <input type="number" id="login-claude-capacity" name="capacity" min="0.1" step="0.1" value="6.5" required />
+            <input
+              class="inp"
+              type="number"
+              id="login-claude-capacity"
+              name="capacity"
+              min="0.1"
+              step="0.1"
+              value="6.5"
+              required
+            />
           </label>
         </div>
-        <label class="dialog-field" for="login-claude-tags">
+        <label class="df" for="login-claude-tags">
           <span>Tags (optional, comma-separated)</span>
-          <input type="text" id="login-claude-tags" name="tags" autocomplete="off" spellcheck="false" placeholder="work, personal" />
+          <input
+            class="inp"
+            type="text"
+            id="login-claude-tags"
+            name="tags"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="work, personal"
+          />
         </label>
-        <div class="dialog-field" id="login-claude-step-start">
-          <button class="btn btn-copper" type="button" id="login-claude-start-btn">1. Generate sign-in link</button>
+        <div id="login-claude-step-start">
+          <button class="btn copper" type="button" id="login-claude-start-btn">1. Generate sign-in link</button>
         </div>
-        <div id="login-claude-step-finish" hidden>
-          <div class="dialog-field">
-            <span>Open in an incognito or dedicated browser profile</span>
-            <div class="dialog-row">
-              <a class="btn btn-small btn-copper" id="login-claude-open-link" href="#" target="_blank" rel="noopener noreferrer">Open Anthropic sign-in ↗</a>
-              <button class="btn btn-small btn-ghost" type="button" id="login-claude-copy-btn">Copy URL</button>
-            </div>
+        <div id="login-claude-step-finish" class="df" hidden>
+          <span>Open in an incognito or dedicated browser profile</span>
+          <div class="pkce-url" id="login-claude-url"></div>
+          <div class="inline-row">
+            <a
+              class="btn sm copper"
+              id="login-claude-open-link"
+              href="#"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Open Anthropic sign-in ↗
+            </a>
+            <button class="btn sm ghost" type="button" id="login-claude-copy-btn">Copy URL</button>
           </div>
-          <label class="dialog-field" for="login-claude-code">
+          <label class="df" style="margin-top:6px" for="login-claude-code">
             <span>2. Paste <code>code#state</code> from Anthropic</span>
-            <input type="password" id="login-claude-code" name="code" autocomplete="off" spellcheck="false" placeholder="code#state" />
+            <input
+              class="inp"
+              type="password"
+              id="login-claude-code"
+              name="code"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="code#state"
+            />
           </label>
         </div>
-        <div class="dialog-actions">
-          <button class="btn btn-ghost" type="button" id="login-claude-cancel">Cancel</button>
-          <button class="btn btn-copper" type="submit" id="login-claude-submit" disabled>Finish login</button>
+        <div class="dacts">
+          <button class="btn ghost" type="button" id="login-claude-cancel">Cancel</button>
+          <button class="btn copper" type="submit" id="login-claude-submit" disabled>Finish login</button>
         </div>
       </form>
     </dialog>
 
-    <dialog id="agy-sensor-dialog" aria-label="Antigravity CLI usage sensor setup">
-      <div class="dialog-body">
-        <h2>Antigravity (agy) read-only quota sensor</h2>
-        <p>Switchgear follows Google Antigravity Additional Terms (Section 6): it never extracts OAuth tokens or proxies Antigravity directly. Instead, it can poll the official unmodified <code>agy</code> CLI for read-only quota visibility on your Fuel Gauge.</p>
-        <div class="dialog-field">
-          <span>1. Sign in the unmodified <code>agy</code> CLI once on this hub</span>
-          <code class="dialog-code">agy -p "/usage"</code>
+    <dialog id="agy-sensor-dialog" aria-labelledby="dg-h">
+      <div class="db">
+        <h2 id="dg-h">Antigravity (agy) read-only quota sensor</h2>
+        <p>
+          Switchgear follows Google Antigravity Additional Terms (Section 6): it never extracts OAuth tokens or proxies
+          Antigravity directly. Instead, it polls the official, unmodified <code>agy</code> CLI for read-only quota
+          visibility.
+        </p>
+        <div class="df">
+          <span>1. Sign in the unmodified agy CLI once on this hub</span>
+          <code class="dcode">agy -p "/usage"</code>
         </div>
-        <div class="dialog-field">
-          <span>2. Enable the sensor in <code>config.toml</code> and reload the hub</span>
-          <pre class="dialog-code">[sensors.antigravity]
+        <div class="df">
+          <span>2. Enable the sensor in config.toml and reload the hub</span>
+          <pre class="dcode">[sensors.antigravity]
 enabled = true</pre>
         </div>
-        <p class="panel-note">For direct Gemini model routing through Switchgear, use <strong>+ Add API Key → Google Gemini</strong> with an official Google AI Studio or Vertex AI key.</p>
-        <div class="dialog-actions">
-          <button class="btn btn-copper" type="button" id="agy-sensor-close">Got it</button>
+        <p>
+          For direct Gemini model routing through Switchgear, use
+          <b style="color:var(--text-2)">+ Add API Key → Google Gemini</b> with an official Google AI Studio or Vertex
+          AI key.
+        </p>
+        <div class="dacts">
+          <button class="btn copper" type="button" id="agy-sensor-close">Got it</button>
         </div>
       </div>
     </dialog>
 
-    <div class="toast" id="toast" role="status" hidden></div>
+    <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+    <div class="tip" id="tip" role="tooltip"></div>
+    <div class="pop" id="pop" hidden></div>
   </body>
 </html>

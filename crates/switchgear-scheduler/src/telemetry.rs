@@ -21,6 +21,18 @@ const FLOAT_EPS: f64 = 1e-9;
 pub const MAX_BURN_SAMPLES: usize = 96;
 /// Retention horizon for rolling weekly utilization burn samples, in hours.
 pub const BURN_SAMPLE_RETENTION_HOURS: i64 = 48;
+/// Number of hourly buckets emitted for rolling 24h telemetry micro-charts.
+pub const HOURLY_BUCKET_COUNT: usize = 24;
+/// Retention window for hourly telemetry buckets, in hours.
+const HOURLY_BUCKET_RETENTION_HOURS: i64 = 48;
+/// Maximum recent per-request cache-hit samples kept for the hero sparkline.
+pub const MAX_RECENT_CACHE_HIT_SAMPLES: usize = 40;
+/// Maximum recent TTFT samples kept for distribution & percentile estimation.
+pub const MAX_RECENT_TTFT_SAMPLES: usize = 512;
+/// Fixed bin width (ms) for the 16-bin TTFT histogram (`0..200ms` .. `3000ms+`).
+pub const TTFT_HISTOGRAM_BIN_MS: u64 = 200;
+/// Number of fixed TTFT histogram bins.
+pub const TTFT_HISTOGRAM_BINS: usize = 16;
 
 const TOKENS_PER_MTOK: f64 = 1_000_000.0;
 
@@ -230,6 +242,12 @@ impl ClientState {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct HourlyBucket {
+    savings_usd: f64,
+    cache_busts: u32,
+}
+
 /// Deterministic in-memory tracker for rolling request telemetry, empirical plan-capacity
 /// calibration, and weekly burn-rate samples.
 #[derive(Debug, Clone, Default)]
@@ -240,6 +258,9 @@ pub struct TelemetryTracker {
     clients: BTreeMap<String, ClientState>,
     calibration: BTreeMap<AccountId, AccountCalibrationState>,
     burn_samples: BTreeMap<AccountId, VecDeque<BurnSample>>,
+    hourly_buckets: BTreeMap<i64, HourlyBucket>,
+    recent_cache_hit_pct: VecDeque<f64>,
+    recent_ttft_ms: VecDeque<u64>,
 }
 
 impl TelemetryTracker {
@@ -311,6 +332,40 @@ impl TelemetryTracker {
             let cal = self.calibration.entry(event.account_id).or_default();
             if cal.anchor_util.is_some() {
                 cal.accumulated_weighted_tokens += weighted;
+            }
+        }
+
+        // Rolling hourly buckets for 24h savings & cache-bust micro-charts.
+        let hour_idx = event.timestamp.timestamp().div_euclid(3600);
+        let bucket = self.hourly_buckets.entry(hour_idx).or_default();
+        bucket.savings_usd += cache_savings;
+        if event.cache_bust {
+            bucket.cache_busts = bucket.cache_busts.saturating_add(1);
+        }
+        let min_keep_hour = hour_idx - HOURLY_BUCKET_RETENTION_HOURS;
+        self.hourly_buckets.retain(|&h, _| h >= min_keep_hour);
+
+        // Rolling per-request prompt-cache hit percentage sparkline.
+        let prompt_denom = event
+            .usage
+            .input_tokens
+            .saturating_add(event.usage.cache_creation_input_tokens)
+            .saturating_add(event.usage.cache_read_input_tokens);
+        if prompt_denom > 0 {
+            let hit_pct = (event.usage.cache_read_input_tokens as f64 / prompt_denom as f64)
+                .clamp(0.0, 1.0)
+                * 100.0;
+            self.recent_cache_hit_pct.push_back(hit_pct);
+            while self.recent_cache_hit_pct.len() > MAX_RECENT_CACHE_HIT_SAMPLES {
+                self.recent_cache_hit_pct.pop_front();
+            }
+        }
+
+        // Rolling TTFT samples for histogram + p50/p95 percentiles.
+        if let Some(ms) = event.ttft_ms {
+            self.recent_ttft_ms.push_back(ms);
+            while self.recent_ttft_ms.len() > MAX_RECENT_TTFT_SAMPLES {
+                self.recent_ttft_ms.pop_front();
             }
         }
     }
@@ -510,6 +565,36 @@ impl TelemetryTracker {
             .map(ClientState::to_activity)
             .collect();
 
+        let current_hour = now.timestamp().div_euclid(3600);
+        let start_hour = current_hour - (HOURLY_BUCKET_COUNT as i64 - 1);
+        let mut hourly_savings_usd = Vec::with_capacity(HOURLY_BUCKET_COUNT);
+        let mut hourly_cache_busts = Vec::with_capacity(HOURLY_BUCKET_COUNT);
+        for h in start_hour..=current_hour {
+            if let Some(b) = self.hourly_buckets.get(&h) {
+                hourly_savings_usd.push(b.savings_usd);
+                hourly_cache_busts.push(b.cache_busts);
+            } else {
+                hourly_savings_usd.push(0.0);
+                hourly_cache_busts.push(0);
+            }
+        }
+
+        let mut ttft_histogram_ms = vec![0u32; TTFT_HISTOGRAM_BINS];
+        for &ms in &self.recent_ttft_ms {
+            let bin = ((ms / TTFT_HISTOGRAM_BIN_MS) as usize).min(TTFT_HISTOGRAM_BINS - 1);
+            ttft_histogram_ms[bin] = ttft_histogram_ms[bin].saturating_add(1);
+        }
+        let (ttft_p50_ms, ttft_p95_ms) = if self.recent_ttft_ms.is_empty() {
+            (None, None)
+        } else {
+            let mut sorted: Vec<u64> = self.recent_ttft_ms.iter().copied().collect();
+            sorted.sort_unstable();
+            (
+                Some(percentile_u64(&sorted, 0.50)),
+                Some(percentile_u64(&sorted, 0.95)),
+            )
+        };
+
         TelemetrySnapshot {
             generated_at: Some(now),
             totals: self.totals.clone(),
@@ -517,6 +602,12 @@ impl TelemetryTracker {
             accounts: account_views,
             clients,
             by_model: self.by_model.clone(),
+            hourly_savings_usd,
+            hourly_cache_busts,
+            recent_cache_hit_pct: self.recent_cache_hit_pct.iter().copied().collect(),
+            ttft_histogram_ms,
+            ttft_p50_ms,
+            ttft_p95_ms,
         }
     }
 }
@@ -562,6 +653,102 @@ fn median(values: &mut [f64]) -> Option<f64> {
         Some(values[mid])
     } else {
         Some((values[mid - 1] + values[mid]) / 2.0)
+    }
+}
+
+fn percentile_u64(sorted: &[u64], q: f64) -> u64 {
+    let n = sorted.len();
+    if n == 0 {
+        return 0;
+    }
+    let idx = (((n - 1) as f64) * q.clamp(0.0, 1.0)).round() as usize;
+    sorted[idx.min(n - 1)]
+}
+
+#[cfg(test)]
+mod micro_chart_telemetry_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn rolling_micro_chart_buckets_and_percentiles_track_real_requests() {
+        let mut tracker = TelemetryTracker::new();
+        let base = Utc.with_ymd_and_hms(2026, 12, 4, 15, 30, 0).unwrap();
+
+        // Empty tracker produces flat 24h baselines and None percentiles.
+        let empty = tracker.snapshot(&[], base);
+        assert_eq!(empty.hourly_savings_usd.len(), 24);
+        assert_eq!(empty.hourly_cache_busts.len(), 24);
+        assert!(empty.hourly_savings_usd.iter().all(|&v| v == 0.0));
+        assert!(empty.hourly_cache_busts.iter().all(|&v| v == 0));
+        assert!(empty.recent_cache_hit_pct.is_empty());
+        assert_eq!(empty.ttft_histogram_ms, vec![0; 16]);
+        assert_eq!(empty.ttft_p50_ms, None);
+        assert_eq!(empty.ttft_p95_ms, None);
+
+        // Record requests across two hours with varying TTFT and a cache bust.
+        let usage_warm = UsageTotals {
+            input_tokens: 10_000,
+            output_tokens: 2_000,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 90_000,
+        };
+        tracker.record_request(RequestTelemetryInput {
+            timestamp: base - Duration::hours(2),
+            account_id: AccountId::new("a1"),
+            client_name: "client-a".into(),
+            scope_summary: "all".into(),
+            restricted: false,
+            model: "claude-opus-5-5".into(),
+            usage: usage_warm.clone(),
+            ttft_ms: Some(450),
+            cache_bust: true,
+        });
+        tracker.record_request(RequestTelemetryInput {
+            timestamp: base,
+            account_id: AccountId::new("a1"),
+            client_name: "client-a".into(),
+            scope_summary: "all".into(),
+            restricted: false,
+            model: "claude-opus-5-5".into(),
+            usage: usage_warm,
+            ttft_ms: Some(1_150),
+            cache_bust: false,
+        });
+        tracker.record_request(RequestTelemetryInput {
+            timestamp: base,
+            account_id: AccountId::new("a1"),
+            client_name: "client-a".into(),
+            scope_summary: "all".into(),
+            restricted: false,
+            model: "claude-opus-5-5".into(),
+            usage: UsageTotals {
+                input_tokens: 50_000,
+                output_tokens: 1_000,
+                cache_creation_input_tokens: 50_000,
+                cache_read_input_tokens: 0,
+            },
+            ttft_ms: Some(3_400),
+            cache_bust: false,
+        });
+
+        let snap = tracker.snapshot(&[], base);
+        assert_eq!(snap.hourly_savings_usd.len(), 24);
+        assert_eq!(snap.hourly_cache_busts.len(), 24);
+        // Index 23 is current hour, index 21 is 2 hours earlier.
+        assert_eq!(snap.hourly_cache_busts[21], 1);
+        assert_eq!(snap.hourly_cache_busts[23], 0);
+        assert!(snap.hourly_savings_usd[21] > 0.0);
+        assert!(snap.hourly_savings_usd[23] > 0.0);
+        assert_eq!(snap.recent_cache_hit_pct.len(), 3);
+        assert!((snap.recent_cache_hit_pct[0] - 90.0).abs() < 1e-6);
+        assert!((snap.recent_cache_hit_pct[2] - 0.0).abs() < 1e-6);
+        // TTFT bins: 450ms -> bin 2, 1150ms -> bin 5, 3400ms -> bin 15 (3000ms+)
+        assert_eq!(snap.ttft_histogram_ms[2], 1);
+        assert_eq!(snap.ttft_histogram_ms[5], 1);
+        assert_eq!(snap.ttft_histogram_ms[15], 1);
+        assert_eq!(snap.ttft_p50_ms, Some(1_150));
+        assert_eq!(snap.ttft_p95_ms, Some(3_400));
     }
 }
 

@@ -177,6 +177,7 @@ async fn status(State(state): State<Arc<HubState>>) -> Json<Value> {
         "oauth_refresh_providers": state.oauth_refresh_providers(),
         "mirror_warnings": state.mirror_warnings(),
         "reserve_enabled": state.config.routing.reserve.enabled,
+        "reserve": &state.config.routing.reserve,
         "oracle_roles": effective_oracle_roles(&state.config.oracle)
             .into_iter()
             .map(|r| r.name)

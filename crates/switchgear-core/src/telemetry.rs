@@ -91,6 +91,24 @@ pub struct TelemetrySnapshot {
     /// Token totals grouped by model ID.
     #[serde(default)]
     pub by_model: BTreeMap<String, UsageMetrics>,
+    /// Rolling 24-hour hourly cache savings (USD), oldest hour first (`len == 24`).
+    #[serde(default)]
+    pub hourly_savings_usd: Vec<f64>,
+    /// Rolling 24-hour hourly prompt-cache bust counts, oldest hour first (`len == 24`).
+    #[serde(default)]
+    pub hourly_cache_busts: Vec<u32>,
+    /// Recent per-request prompt-cache hit percentages (`0.0..=100.0`), oldest first.
+    #[serde(default)]
+    pub recent_cache_hit_pct: Vec<f64>,
+    /// 16-bin TTFT latency distribution counts (`0..200ms`, `200..400ms`, ..., `3000ms+`).
+    #[serde(default)]
+    pub ttft_histogram_ms: Vec<u32>,
+    /// Observed median (p50) TTFT in milliseconds across recent samples.
+    #[serde(default)]
+    pub ttft_p50_ms: Option<u64>,
+    /// Observed p95 TTFT in milliseconds across recent samples.
+    #[serde(default)]
+    pub ttft_p95_ms: Option<u64>,
 }
 
 /// Fuel-gauge health level comparing projected runway against the next quota refill.
