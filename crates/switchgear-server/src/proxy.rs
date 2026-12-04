@@ -16,7 +16,23 @@ use std::collections::{BTreeSet, HashSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
+
+static NEXT_FLOW_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_flow_request_id() -> String {
+    format!("req-{}", NEXT_FLOW_REQ_ID.fetch_add(1, Ordering::Relaxed))
+}
+
+fn is_streaming_response(resp: &ProxyResponse) -> bool {
+    let ct = resp
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase);
+    ct.as_deref().is_some_and(|v| v.contains("event-stream"))
+}
 use std::time::Instant;
 use switchgear_core::{
     AccountCredentials, AccountId, AccountRecord, ClusterRole, LiveFlowEvent, ModelInfo,
@@ -407,6 +423,8 @@ async fn serve_passthrough(
                     .telemetry()
                     .record_quota_observation(&account_id, quota, Utc::now());
             }
+            let req_id = next_flow_request_id();
+            let streaming = is_streaming_response(&resp);
             if resp.status.is_success() {
                 let policy = state.scheduler().policy();
                 state.emit_flow(LiveFlowEvent::RequestFlow {
@@ -422,6 +440,8 @@ async fn serve_passthrough(
                     cache_bust: false,
                     ttft_ms,
                     cache_hit_rate: None,
+                    request_id: Some(req_id.clone()),
+                    streaming: Some(streaming),
                 });
             }
             tracing::info!(
@@ -432,6 +452,7 @@ async fn serve_passthrough(
                 "proxied"
             );
             let ctx = TelemetryContext {
+                request_id: resp.status.is_success().then_some(req_id),
                 account_id,
                 client_name: PASSTHROUGH_CLIENT_NAME.to_string(),
                 scope_summary: PASSTHROUGH_ACCOUNT_ID.to_string(),
@@ -622,6 +643,8 @@ async fn serve_locally(
                     u64::try_from(started_at_instant.elapsed().as_millis()).unwrap_or(u64::MAX),
                 );
                 record_success(state, &id, started_at, resp.observed_quota.clone());
+                let req_id = next_flow_request_id();
+                let streaming = is_streaming_response(&resp);
                 if resp.status.is_success() {
                     state.emit_flow(LiveFlowEvent::RequestFlow {
                         timestamp: Utc::now(),
@@ -636,10 +659,13 @@ async fn serve_locally(
                         cache_bust,
                         ttft_ms,
                         cache_hit_rate: None,
+                        request_id: Some(req_id.clone()),
+                        streaming: Some(streaming),
                     });
                 }
                 tracing::info!(account = %id, provider = %provider, model = %model, status = %resp.status, "proxied");
                 let ctx = TelemetryContext {
+                    request_id: resp.status.is_success().then_some(req_id),
                     account_id: id,
                     client_name,
                     scope_summary,
@@ -931,6 +957,7 @@ pub(crate) fn cooldown_until(
 }
 
 struct TelemetryContext {
+    request_id: Option<String>,
     account_id: AccountId,
     client_name: String,
     scope_summary: String,
@@ -971,8 +998,17 @@ impl SseTelemetryStream {
             cache_creation_input_tokens = event.usage.cache_creation_input_tokens,
             "stream finished"
         );
+        let now = Utc::now();
+        if let Some(request_id) = ctx.request_id.clone() {
+            self.state.emit_flow(LiveFlowEvent::RequestEnd {
+                timestamp: now,
+                request_id,
+                client_name: ctx.client_name.clone(),
+                hub_id: self.state.node_id().to_string(),
+                account_id: ctx.account_id.clone(),
+            });
+        }
         if self.record_usage {
-            let now = Utc::now();
             let total_tokens = event
                 .usage
                 .input_tokens
@@ -1036,11 +1072,20 @@ impl JsonUsageTapStream {
         let Some(ctx) = self.ctx.take() else {
             return;
         };
+        let now = Utc::now();
+        if let Some(request_id) = ctx.request_id.clone() {
+            self.state.emit_flow(LiveFlowEvent::RequestEnd {
+                timestamp: now,
+                request_id,
+                client_name: ctx.client_name.clone(),
+                hub_id: self.state.node_id().to_string(),
+                account_id: ctx.account_id.clone(),
+            });
+        }
         if self.overflowed {
             return;
         }
         if let Some(event) = usage_from_message_json(&self.buf) {
-            let now = Utc::now();
             let total_tokens = event
                 .usage
                 .input_tokens
@@ -1099,6 +1144,12 @@ impl Stream for JsonUsageTapStream {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.inner.size_hint()
+    }
+}
+
+impl Drop for JsonUsageTapStream {
+    fn drop(&mut self) {
+        self.record_once();
     }
 }
 

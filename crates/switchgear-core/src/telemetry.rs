@@ -182,6 +182,17 @@ pub enum LiveFlowEvent {
         cache_bust: bool,
         ttft_ms: Option<u64>,
         cache_hit_rate: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        streaming: Option<bool>,
+    },
+    RequestEnd {
+        timestamp: DateTime<Utc>,
+        request_id: String,
+        client_name: String,
+        hub_id: String,
+        account_id: AccountId,
     },
     TopologyChanged {
         timestamp: DateTime<Utc>,

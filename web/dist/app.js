@@ -163,6 +163,7 @@ const state = {
   feedQueue: [],
   selectedDecisionKey: null,
   arrivals: [],
+  inFlight: new Map(),
   clusterLogs: [],
   authPrompted: false,
   explainedOnce: false,
@@ -1467,6 +1468,7 @@ function buildFlow(force = false) {
 
   const gBeds = svgEl("g", {}, flowEl);
   const gBus = svgEl("g", {}, flowEl);
+  const gCarrier = svgEl("g", {}, flowEl);
   gTrails = svgEl("g", {}, flowEl);
   const gNodes = svgEl("g", {}, flowEl);
   gHeads = svgEl("g", {}, flowEl);
@@ -1482,23 +1484,27 @@ function buildFlow(force = false) {
   m.hubs.forEach((h, i) => { h.y = hy[i]; });
   m.accts.forEach((a, i) => { a.y = ay[i]; });
 
-  PATHS = { ch: {}, ha: {} };
+  PATHS = { ch: {}, ha: {}, chFlow: {}, haFlow: {} };
   const realHubs = m.hubs.filter((h) => !h.ghost);
   for (const c of m.clients) {
     PATHS.ch[c.id] = {};
+    PATHS.chFlow[c.id] = {};
     for (const h of realHubs) {
       const d = curve(CX0 + CW, c.y, HX0, h.y + (c.y - 228) * 0.08);
       svgEl("path", { d, class: "bed" }, gBeds);
       PATHS.ch[c.id][h.id] = svgEl("path", { d, class: "bus" }, gBus);
+      PATHS.chFlow[c.id][h.id] = svgEl("path", { d, class: "bus-flow", style: "display:none" }, gCarrier);
     }
   }
   for (const h of realHubs) {
     if (h.more) continue;
     PATHS.ha[h.id] = {};
+    PATHS.haFlow[h.id] = {};
     for (const a of m.accts) {
       const d = curve(HX0 + HW, h.y + (a.y - 228) * 0.09, AX0, a.y);
       svgEl("path", { d, class: "bed" }, gBeds);
       PATHS.ha[h.id][a.id] = svgEl("path", { d, class: "bus" }, gBus);
+      PATHS.haFlow[h.id][a.id] = svgEl("path", { d, class: "bus-flow", style: "display:none" }, gCarrier);
     }
   }
 
@@ -1801,9 +1807,29 @@ function renderBuses() {
     ? VIS.allClients.find((c) => c.client_name === state.selectedClient) || null
     : null;
 
+  const activeClients = new Set();
+  const activeAccts = new Set();
+  const streamingClients = new Set();
+  const streamingAccts = new Set();
+  for (const f of state.inFlight.values()) {
+    if (f.clientName) streamingClients.add(f.clientName);
+    if (f.accountId) streamingAccts.add(f.accountId);
+  }
+  for (const c of VIS.clients) {
+    if (c.client && !c.client.idle && !c.client.paused) activeClients.add(c.id);
+  }
+  for (const a of state.accounts) {
+    const tel = telemetryAccountById(a.id);
+    if (Number(tel?.metrics?.requests_total ?? 0) > 0 || state.lastFlow?.account_id === a.id) {
+      activeAccts.add(a.id);
+    }
+  }
+
   for (const c of VIS.clients) {
     for (const hid in PATHS.ch[c.id]) {
       const live = hid === primId;
+      const isStream = live && streamingClients.has(c.id);
+      const isEnergized = live && activeClients.has(c.id) && (!focusClient || focusClient.client_name === c.id);
       let cls;
       if (focusClient) {
         cls = c.id === focusClient.client_name && live ? "focus" : "off";
@@ -1816,11 +1842,22 @@ function renderBuses() {
               : "off"
             : c.client?.paused
               ? "paused"
-              : live
-                ? "live"
-                : "standby";
+              : isStream || isEnergized
+                ? "energized"
+                : live
+                  ? "live"
+                  : "standby";
       }
       PATHS.ch[c.id][hid].setAttribute("class", `bus ${cls}`);
+      const cf = PATHS.chFlow?.[c.id]?.[hid];
+      if (cf) {
+        if (isStream || isEnergized) {
+          cf.style.display = "";
+          cf.setAttribute("class", `bus-flow${isStream ? " streaming" : " copper"}`);
+        } else {
+          cf.style.display = "none";
+        }
+      }
     }
   }
 
@@ -1830,14 +1867,26 @@ function renderBuses() {
       const ov = a ? overrideInfo(a, now) : null;
       const routable = !a || (a.enabled && ov?.kind !== "pause");
       const live = hid === primId;
+      const isStream = live && routable && streamingAccts.has(aid);
+      const isEnergized = live && routable && activeAccts.has(aid) && (!focusClient || (a && clientAllowsAccount(focusClient, a)));
       let cls;
       if (aid === "__noacct") cls = "ghost";
       else if (focusClient) {
         cls = live && a && routable && clientAllowsAccount(focusClient, a) ? "focus" : "off";
       } else {
-        cls = !routable ? "off" : live ? "live" : "standby";
+        cls = !routable ? "off" : isStream || isEnergized ? "energized" : live ? "live" : "standby";
       }
       PATHS.ha[hid][aid].setAttribute("class", `bus ${cls}`);
+      const af = PATHS.haFlow?.[hid]?.[aid];
+      if (af) {
+        if (isStream || isEnergized) {
+          af.style.display = "";
+          const isOpenAI = a?.provider === "openai";
+          af.setAttribute("class", `bus-flow${isStream ? " streaming" : isOpenAI ? " copper" : ""}`);
+        } else {
+          af.style.display = "none";
+        }
+      }
     }
   }
 }
@@ -1860,10 +1909,10 @@ function showPromo(hid, label) {
 
 const ease = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 const setTrail = (el, s) => {
-  el.style.strokeDashoffset = TRAIL - s;
+  el.setAttribute("stroke-dashoffset", (TRAIL - s).toFixed(1));
 };
 
-function spawnFlowPulse(ev) {
+function spawnFlowPulse(ev, { wave = false } = {}) {
   if (!VIS || !gTrails || !gHeads) return;
   const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
   if (document.hidden || reducedMotion || pulses.length >= 24) return;
@@ -1888,36 +1937,45 @@ function spawnFlowPulse(ev) {
 
   const L1 = seg1.getTotalLength();
   const L2 = seg2.getTotalLength();
-  const g = svgEl("g", { class: `pulse ${color}` }, gTrails);
-  const mk = (seg, cls, filt) => {
-    const p = svgEl("path", { d: seg.getAttribute("d"), class: cls }, g);
-    if (filt) p.setAttribute("filter", "url(#tglow)");
-    p.style.strokeDasharray = `${TRAIL} ${Math.max(L1, L2) + TRAIL * 2}`;
-    p.style.strokeDashoffset = TRAIL;
-    return p;
+  const dashGap = Math.ceil(L1 + L2 + TRAIL * 3);
+
+  const emitOne = () => {
+    if (!gTrails || !gHeads || pulses.length >= 24) return;
+    const g = svgEl("g", { class: `pulse ${color}` }, gTrails);
+    const mk = (seg, cls, filt) => {
+      const p = svgEl("path", { d: seg.getAttribute("d"), class: cls, "stroke-dasharray": `${TRAIL} ${dashGap}`, "stroke-dashoffset": String(TRAIL) }, g);
+      if (filt) p.setAttribute("filter", "url(#tglow)");
+      return p;
+    };
+    const p0 = seg1.getPointAtLength(0);
+    pulses.push({
+      g,
+      seg1,
+      seg2,
+      L1,
+      L2,
+      aNodeId,
+      hubId,
+      color,
+      g1: mk(seg1, "tglow", true),
+      c1: mk(seg1, "tcore", false),
+      g2: mk(seg2, "tglow", true),
+      c2: mk(seg2, "tcore", false),
+      head: svgEl("circle", { cx: p0.x, cy: p0.y, r: 3.6, class: `phead ${color}`, filter: "url(#hglow)" }, gHeads),
+      start: performance.now(),
+      dur: 1650,
+      hubDone: false,
+      done: false,
+    });
   };
-  pulses.push({
-    g,
-    seg1,
-    seg2,
-    L1,
-    L2,
-    aNodeId,
-    hubId,
-    color,
-    g1: mk(seg1, "tglow", true),
-    c1: mk(seg1, "tcore", false),
-    g2: mk(seg2, "tglow", true),
-    c2: mk(seg2, "tcore", false),
-    head: svgEl("circle", { r: 3, class: `phead ${color}`, filter: "url(#hglow)" }, gHeads),
-    start: performance.now(),
-    dur: 1200,
-    hubDone: false,
-    done: false,
-  });
+
+  emitOne();
+  if (wave) {
+    setTimeout(() => emitOne(), 320);
+  }
 
   const cn = NODES.c[cNodeId];
-  if (cn?.halo) flashAnim(cn.halo, [{ opacity: 0.55 }, { opacity: 0 }], 500);
+  if (cn?.halo) flashAnim(cn.halo, [{ opacity: 0.6 }, { opacity: 0 }], 550);
 }
 
 function animatePulses(now) {
@@ -3126,15 +3184,28 @@ function handleLiveFlowEvent(ev) {
       });
     }
     state.lastFlow = ev;
+    if (ev.request_id && ev.streaming) {
+      state.inFlight.set(String(ev.request_id), {
+        ev,
+        clientName,
+        accountId: String(ev.account_id || ""),
+        startedAt: performance.now(),
+        lastPulseAt: performance.now(),
+      });
+    }
     if (needRebuild) buildFlow(true);
-    spawnFlowPulse(ev);
+    else renderBuses();
+    spawnFlowPulse(ev, { wave: true });
 
-    // Update footer live flow note
+    // Update footer live flow note with one-click replay
     const note = $("ff-note");
     if (note) {
       const acctLbl = ev.account_label || ev.account_id || "account";
       const ttft = ev.ttft_ms != null ? ` · ${formatTtftStr(ev.ttft_ms)}` : "";
-      note.textContent = `${ev.client_name || "client"} → ${acctLbl} · ${shortModel(ev.model)}${ttft}`;
+      note.innerHTML = `<button class="replay-btn" type="button" id="ff-replay" data-tip="Replay this request's signal flow pulse"><span>${esc(ev.client_name || "client")} → ${esc(acctLbl)} · ${esc(shortModel(ev.model))}${esc(ttft)}</span><span style="color:var(--copper)">↻</span></button>`;
+      $("ff-replay")?.addEventListener("click", () => {
+        if (state.lastFlow) spawnFlowPulse(state.lastFlow, { wave: true });
+      });
     }
 
     // Feed live decision
@@ -3163,6 +3234,10 @@ function handleLiveFlowEvent(ev) {
         state.events = state.events.slice(0, MAX_EVENTS);
         renderFeed(new Set([item._key]));
       }
+    }
+  } else if (ev.type === "request_end") {
+    if (ev.request_id && state.inFlight.delete(String(ev.request_id))) {
+      renderBuses();
     }
   } else if (ev.type === "topology_changed") {
     const label = ev.active_primary ? `${ev.active_primary} is now primary` : "Cluster topology changed";
@@ -3807,11 +3882,23 @@ function startTimers() {
   setInterval(() => {
     const now = performance.now();
     state.arrivals = state.arrivals.filter((t) => now - t < 60_000);
+    // Prune any stale in-flight entries (>3m safety cap) and emit live stream ripples while active
+    let changed = false;
+    for (const [reqId, item] of state.inFlight.entries()) {
+      if (now - item.startedAt > 180_000) {
+        state.inFlight.delete(reqId);
+        changed = true;
+      } else if (now - item.lastPulseAt >= 850) {
+        item.lastPulseAt = now;
+        spawnFlowPulse(item.ev);
+      }
+    }
+    if (changed) renderBuses();
     const rpmEl = $("ff-rpm");
     const flEl = $("ff-flight");
     if (rpmEl) rpmEl.textContent = String(state.arrivals.length);
-    if (flEl) flEl.textContent = String(pulses.length);
-  }, 500);
+    if (flEl) flEl.textContent = String(Math.max(state.inFlight.size, pulses.length));
+  }, 400);
 
   setInterval(() => {
     if (!document.hidden && state.mutations === 0) refreshCore();
