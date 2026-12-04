@@ -2074,11 +2074,31 @@ function accountRowHTML(a, now) {
 
   const w7Pct = w7 ? Math.round(w7.remaining * 100) : null;
   const w5Pct = w5 ? Math.round(w5.remaining * 100) : null;
+  const w7TipParts = [];
+  if (w7Pct != null) {
+    w7TipParts.push(`Weekly 7d: ${w7Pct}% left`);
+    if (w7.expectedRemaining != null) {
+      const paceStr = sur != null && Math.abs(sur) > 0.05 ? ` (${signed(sur)} ${sur > 0 ? "surplus" : "behind"})` : " (on pace)";
+      w7TipParts.push(`linear pace ${Math.round(w7.expectedRemaining * 100)}%${paceStr}`);
+    }
+    if (w7.secsLeft != null) w7TipParts.push(`resets in ${duration(w7.secsLeft)}`);
+  } else {
+    w7TipParts.push(a.authType === "api_key" ? "API key account (no 7d subscription window)" : "No 7d weekly cap data yet");
+  }
+  const w7Tip = w7TipParts.join(" · ");
+
+  const w5Tip =
+    w5Pct != null
+      ? `Session 5h: ${w5Pct}% left${w5.secsLeft != null ? ` · resets in ${duration(w5.secsLeft)}` : ""}`
+      : a.authType === "api_key"
+        ? "API key account (no 5h session window)"
+        : "No 5h session cap reported";
+
   const w7Bar =
     w7Pct != null
       ? `<div class="burn-fill w7 ${a.provider === "openai" ? "cx" : ""}" style="width:${w7Pct}%"></div>${
           w7.expectedRemaining != null
-            ? `<div class="pace" style="left:${(w7.expectedRemaining * 100).toFixed(1)}%" data-tip="Linear pace: ${Math.round(w7.expectedRemaining * 100)}% expected left now"></div>`
+            ? `<div class="pace" style="left:${(w7.expectedRemaining * 100).toFixed(1)}%"></div>`
             : ""
         }`
       : '<div class="burn-fill na" style="width:100%"></div>';
@@ -2088,21 +2108,24 @@ function accountRowHTML(a, now) {
       : '<div class="burn-fill na" style="width:100%"></div>';
 
   const reqs = Number(tel?.metrics?.requests_total ?? 0);
-  let sm2 = "";
+  let primaryRead = '<span style="color:var(--faint)">no cap data</span>';
+  let secondaryParts = [];
   if (w7) {
-    const paceLabel =
+    primaryRead =
       sur == null
-        ? ""
+        ? `<span style="color:var(--text-2)">${w7Pct}% left</span>`
         : Math.abs(sur) <= 0.05
-          ? '<span style="color:var(--muted)">on pace</span>'
+          ? '<span style="color:var(--text-2)">on pace</span>'
           : `<span class="${sur > 0 ? "ok" : "warn"}">${signed(sur)} ${sur > 0 ? "surplus" : "behind"}</span>`;
-    const resetLabel = w7.secsLeft != null ? `<span style="color:var(--muted)">↻ ${duration(w7.secsLeft)}</span>` : "";
-    sm2 = [paceLabel, resetLabel].filter(Boolean).join(" · ");
-  } else if (w5?.secsLeft != null) {
-    sm2 = `<span style="color:var(--muted)">5h ↻ ${duration(w5.secsLeft)}</span>`;
-  } else {
-    sm2 = `<span style="color:var(--faint)">${a.authType === "api_key" ? "API key · pay-as-you-go" : "no cap data yet"}</span>`;
+    if (w7.secsLeft != null) secondaryParts.push(`↻ ${duration(w7.secsLeft)}`);
+  } else if (w5) {
+    primaryRead = `<span style="color:var(--text-2)">5h ${w5Pct}% left</span>`;
+    if (w5.secsLeft != null) secondaryParts.push(`↻ ${duration(w5.secsLeft)}`);
+  } else if (a.authType === "api_key") {
+    primaryRead = '<span style="color:var(--muted)">pay-as-you-go</span>';
   }
+  if (reqs > 0) secondaryParts.push(`${fmt(reqs)} req`);
+  else if (!secondaryParts.length) secondaryParts.push("idle");
 
   const cls = [
     "acct",
@@ -2120,13 +2143,16 @@ function accountRowHTML(a, now) {
       <div class="chips">${chips.join("")}</div>
     </div>
     <div class="bars">
-      <span class="bl">7d</span><div class="burn-track">${w7Bar}</div>
-      <span class="bl">5h</span><div class="burn-track thin">${w5Bar}</div>
+      <span class="bl">7d</span>
+      <div class="burn-hit" data-tip="${esc(w7Tip)}"><div class="burn-track">${w7Bar}</div></div>
+      <span class="bv${w7Pct == null ? " na" : ""}" data-tip="${esc(w7Tip)}">${w7Pct != null ? `${w7Pct}%` : "—"}</span>
+      <span class="bl">5h</span>
+      <div class="burn-hit" data-tip="${esc(w5Tip)}"><div class="burn-track thin">${w5Bar}</div></div>
+      <span class="bv sub${w5Pct == null ? " na" : ""}" data-tip="${esc(w5Tip)}">${w5Pct != null ? `${w5Pct}%` : "—"}</span>
     </div>
     <div class="a-read">
-      <div class="big">${left != null ? `${left}%<span> left</span>` : "—"}</div>
-      <div class="sm">5h ${w5Pct == null ? "—" : w5Pct} · 7d ${w7Pct == null ? "—" : w7Pct} · ${fmt(reqs)} req</div>
-      <div class="sm2">${sm2}</div>
+      <div class="pace-read">${primaryRead}</div>
+      <div class="sm">${secondaryParts.join(" · ")}</div>
     </div>
     <button class="more" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="Actions for ${esc(a.label)}" data-menu="${esc(a.id)}">⋯</button>
   </div>`;

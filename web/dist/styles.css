@@ -1345,7 +1345,7 @@ button:disabled:active {
 
 .acct {
   display: grid;
-  grid-template-columns: 10px minmax(150px, 1.05fr) minmax(120px, 1.2fr) 148px 30px;
+  grid-template-columns: 10px minmax(145px, 1fr) minmax(150px, 1.35fr) 128px 30px;
   gap: 14px;
   align-items: center;
   padding: 11px 16px;
@@ -1476,8 +1476,8 @@ button:disabled:active {
 
 .bars {
   display: grid;
-  grid-template-columns: 18px minmax(0, 1fr);
-  gap: 7px 6px;
+  grid-template-columns: 18px minmax(0, 1fr) 36px;
+  gap: 2px 8px;
   align-items: center;
 }
 
@@ -1486,6 +1486,27 @@ button:disabled:active {
   font-size: 9px;
   color: var(--faint);
   letter-spacing: 0.06em;
+}
+
+.bars .bv {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.bars .bv.sub {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.bars .bv.na {
+  color: var(--faint);
+}
+
+.burn-hit {
+  padding: 5px 0;
 }
 
 .burn-track {
@@ -1536,28 +1557,18 @@ button:disabled:active {
   min-width: 0;
 }
 
-.a-read .big {
+.a-read .pace-read {
   font-family: var(--mono);
-  font-size: 17px;
-}
-
-.a-read .big span {
-  font-size: 11px;
-  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.3;
+  white-space: nowrap;
 }
 
 .a-read .sm {
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 10.5px;
   color: var(--muted);
-  margin-top: 1px;
-  white-space: nowrap;
-}
-
-.a-read .sm2 {
-  font-family: var(--mono);
-  font-size: 10px;
-  margin-top: 1px;
+  margin-top: 3px;
   white-space: nowrap;
 }
 
