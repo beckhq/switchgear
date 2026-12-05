@@ -119,18 +119,20 @@ echo "Building APT repository metadata..."
 
 # ---- 2. Build & sign RPM repository ----
 echo "Signing RPM packages and building RPM repository metadata..."
+cat > "${WORK}/rpm-gpg" <<EOF
+#!/usr/bin/env bash
+if [ -f "${WORK}/gpg-pass" ]; then
+  exec gpg --batch --yes --pinentry-mode loopback --passphrase-file "${WORK}/gpg-pass" "\$@"
+else
+  exec gpg --batch --yes --pinentry-mode loopback --passphrase '' "\$@"
+fi
+EOF
+chmod +x "${WORK}/rpm-gpg"
+
 for rpm_file in "${REPO}/rpm/packages/"*.rpm; do
   [ -f "$rpm_file" ] || continue
   if ! rpm -K "$rpm_file" 2>/dev/null | grep -qi "pgp"; then
-    if [ -n "${PKG_GPG_PASSPHRASE:-}" ]; then
-      rpm --define "_gpg_name ${KEY_FPR}" \
-          --define "__gpg_sign_cmd %{__gpg} --batch --yes --pinentry-mode loopback --passphrase-file ${WORK}/gpg-pass --no-armor -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}" \
-          --addsign "$rpm_file"
-    else
-      rpm --define "_gpg_name ${KEY_FPR}" \
-          --define "__gpg_sign_cmd %{__gpg} --batch --yes --pinentry-mode loopback --passphrase '' --no-armor -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}" \
-          --addsign "$rpm_file"
-    fi
+    rpm --define "_gpg_name ${KEY_FPR}" --define "__gpg ${WORK}/rpm-gpg" --addsign "$rpm_file"
   fi
 done
 createrepo_c --no-database "${REPO}/rpm"
