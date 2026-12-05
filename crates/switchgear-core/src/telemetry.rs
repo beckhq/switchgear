@@ -1,4 +1,4 @@
-use crate::{AccountId, ProviderKind, RoutingPolicy};
+use crate::{AccountId, ComponentVersionStatus, FleetVersionSummary, ProviderKind, RoutingPolicy};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -78,6 +78,9 @@ pub struct ClientActivity {
     pub tokens_total: u64,
     pub cache_hit_rate: Option<f64>,
     pub estimated_api_cost_usd: f64,
+    /// Passively observed edge and agent CLI versions for this client key, with fleet drift status.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub versions: Vec<ComponentVersionStatus>,
 }
 
 /// Complete telemetry snapshot returned by `GET /api/v1/telemetry`.
@@ -109,6 +112,9 @@ pub struct TelemetrySnapshot {
     /// Observed p95 TTFT in milliseconds across recent samples.
     #[serde(default)]
     pub ttft_p95_ms: Option<u64>,
+    /// Fleet-relative version drift summary across observed client CLIs, edges, and hubs.
+    #[serde(default)]
+    pub fleet_versions: FleetVersionSummary,
 }
 
 /// Fuel-gauge health level comparing projected runway against the next quota refill.

@@ -1,12 +1,13 @@
 //! Edge router: a credential-free local endpoint that forwards to the hubs.
 
 use crate::error::{ServerError, json_error, not_found};
-use crate::{FORWARD_HEADER_TIMEOUT, MAX_PROXY_BODY_BYTES};
+use crate::{EDGE_VERSION_HEADER, FORWARD_HEADER_TIMEOUT, MAX_PROXY_BODY_BYTES};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::response::Response;
 use axum::routing::get;
 use axum::{Json, Router};
+use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -83,6 +84,10 @@ async fn forward(
         .path_and_query()
         .map_or_else(|| path.to_string(), |pq| pq.as_str().to_string());
     let mut headers = headers;
+    headers.insert(
+        HeaderName::from_static(EDGE_VERSION_HEADER),
+        HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
     if (path.starts_with("/v1/") || path.starts_with("/v1beta/"))
         && let Some(key) = &state.client_key
         && let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", key.expose_secret()))

@@ -658,7 +658,14 @@ function clusterNodes() {
   const local =
     (data && !Array.isArray(data) && data.local) ||
     (s.node_id || s.role
-      ? { id: s.node_id ?? "this-hub", role: s.role, reachable: true, generation: s.generation, seq: s.seq }
+      ? {
+          id: s.node_id ?? "this-hub",
+          role: s.role,
+          reachable: true,
+          generation: s.generation,
+          seq: s.seq,
+          software_version: s.version ?? null,
+        }
       : null);
   const nodes = [];
   if (local) nodes.push({ ...local, isLocal: true, reachable: true });
@@ -2712,6 +2719,64 @@ async function runOracle(role = state.oracleRole) {
 
 // ---------------------------------------------------------------- 05 HA cluster
 
+function parseSemver(raw) {
+  const s = String(raw || "").trim().replace(/^[vV]/, "");
+  if (!s) return null;
+  const noBuild = s.split("+")[0];
+  const dash = noBuild.indexOf("-");
+  const core = dash >= 0 ? noBuild.slice(0, dash) : noBuild;
+  const preRaw = dash >= 0 ? noBuild.slice(dash + 1) : "";
+  const parts = core.split(".");
+  if (parts.length < 2 || parts.length > 3) return null;
+  const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : NaN));
+  if (nums.some((n) => !Number.isFinite(n))) return null;
+  const pre = preRaw
+    ? preRaw.split(".").map((seg) => (/^\d+$/.test(seg) ? Number(seg) : seg.toLowerCase()))
+    : [];
+  return { major: nums[0], minor: nums[1], patch: nums[2] ?? 0, pre };
+}
+
+function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return 0;
+  for (const k of ["major", "minor", "patch"]) {
+    if (pa[k] !== pb[k]) return pa[k] < pb[k] ? -1 : 1;
+  }
+  if (!pa.pre.length && !pb.pre.length) return 0;
+  if (!pa.pre.length) return 1;
+  if (!pb.pre.length) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= pa.pre.length) return -1;
+    if (i >= pb.pre.length) return 1;
+    const x = pa.pre[i];
+    const y = pb.pre[i];
+    if (x === y) continue;
+    const xn = typeof x === "number";
+    const yn = typeof y === "number";
+    if (xn && yn) return x < y ? -1 : 1;
+    if (xn !== yn) return xn ? -1 : 1;
+    return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+function versionPillHTML(v, now) {
+  const comp = String(v?.component || "").trim();
+  const ver = String(v?.version || "").trim();
+  if (!comp || !ver) return "";
+  const behind = Boolean(v.behind);
+  const seenAgo = v.last_seen ? `${duration(Math.max(0, (now - Date.parse(v.last_seen)) / 1000))} ago` : null;
+  const latest = v.latest_in_fleet ? String(v.latest_in_fleet) : null;
+  const latestOn = v.latest_on ? String(v.latest_on) : null;
+  const tip = behind && latest
+    ? `Update available in fleet · ${comp} ${latest}${latestOn ? ` observed on ${latestOn}` : ""} (this key: ${ver}${seenAgo ? ` · seen ${seenAgo}` : ""}). Update via your package manager or dotfiles.`
+    : `${comp} ${ver} · matches fleet latest${seenAgo ? ` · seen ${seenAgo}` : ""} (observed passively)`;
+  const shortVer = truncate(ver, 18);
+  return `<span class="pill ver${behind ? " behind" : ""}" data-tip="${esc(tip)}"><span class="vc">${esc(comp)}</span><span>${esc(shortVer)}</span>${behind ? '<span class="ver-up" aria-hidden="true">↑</span>' : ""}</span>`;
+}
+
 function haCardHTML(node, wide = false) {
   const id = String(node.id || "hub");
   const role = String(node.role || "unknown").toLowerCase();
@@ -2722,8 +2787,18 @@ function haCardHTML(node, wide = false) {
   const genStr = node.generation != null ? `${node.generation}:${node.seq ?? 0}` : "—";
   const now = Date.now();
   const seenAgo = node.last_seen ? `${duration((now - Date.parse(node.last_seen)) / 1000)} ago` : null;
+  const swVer = node.software_version || (node.isLocal ? state.status?.version : null) || null;
+  const hubLatest = state.peers && !Array.isArray(state.peers) ? state.peers.hub_latest_version : null;
+  const hubLatestOn = state.peers && !Array.isArray(state.peers) ? state.peers.hub_latest_on : null;
+  const hubBehind = Boolean(swVer && hubLatest && compareSemver(swVer, hubLatest) < 0);
 
   const rows = [];
+  if (swVer) {
+    const verVal = hubBehind
+      ? `<span class="ver-wrap" data-tip="${esc(`Update available in cluster · hub ${hubLatestOn || "peer"} is running v${hubLatest} (this hub: v${swVer}). Update via your package manager.`)}">v${esc(swVer)}<span class="ver-up" aria-hidden="true">↑</span></span>`
+      : `v${esc(swVer)}`;
+    rows.push(["version", verVal, hubBehind ? "warn" : ""]);
+  }
   rows.push(["gen:seq", esc(genStr), ""]);
   if (mode === "primary") {
     rows.push(["mirror parity", warnings.length ? `⚠ ${warnings.length} warn` : "✓ ok", warnings.length ? "warn" : "ok"]);
@@ -2942,13 +3017,18 @@ function renderKeys() {
   }
 
   const ro = isStandby();
+  const now = Date.now();
   const isAct = (k) => Number(k.requests_1h ?? 0) > 0 || state.liveClients.has(String(k.name));
   const actCount = keys.filter(isAct).length;
   const idleCount = keys.length - actCount;
   const openCount = keys.filter((k) => Boolean(k.paused ?? k.scope?.paused)).length;
+  const driftCount = keys.reduce(
+    (sum, k) => sum + (Array.isArray(k.versions) ? k.versions.filter((v) => v?.behind).length : 0),
+    0,
+  );
 
   bar.hidden = false;
-  bar.innerHTML = `<span><b>${actCount}</b> active · <b>${idleCount}</b> idle · <b class="${openCount ? "bad" : ""}">${openCount}</b> breaker${openCount === 1 ? "" : "s"} open</span>
+  bar.innerHTML = `<span><b>${actCount}</b> active · <b>${idleCount}</b> idle · <b class="${openCount ? "bad" : ""}">${openCount}</b> breaker${openCount === 1 ? "" : "s"} open${driftCount ? ` · <b class="warn" data-tip="Passive fleet-relative version drift across observed edges and coding CLIs. Hover any ↑ pill for details.">${driftCount}</b> behind` : ""}</span>
     ${idleCount ? `<button class="btn sm ghost" type="button" id="idle-toggle">${state.hideIdleKeys ? `Show all (${keys.length})` : `Hide idle (${idleCount})`}</button>` : ""}`;
   $("idle-toggle")?.addEventListener("click", () => {
     state.hideIdleKeys = !state.hideIdleKeys;
@@ -2994,6 +3074,9 @@ function renderKeys() {
 
       const lampTone = paused ? "red" : tripped ? "amber" : active ? "emerald" : "";
       const rowCls = paused ? "paused" : active ? "" : "idle";
+      const verPills = Array.isArray(entry.versions)
+        ? entry.versions.map((v) => versionPillHTML(v, now)).filter(Boolean).join("")
+        : "";
 
       return `<div class="krow ${rowCls}" data-key="${esc(name)}">
         <span class="lamp ${lampTone}"></span>
@@ -3002,6 +3085,7 @@ function renderKeys() {
           <span class="pill ${scopeBadge.cls}" data-tip="${esc(scopeBadge.tip)}">${esc(scopeBadge.label)}</span>
           ${background ? `<span class="pill warn" data-tip="${esc(bgTip)}">BG</span>` : ""}
           ${tripped && !paused ? `<span class="pill warn" data-tip="${esc(tripped)}">TRIPPED</span>` : ""}
+          ${verPills}
         </div>
         <span class="kc">${counters}</span>
         <button class="breaker" type="button" aria-pressed="${!paused}" aria-label="Circuit breaker for ${esc(name)}" data-key-btn="${esc(name)}" ${busy ? "disabled" : ""} data-tip="${paused ? "Breaker open: key paused (429). Click to unpause." : "Breaker closed: routing live. Click to pause immediately."}">

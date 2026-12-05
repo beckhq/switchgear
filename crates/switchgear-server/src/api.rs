@@ -26,8 +26,9 @@ use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 use switchgear_cluster::{CLUSTER_AUTH_HEADER, ClusterError};
 use switchgear_core::{
-    AccountConfig, AccountCredentials, AccountId, ClientKeyScope, ClusterRole, LiveFlowEvent,
-    OverrideKind, ProviderError, ProviderKind, RoutingPolicy, RoutingRequest, SecretString,
+    AccountConfig, AccountCredentials, AccountId, ClientKeyScope, ClusterRole,
+    ComponentVersionStatus, FleetVersionSummary, LiveFlowEvent, OverrideKind, ParsedVersion,
+    PeerStatus, ProviderError, ProviderKind, RoutingPolicy, RoutingRequest, SecretString,
     TelemetrySnapshot, TemporaryOverride, normalize_tags,
 };
 use switchgear_providers::anthropic_oauth::PkceChallenge;
@@ -139,6 +140,59 @@ fn require_active_writer(state: &HubState) -> Result<(), Box<Response>> {
     ))
 }
 
+/// Returns peer status list from the coordinator (empty when standalone).
+fn current_peers(state: &HubState) -> Vec<PeerStatus> {
+    state
+        .coordinator
+        .as_ref()
+        .map(|c| c.peer_statuses())
+        .unwrap_or_default()
+}
+
+/// Computes fleet-relative version status per client key plus the aggregate fleet drift summary.
+fn fleet_version_snapshot(
+    state: &HubState,
+) -> (
+    std::collections::BTreeMap<String, Vec<ComponentVersionStatus>>,
+    FleetVersionSummary,
+) {
+    let peers = current_peers(state);
+    state
+        .telemetry()
+        .fleet_version_statuses(state.node_id(), env!("CARGO_PKG_VERSION"), &peers)
+}
+
+/// Returns `(latest_version, latest_on)` across this hub and all reachable peers reporting a version.
+fn latest_hub_version(state: &HubState, peers: &[PeerStatus]) -> Option<(String, String)> {
+    let mut best: Option<(ParsedVersion, String, String)> = None;
+    let mut consider = |raw_ver: &str, node_id: &str| {
+        let Some(parsed) = ParsedVersion::parse(raw_ver) else {
+            return;
+        };
+        let normalized = parsed.as_str().to_string();
+        match &mut best {
+            None => best = Some((parsed, normalized, node_id.to_string())),
+            Some((cur_p, cur_raw, cur_node)) => {
+                let cmp = parsed.cmp(cur_p);
+                if cmp.is_gt() || (cmp.is_eq() && node_id < cur_node.as_str()) {
+                    *cur_p = parsed;
+                    *cur_raw = normalized;
+                    *cur_node = node_id.to_string();
+                }
+            }
+        }
+    };
+    consider(env!("CARGO_PKG_VERSION"), state.node_id());
+    for peer in peers {
+        if peer.reachable
+            && let Some(ver) = peer.software_version.as_deref()
+        {
+            consider(ver, &peer.id);
+        }
+    }
+    best.map(|(_, ver, node)| (ver, node))
+}
+
 // ----- status & accounts -----------------------------------------------------
 
 async fn status(State(state): State<Arc<HubState>>) -> Json<Value> {
@@ -157,6 +211,7 @@ async fn status(State(state): State<Arc<HubState>>) -> Json<Value> {
         .coordinator
         .as_ref()
         .and_then(|c| c.active_primary_url());
+    let (_, fleet_versions) = fleet_version_snapshot(&state);
     Json(json!({
         "role": state.role(),
         "node_id": state.node_id(),
@@ -176,6 +231,7 @@ async fn status(State(state): State<Arc<HubState>>) -> Json<Value> {
         "oauth_login_enabled": state.login_provider.has_oauth_client_id(),
         "oauth_refresh_providers": state.oauth_refresh_providers(),
         "mirror_warnings": state.mirror_warnings(),
+        "fleet_versions": fleet_versions,
         "reserve_enabled": state.config.routing.reserve.enabled,
         "reserve": &state.config.routing.reserve,
         "oracle_roles": effective_oracle_roles(&state.config.oracle)
@@ -813,6 +869,15 @@ async fn recommend(
     let Some(caller) = auth::client_caller(&state, &headers) else {
         return unauthorized();
     };
+    let (obs_name, obs_scope, obs_restricted) = caller.telemetry_identity();
+    crate::proxy::observe_client_versions(
+        &state,
+        &obs_name,
+        &obs_scope,
+        obs_restricted,
+        &headers,
+        None,
+    );
     let body: RecommendBody = match parse_json(&body) {
         Ok(b) => b,
         Err(r) => return *r,
@@ -952,7 +1017,14 @@ async fn events(State(state): State<Arc<HubState>>) -> Json<Value> {
 
 async fn telemetry(State(state): State<Arc<HubState>>) -> Json<TelemetrySnapshot> {
     let accounts = state.store.list_accounts();
-    Json(state.telemetry().snapshot(&accounts, Utc::now()))
+    let peers = current_peers(&state);
+    Json(state.telemetry().snapshot_with_fleet(
+        &accounts,
+        state.node_id(),
+        env!("CARGO_PKG_VERSION"),
+        &peers,
+        Utc::now(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1048,12 +1120,22 @@ async fn peers(State(state): State<Arc<HubState>>) -> Json<Value> {
         "reachable": true,
         "generation": version.generation,
         "seq": version.seq,
+        "software_version": env!("CARGO_PKG_VERSION"),
     });
     let (peers, primary_url) = match &state.coordinator {
         Some(c) => (c.peer_statuses(), c.active_primary_url()),
         None => (Vec::new(), None),
     };
-    Json(json!({ "local": local, "peers": peers, "primary_url": primary_url }))
+    let (hub_latest_version, hub_latest_on) = latest_hub_version(&state, &peers)
+        .map(|(v, n)| (Some(v), Some(n)))
+        .unwrap_or((None, None));
+    Json(json!({
+        "local": local,
+        "peers": peers,
+        "primary_url": primary_url,
+        "hub_latest_version": hub_latest_version,
+        "hub_latest_on": hub_latest_on,
+    }))
 }
 
 async fn failback(State(state): State<Arc<HubState>>) -> Response {
@@ -1603,6 +1685,7 @@ fn key_entry_json(
     state: &HubState,
     name: &str,
     scope: &ClientKeyScope,
+    versions: &[ComponentVersionStatus],
     now: chrono::DateTime<Utc>,
 ) -> Value {
     let status = state.breakers().status(name, scope, now);
@@ -1616,20 +1699,29 @@ fn key_entry_json(
         "requests_1h": status.requests_1h,
         "tokens_1h": status.tokens_1h,
         "tripped": status.tripped,
+        "versions": versions,
     })
 }
 
 /// `GET /api/v1/keys`: names (`keys`, kept for older clients) and each key's scope plus
-/// live circuit-breaker state (`entries`). Never values.
+/// live circuit-breaker state and passively observed versions (`entries`). Never values.
 async fn list_keys(State(state): State<Arc<HubState>>) -> Json<Value> {
     let now = Utc::now();
     let summaries = state.store.client_key_summaries();
+    let (per_client, fleet_versions) = fleet_version_snapshot(&state);
     let names: Vec<&str> = summaries.iter().map(|(name, _)| name.as_str()).collect();
     let entries: Vec<Value> = summaries
         .iter()
-        .map(|(name, scope)| key_entry_json(&state, name, scope, now))
+        .map(|(name, scope)| {
+            let versions = per_client.get(name).map(Vec::as_slice).unwrap_or(&[]);
+            key_entry_json(&state, name, scope, versions, now)
+        })
         .collect();
-    Json(json!({ "keys": names, "entries": entries }))
+    Json(json!({
+        "keys": names,
+        "entries": entries,
+        "fleet_versions": fleet_versions,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1779,7 +1871,16 @@ async fn update_key(
         Ok(updated) => {
             state.push_snapshot_soon();
             tracing::info!(name, scope = %updated.summary(), "client key scope updated");
-            Json(key_entry_json(&state, &name, &updated, Utc::now())).into_response()
+            let (per_client, _) = fleet_version_snapshot(&state);
+            let versions = per_client.get(&name).map(Vec::as_slice).unwrap_or(&[]);
+            Json(key_entry_json(
+                &state,
+                &name,
+                &updated,
+                versions,
+                Utc::now(),
+            ))
+            .into_response()
         }
         Err(e) => store_error(e),
     }

@@ -209,6 +209,7 @@ async fn work_scoped_key_never_touches_the_personal_account() {
                 "requests_1h": 0,
                 "tokens_1h": 0,
                 "tripped": null,
+                "versions": [],
             },
             {
                 "name": "work-laptop",
@@ -220,6 +221,7 @@ async fn work_scoped_key_never_touches_the_personal_account() {
                 "requests_1h": 0,
                 "tokens_1h": 0,
                 "tripped": null,
+                "versions": [],
             },
         ])
     );

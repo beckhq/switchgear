@@ -5,8 +5,10 @@ use std::collections::{BTreeMap, VecDeque};
 
 use chrono::{DateTime, Duration, Utc};
 use switchgear_core::{
-    AccountId, AccountRecord, AccountTelemetry, CalibratedCapacity, ClientActivity, QuotaSnapshot,
-    TelemetrySnapshot, UsageMetrics, UsageTotals,
+    AccountId, AccountRecord, AccountTelemetry, CalibratedCapacity, ClientActivity,
+    ComponentVersionStatus, FleetComponentSummary, FleetVersionSummary, ObservedVersion,
+    ParsedVersion, PeerStatus, QuotaSnapshot, TelemetrySnapshot, UsageMetrics, UsageTotals,
+    sanitize_version,
 };
 
 /// EWMA smoothing factor for time-to-first-token latency (`ttft_ms_ewma`).
@@ -33,6 +35,8 @@ pub const MAX_RECENT_TTFT_SAMPLES: usize = 512;
 pub const TTFT_HISTOGRAM_BIN_MS: u64 = 200;
 /// Number of fixed TTFT histogram bins.
 pub const TTFT_HISTOGRAM_BINS: usize = 16;
+/// Cap on distinct passively observed components stored per client key.
+const MAX_VERSIONS_PER_CLIENT: usize = 16;
 
 const TOKENS_PER_MTOK: f64 = 1_000_000.0;
 
@@ -211,6 +215,7 @@ struct ClientState {
     last_model: Option<String>,
     last_account: Option<AccountId>,
     metrics: UsageMetrics,
+    versions: BTreeMap<String, ObservedVersion>,
 }
 
 impl ClientState {
@@ -223,10 +228,32 @@ impl ClientState {
             last_model: None,
             last_account: None,
             metrics: UsageMetrics::default(),
+            versions: BTreeMap::new(),
         }
     }
 
-    fn to_activity(&self) -> ClientActivity {
+    fn record_version(&mut self, component: &str, version: String, now: DateTime<Utc>) {
+        if let Some(existing) = self.versions.get_mut(component) {
+            if now >= existing.last_seen {
+                existing.version = version;
+                existing.last_seen = now;
+            }
+            return;
+        }
+        if self.versions.len() >= MAX_VERSIONS_PER_CLIENT {
+            return;
+        }
+        self.versions.insert(
+            component.to_string(),
+            ObservedVersion {
+                component: component.to_string(),
+                version,
+                last_seen: now,
+            },
+        );
+    }
+
+    fn to_activity(&self, versions: Vec<ComponentVersionStatus>) -> ClientActivity {
         ClientActivity {
             client_name: self.client_name.clone(),
             scope_summary: self.scope_summary.clone(),
@@ -238,6 +265,7 @@ impl ClientState {
             tokens_total: self.metrics.total_tokens(),
             cache_hit_rate: self.metrics.cache_hit_rate(),
             estimated_api_cost_usd: self.metrics.estimated_api_cost_usd,
+            versions,
         }
     }
 }
@@ -475,8 +503,228 @@ impl TelemetryTracker {
         self.burn_samples.get(account_id)
     }
 
+    /// Passively record observed edge and/or coding-agent CLI versions for a client key.
+    ///
+    /// Does not modify token or request counters so control-plane or non-2xx requests still
+    /// update version visibility without skewing usage metrics.
+    pub fn record_client_versions(
+        &mut self,
+        client_name: &str,
+        scope_summary: &str,
+        restricted: bool,
+        edge_version: Option<&str>,
+        cli: Option<(&str, &str)>,
+        now: DateTime<Utc>,
+    ) {
+        let edge_ver = edge_version.and_then(sanitize_version);
+        let cli_ver = cli.and_then(|(comp, ver)| {
+            let comp = comp.trim();
+            (!comp.is_empty()).then(|| sanitize_version(ver).map(|v| (comp.to_string(), v)))?
+        });
+        if edge_ver.is_none() && cli_ver.is_none() {
+            return;
+        }
+        let client = self
+            .clients
+            .entry(client_name.to_string())
+            .or_insert_with(|| {
+                ClientState::new(
+                    client_name.to_string(),
+                    scope_summary.to_string(),
+                    restricted,
+                )
+            });
+        if client.last_seen.is_none_or(|prev| now >= prev) {
+            client.scope_summary = scope_summary.to_string();
+            client.restricted = restricted;
+        }
+        if let Some(ver) = edge_ver {
+            client.record_version("edge", ver, now);
+        }
+        if let Some((comp, ver)) = cli_ver {
+            client.record_version(&comp, ver, now);
+        }
+    }
+
+    /// Computes fleet-relative version statuses for every observed client key plus an
+    /// aggregate fleet drift summary across hubs, edges, and agent CLIs.
+    pub fn fleet_version_statuses(
+        &self,
+        hub_id: &str,
+        hub_version: &str,
+        peers: &[PeerStatus],
+    ) -> (
+        BTreeMap<String, Vec<ComponentVersionStatus>>,
+        FleetVersionSummary,
+    ) {
+        let mut best: BTreeMap<String, (ParsedVersion, String, String)> = BTreeMap::new();
+        let consider = |best: &mut BTreeMap<String, (ParsedVersion, String, String)>,
+                        component: &str,
+                        raw_ver: &str,
+                        source: &str| {
+            let Some(parsed) = ParsedVersion::parse(raw_ver) else {
+                return;
+            };
+            let normalized = parsed.as_str().to_string();
+            match best.get_mut(component) {
+                None => {
+                    best.insert(
+                        component.to_string(),
+                        (parsed, normalized, source.to_string()),
+                    );
+                }
+                Some((cur_parsed, cur_raw, cur_src)) => {
+                    let cmp = parsed.cmp(cur_parsed);
+                    if cmp.is_gt() || (cmp.is_eq() && source < cur_src.as_str()) {
+                        *cur_parsed = parsed;
+                        *cur_raw = normalized;
+                        *cur_src = source.to_string();
+                    }
+                }
+            }
+        };
+
+        // Hubs seed both "hub" and the baseline for "edge" so edges trailing a freshly
+        // upgraded hub show drift immediately.
+        let mut hub_versions: Vec<(&str, &str)> = Vec::new();
+        if ParsedVersion::parse(hub_version).is_some() {
+            hub_versions.push((hub_id, hub_version));
+            consider(&mut best, "hub", hub_version, hub_id);
+            consider(&mut best, "edge", hub_version, hub_id);
+        }
+        for peer in peers {
+            if !peer.reachable {
+                continue;
+            }
+            if let Some(ver) = peer.software_version.as_deref()
+                && ParsedVersion::parse(ver).is_some()
+            {
+                hub_versions.push((peer.id.as_str(), ver));
+                consider(&mut best, "hub", ver, &peer.id);
+                consider(&mut best, "edge", ver, &peer.id);
+            }
+        }
+
+        // Fold in all passively observed client versions.
+        for (client_name, client) in &self.clients {
+            for obs in client.versions.values() {
+                consider(&mut best, &obs.component, &obs.version, client_name);
+            }
+        }
+
+        // Evaluate per-client version statuses and track per-component counts.
+        let mut per_client: BTreeMap<String, Vec<ComponentVersionStatus>> = BTreeMap::new();
+        let mut component_counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+
+        for (client_name, client) in &self.clients {
+            if client.versions.is_empty() {
+                continue;
+            }
+            let mut list: Vec<ComponentVersionStatus> = client
+                .versions
+                .values()
+                .map(|obs| {
+                    let parsed = ParsedVersion::parse(&obs.version);
+                    let (behind, latest_in_fleet, latest_on) =
+                        match (parsed, best.get(&obs.component)) {
+                            (Some(p), Some((best_p, best_raw, best_src))) if p < *best_p => {
+                                (true, Some(best_raw.clone()), Some(best_src.clone()))
+                            }
+                            _ => (false, None, None),
+                        };
+                    let counts = component_counts.entry(obs.component.clone()).or_default();
+                    counts.0 += 1;
+                    if behind {
+                        counts.1 += 1;
+                    }
+                    ComponentVersionStatus {
+                        component: obs.component.clone(),
+                        version: obs.version.clone(),
+                        last_seen: obs.last_seen,
+                        latest_in_fleet,
+                        latest_on,
+                        behind,
+                    }
+                })
+                .collect();
+            // Show "edge" first when present, then agent CLIs alphabetically.
+            list.sort_by(|a, b| {
+                let a_edge = a.component == "edge";
+                let b_edge = b.component == "edge";
+                b_edge
+                    .cmp(&a_edge)
+                    .then_with(|| a.component.cmp(&b.component))
+            });
+            per_client.insert(client_name.clone(), list);
+        }
+
+        let mut summary_components = Vec::new();
+        let mut behind_total = 0usize;
+
+        // Include hub cluster drift summary when 2+ hubs report software versions.
+        if hub_versions.len() >= 2
+            && let Some((best_p, best_raw, best_src)) = best.get("hub")
+        {
+            let hub_behind = hub_versions
+                .iter()
+                .filter(|(_, ver)| ParsedVersion::parse(ver).is_some_and(|p| p < *best_p))
+                .count();
+            behind_total += hub_behind;
+            summary_components.push(FleetComponentSummary {
+                component: "hub".to_string(),
+                latest_version: best_raw.clone(),
+                latest_on: best_src.clone(),
+                observed_count: hub_versions.len(),
+                behind_count: hub_behind,
+            });
+        }
+
+        // Order "edge" before CLI components for readability.
+        let mut client_comp_names: Vec<String> = component_counts.keys().cloned().collect();
+        client_comp_names.sort_by(|a, b| {
+            let a_edge = a == "edge";
+            let b_edge = b == "edge";
+            b_edge.cmp(&a_edge).then_with(|| a.cmp(b))
+        });
+        for comp in client_comp_names {
+            if let (Some(&(observed_count, behind_count)), Some((_, best_raw, best_src))) =
+                (component_counts.get(&comp), best.get(&comp))
+            {
+                behind_total += behind_count;
+                summary_components.push(FleetComponentSummary {
+                    component: comp,
+                    latest_version: best_raw.clone(),
+                    latest_on: best_src.clone(),
+                    observed_count,
+                    behind_count,
+                });
+            }
+        }
+
+        (
+            per_client,
+            FleetVersionSummary {
+                components: summary_components,
+                behind_total,
+            },
+        )
+    }
+
     /// Build a complete telemetry snapshot with normalized empirical capacity estimates.
     pub fn snapshot(&self, accounts: &[AccountRecord], now: DateTime<Utc>) -> TelemetrySnapshot {
+        self.snapshot_with_fleet(accounts, "hub", env!("CARGO_PKG_VERSION"), &[], now)
+    }
+
+    /// Build a complete telemetry snapshot including fleet-relative version drift across
+    /// hubs, edges, and passively observed agent CLIs.
+    pub fn snapshot_with_fleet(
+        &self,
+        accounts: &[AccountRecord],
+        hub_id: &str,
+        hub_version: &str,
+        peers: &[PeerStatus],
+        now: DateTime<Utc>,
+    ) -> TelemetrySnapshot {
         // Compute median `tokens_per_pct / configured_capacity` ratio across calibrated accounts
         // so `observed_weight` stays anchored to the pool's configured capacity scale.
         let mut ratios: Vec<f64> = accounts
@@ -559,10 +807,15 @@ impl TelemetryTracker {
             });
         }
 
+        let (mut client_versions, fleet_versions) =
+            self.fleet_version_statuses(hub_id, hub_version, peers);
         let clients = self
             .clients
             .values()
-            .map(ClientState::to_activity)
+            .map(|c| {
+                let versions = client_versions.remove(&c.client_name).unwrap_or_default();
+                c.to_activity(versions)
+            })
             .collect();
 
         let current_hour = now.timestamp().div_euclid(3600);
@@ -608,6 +861,7 @@ impl TelemetryTracker {
             ttft_histogram_ms,
             ttft_p50_ms,
             ttft_p95_ms,
+            fleet_versions,
         }
     }
 }
@@ -807,5 +1061,106 @@ mod multi_provider_pricing_tests {
             assert!(cost > 0.0, "{model}: cost={cost}");
             assert!(savings > 0.0, "{model}: savings={savings}");
         }
+    }
+}
+
+#[cfg(test)]
+mod fleet_version_drift_tests {
+    use super::*;
+    use chrono::TimeZone;
+    use switchgear_core::ClusterRole;
+
+    #[test]
+    fn computes_fleet_relative_drift_across_hubs_edges_and_clis() {
+        let mut tracker = TelemetryTracker::new();
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 5, 12, 0, 0).unwrap();
+        let t2 = t1 + Duration::minutes(5);
+        let t_old = t1 - Duration::minutes(10);
+
+        // Laptop runs older edge + older codex alpha + current claude.
+        tracker.record_client_versions(
+            "laptop-a",
+            "all",
+            false,
+            Some("0.2.1"),
+            Some(("codex", "0.164.0-alpha.11.1")),
+            t1,
+        );
+        tracker.record_client_versions(
+            "laptop-a",
+            "all",
+            false,
+            None,
+            Some(("claude", "2.1.12")),
+            t2,
+        );
+        // Out-of-order older packet must not clobber newer version.
+        tracker.record_client_versions(
+            "laptop-a",
+            "all",
+            false,
+            Some("0.2.0"),
+            Some(("claude", "2.0.0")),
+            t_old,
+        );
+
+        // Workstation runs current edge + newer codex release.
+        tracker.record_client_versions(
+            "workstation-b",
+            "all",
+            false,
+            Some("0.2.2"),
+            Some(("codex", "0.174.0")),
+            t2,
+        );
+
+        let peers = vec![PeerStatus {
+            id: "hub-standby".into(),
+            url: "http://127.0.0.1:9002".into(),
+            role: ClusterRole::Standby,
+            reachable: true,
+            generation: 1,
+            seq: 1,
+            last_seen: Some(t2),
+            rtt_ms: Some(4),
+            sync_lag_ms: Some(0),
+            oauth_refresh_providers: None,
+            software_version: Some("0.2.1".into()),
+        }];
+
+        let (per_client, summary) = tracker.fleet_version_statuses("hub-primary", "0.2.2", &peers);
+
+        let laptop = &per_client["laptop-a"];
+        assert_eq!(laptop.len(), 3);
+        // "edge" is sorted first.
+        assert_eq!(laptop[0].component, "edge");
+        assert_eq!(laptop[0].version, "0.2.1");
+        assert!(laptop[0].behind);
+        assert_eq!(laptop[0].latest_in_fleet.as_deref(), Some("0.2.2"));
+        assert_eq!(laptop[0].latest_on.as_deref(), Some("hub-primary"));
+
+        assert_eq!(laptop[1].component, "claude");
+        assert_eq!(laptop[1].version, "2.1.12");
+        assert!(!laptop[1].behind);
+
+        assert_eq!(laptop[2].component, "codex");
+        assert_eq!(laptop[2].version, "0.164.0-alpha.11.1");
+        assert!(laptop[2].behind);
+        assert_eq!(laptop[2].latest_in_fleet.as_deref(), Some("0.174.0"));
+        assert_eq!(laptop[2].latest_on.as_deref(), Some("workstation-b"));
+
+        let ws = &per_client["workstation-b"];
+        assert!(ws.iter().all(|v| !v.behind));
+
+        // 1 behind hub + 1 behind edge + 1 behind codex = 3 total.
+        assert_eq!(summary.behind_total, 3);
+        let hub_comp = summary
+            .components
+            .iter()
+            .find(|c| c.component == "hub")
+            .unwrap();
+        assert_eq!(hub_comp.latest_version, "0.2.2");
+        assert_eq!(hub_comp.latest_on, "hub-primary");
+        assert_eq!(hub_comp.behind_count, 1);
     }
 }

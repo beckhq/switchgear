@@ -30,6 +30,9 @@ pub struct NodeInfo {
     /// Providers for which this node has OAuth refresh configured (non-secret capability flags).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_refresh_providers: Option<Vec<ProviderKind>>,
+    /// Switchgear binary version running on this node (e.g. `"0.2.2"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

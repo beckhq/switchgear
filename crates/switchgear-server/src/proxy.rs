@@ -3,7 +3,7 @@
 use crate::auth;
 use crate::error::{bad_request, json_error, unauthorized};
 use crate::state::HubState;
-use crate::{FORWARDED_HEADER, NODE_HEADER, PROVIDER_HEADER, SESSION_HEADER};
+use crate::{EDGE_VERSION_HEADER, FORWARDED_HEADER, NODE_HEADER, PROVIDER_HEADER, SESSION_HEADER};
 use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, State};
@@ -37,7 +37,7 @@ use std::time::Instant;
 use switchgear_core::{
     AccountCredentials, AccountId, AccountRecord, ClusterRole, LiveFlowEvent, ModelInfo,
     ProviderAdapter, ProviderError, ProviderKind, ProxyBodyStream, ProxyRequest, ProxyResponse,
-    QuotaSnapshot, RoutingRequest, WindowStatus,
+    QuotaSnapshot, RoutingRequest, WindowStatus, extract_client_cli,
 };
 use switchgear_providers::{
     FALLBACK_MODELS, GEMINI_FALLBACK_MODELS, OPENAI_FALLBACK_MODELS, OPENROUTER_FALLBACK_MODELS,
@@ -370,6 +370,36 @@ fn resolve_route_target(
     }
 }
 
+/// Passively records observed edge and coding-agent CLI versions for a client key.
+/// Never reads credentials, never makes network calls, and ignores generic HTTP libraries.
+pub(crate) fn observe_client_versions(
+    state: &HubState,
+    client_name: &str,
+    scope_summary: &str,
+    restricted: bool,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) {
+    let edge_version = headers
+        .get(EDGE_VERSION_HEADER)
+        .and_then(|v| v.to_str().ok());
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+    let cli = extract_client_cli(user_agent, query);
+    if edge_version.is_none() && cli.is_none() {
+        return;
+    }
+    state.telemetry().record_client_versions(
+        client_name,
+        scope_summary,
+        restricted,
+        edge_version,
+        cli.as_ref().map(|(c, v)| (c.as_str(), v.as_str())),
+        Utc::now(),
+    );
+}
+
 /// Transparent Pass-Through Mode: forwards an unmodified local CLI request straight to the
 /// upstream provider using the caller's own `Authorization` / `x-api-key` / `x-goog-api-key`
 /// headers without storing or logging them, while capturing full TTFT, prompt-cache, quota,
@@ -382,6 +412,15 @@ async fn serve_passthrough(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let query = path_and_query.split_once('?').map(|(_, q)| q);
+    observe_client_versions(
+        state,
+        PASSTHROUGH_CLIENT_NAME,
+        PASSTHROUGH_ACCOUNT_ID,
+        false,
+        &headers,
+        query,
+    );
     let parsed_body = serde_json::from_slice::<Value>(&body).ok();
     let accounts = state.store.list_accounts();
     let (provider, model, upstream_path_and_query) = match resolve_route_target(
@@ -559,6 +598,15 @@ async fn serve_locally(
     };
 
     let (client_name, scope_summary, restricted) = caller.telemetry_identity();
+    let query = upstream_path_and_query.split_once('?').map(|(_, q)| q);
+    observe_client_versions(
+        state,
+        &client_name,
+        &scope_summary,
+        restricted,
+        &headers,
+        query,
+    );
     let background = matches!(caller, auth::Caller::Client { scope, .. } if scope.background);
     let prev_bound = session_key
         .as_deref()
@@ -1388,10 +1436,29 @@ pub(crate) async fn list_models(
         {
             return resp;
         }
+        let (client_name, scope_summary, restricted) = caller.telemetry_identity();
+        observe_client_versions(
+            &state,
+            &client_name,
+            &scope_summary,
+            restricted,
+            &headers,
+            uri.query(),
+        );
         if let Some(resp) = try_proxy_codex_models(&state, &caller, &path_and_query, &headers).await
         {
             return resp;
         }
+    } else {
+        let (client_name, scope_summary, restricted) = caller.telemetry_identity();
+        observe_client_versions(
+            &state,
+            &client_name,
+            &scope_summary,
+            restricted,
+            &headers,
+            uri.query(),
+        );
     }
     let accounts = state.store.list_accounts();
     let data: Vec<Value> = model_infos_for_accounts(&accounts)

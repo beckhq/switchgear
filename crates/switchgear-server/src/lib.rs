@@ -41,6 +41,9 @@ pub const FORWARDED_HEADER: &str = "x-switchgear-forwarded-by";
 pub const SESSION_HEADER: &str = "x-switchgear-session";
 /// Optional client-supplied provider override for OpenAI-wire routes (`/v1/responses`, `/v1/chat/completions`).
 pub const PROVIDER_HEADER: &str = "x-switchgear-provider";
+/// Request header an Edge forwarder attaches so hubs can passively track edge binary drift.
+/// Stripped automatically before forwarding upstream to providers.
+pub const EDGE_VERSION_HEADER: &str = "x-switchgear-edge-version";
 /// Largest request body accepted on proxy routes (long contexts with images).
 pub const MAX_PROXY_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// How long an edge (or a Standby forwarding to its Primary) waits for a hub's response

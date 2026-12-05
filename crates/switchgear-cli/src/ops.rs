@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use switchgear_core::{
-    AccountConfig, AccountCredentials, AccountId, ClientKeyScope, ClusterRole, ProviderKind,
-    SecretString, SwitchgearConfig, normalize_tags,
+    AccountConfig, AccountCredentials, AccountId, ClientKeyScope, ClusterRole,
+    ComponentVersionStatus, ProviderKind, SecretString, SwitchgearConfig, compare_versions,
+    normalize_tags,
 };
 use switchgear_providers::anthropic_oauth::PkceChallenge;
 use switchgear_providers::{AnthropicProvider, parse_codex_auth_json};
@@ -174,10 +175,11 @@ pub async fn status(config_path: &Path, json_out: bool, url: Option<&str>) -> Re
         ""
     };
     println!(
-        "{} {} ({})  policy {}  gen:seq {}:{}  accounts {}/{} active  affinity {}{}",
+        "{} {} ({})  v{}  policy {}  gen:seq {}:{}  accounts {}/{} active  affinity {}{}",
         api.base(),
         status["node_id"].as_str().unwrap_or("?"),
         status["role"].as_str().unwrap_or("?"),
+        status["version"].as_str().unwrap_or("?"),
         status["policy"].as_str().unwrap_or("?"),
         status["generation"],
         status["seq"],
@@ -190,6 +192,9 @@ pub async fn status(config_path: &Path, json_out: bool, url: Option<&str>) -> Re
         for w in warnings.iter().filter_map(Value::as_str) {
             println!("WARNING: {w}");
         }
+    }
+    if let Some(drift_line) = format_fleet_drift_summary(&status["fleet_versions"]) {
+        println!("{drift_line}");
     }
     let now = chrono::Utc::now();
     println!(
@@ -746,6 +751,7 @@ pub fn render_key_list(keys: &[(String, ClientKeyScope)]) -> Vec<String> {
             tokens_1h: 0,
             tripped: None,
             live_metrics: false,
+            versions: Vec::new(),
         })
         .collect();
     render_key_rows(&rows)
@@ -758,6 +764,45 @@ struct KeyListRow {
     tokens_1h: u64,
     tripped: Option<String>,
     live_metrics: bool,
+    versions: Vec<ComponentVersionStatus>,
+}
+
+fn format_fleet_drift_summary(fleet_versions: &Value) -> Option<String> {
+    let behind_total = fleet_versions["behind_total"].as_u64().unwrap_or(0);
+    if behind_total == 0 {
+        return None;
+    }
+    let parts: Vec<String> = fleet_versions["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["behind_count"].as_u64().unwrap_or(0) > 0)
+        .filter_map(|c| {
+            let comp = c["component"].as_str()?;
+            let latest = c["latest_version"].as_str()?;
+            let on = c["latest_on"].as_str()?;
+            let behind = c["behind_count"].as_u64().unwrap_or(0);
+            Some(format!("{comp} ({behind} behind ↑ {latest} on {on})"))
+        })
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("Fleet drift: {}", parts.join(", ")))
+}
+
+fn format_version_tag(v: &ComponentVersionStatus) -> String {
+    if v.behind {
+        match (v.latest_in_fleet.as_deref(), v.latest_on.as_deref()) {
+            (Some(latest), Some(on)) => {
+                format!("{} {} ↑ {} ({on})", v.component, v.version, latest)
+            }
+            (Some(latest), None) => format!("{} {} ↑ {}", v.component, v.version, latest),
+            _ => format!("{} {}", v.component, v.version),
+        }
+    } else {
+        format!("{} {}", v.component, v.version)
+    }
 }
 
 fn scope_visibility_summary(scope: &ClientKeyScope) -> String {
@@ -800,6 +845,8 @@ fn key_rows_from_api(body: &Value) -> Vec<KeyListRow> {
                     scope.max_tokens_per_hour = Some(cap);
                 }
                 let live_metrics = e.get("requests_1h").is_some() || e.get("tokens_1h").is_some();
+                let versions: Vec<ComponentVersionStatus> =
+                    serde_json::from_value(e["versions"].clone()).unwrap_or_default();
                 Some(KeyListRow {
                     name,
                     scope,
@@ -807,6 +854,7 @@ fn key_rows_from_api(body: &Value) -> Vec<KeyListRow> {
                     tokens_1h: e["tokens_1h"].as_u64().unwrap_or(0),
                     tripped: e["tripped"].as_str().map(str::to_string),
                     live_metrics,
+                    versions,
                 })
             })
             .collect();
@@ -820,6 +868,7 @@ fn key_rows_from_api(body: &Value) -> Vec<KeyListRow> {
             tokens_1h: 0,
             tripped: None,
             live_metrics: false,
+            versions: Vec::new(),
         })
         .collect()
 }
@@ -859,6 +908,10 @@ fn render_key_rows(rows: &[KeyListRow]) -> Vec<String> {
                 && !row.scope.paused
             {
                 line.push_str(&format!("  TRIPPED({reason})"));
+            }
+            if !row.versions.is_empty() {
+                let tags: Vec<String> = row.versions.iter().map(format_version_tag).collect();
+                line.push_str(&format!("  [{}]", tags.join(", ")));
             }
             line
         })
@@ -1499,10 +1552,30 @@ pub async fn peer_status(config_path: &Path, json_out: bool) -> Result<()> {
             "peers": peers["peers"],
         }));
     }
+    let local_ver = local["software_version"]
+        .as_str()
+        .or_else(|| status["version"].as_str());
+    let latest_hub_ver = peers["hub_latest_version"].as_str();
+    let latest_hub_on = peers["hub_latest_on"].as_str();
+    let format_hub_ver = |ver: Option<&str>| -> String {
+        let Some(v) = ver else {
+            return "v?".to_string();
+        };
+        if let Some(latest) = latest_hub_ver
+            && compare_versions(v, latest).is_some_and(std::cmp::Ordering::is_lt)
+        {
+            return match latest_hub_on {
+                Some(on) => format!("v{v} ↑ v{latest} ({on})"),
+                None => format!("v{v} ↑ v{latest}"),
+            };
+        }
+        format!("v{v}")
+    };
     println!(
-        "{} ({})  gen:seq {}:{}",
+        "{} ({})  {}  gen:seq {}:{}",
         local["id"].as_str().unwrap_or("?"),
         local["role"].as_str().unwrap_or("?"),
+        format_hub_ver(local_ver),
         local["generation"],
         local["seq"]
     );
@@ -1512,7 +1585,7 @@ pub async fn peer_status(config_path: &Path, json_out: bool) -> Result<()> {
     }
     for p in list {
         println!(
-            "  {:<16} {:<8} {:<11} gen:seq {}:{}  lag {}  {}",
+            "  {:<16} {:<8} {:<11} {:<10} gen:seq {}:{}  lag {}  {}",
             p["id"].as_str().unwrap_or("?"),
             p["role"].as_str().unwrap_or("?"),
             if p["reachable"] == true {
@@ -1520,6 +1593,7 @@ pub async fn peer_status(config_path: &Path, json_out: bool) -> Result<()> {
             } else {
                 "UNREACHABLE"
             },
+            format_hub_ver(p["software_version"].as_str()),
             p["generation"],
             p["seq"],
             p["sync_lag_ms"]

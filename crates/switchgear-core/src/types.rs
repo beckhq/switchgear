@@ -534,6 +534,9 @@ pub struct PeerStatus {
     /// Providers for which this peer has OAuth token refresh configured (non-secret capability flags).
     #[serde(default)]
     pub oauth_refresh_providers: Option<Vec<ProviderKind>>,
+    /// Switchgear binary version reported by this peer (e.g. `"0.2.2"`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software_version: Option<String>,
 }
 
 #[cfg(test)]

@@ -164,6 +164,7 @@ impl ClusterCoordinator {
                         rtt_ms: None,
                         sync_lag_ms: None,
                         oauth_refresh_providers: None,
+                        software_version: None,
                     },
                 )
             })
@@ -784,6 +785,7 @@ impl ClusterCoordinator {
             priority: self.config.priority,
             version: self.store.cluster_version(),
             oauth_refresh_providers: inner.oauth_refresh_providers.clone(),
+            software_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         }
     }
 
@@ -805,6 +807,7 @@ impl ClusterCoordinator {
             priority: peer.map_or(u32::MAX, |p| p.priority),
             version: snapshot.version,
             oauth_refresh_providers: None,
+            software_version: None,
         }
     }
 
@@ -892,6 +895,7 @@ impl ClusterCoordinator {
                 rtt_ms: None,
                 sync_lag_ms: None,
                 oauth_refresh_providers: None,
+                software_version: None,
             });
         entry.role = info.role;
         entry.reachable = true;
@@ -904,6 +908,9 @@ impl ClusterCoordinator {
         entry.sync_lag_ms = (info.version == local).then_some(0);
         if let Some(providers) = &info.oauth_refresh_providers {
             entry.oauth_refresh_providers = Some(providers.clone());
+        }
+        if let Some(ver) = &info.software_version {
+            entry.software_version = Some(ver.clone());
         }
     }
 
