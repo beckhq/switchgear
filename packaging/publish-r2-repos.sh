@@ -23,6 +23,9 @@ set -euo pipefail
 : "${PKG_GPG_PRIVATE_KEY:?PKG_GPG_PRIVATE_KEY is required}"
 : "${PKG_DIR:?PKG_DIR is required}"
 
+PKG_SLUG="${PKG_SLUG:-switchgear}"
+POOL_PREFIX="${PKG_SLUG:0:1}"
+
 export AWS_DEFAULT_REGION="auto"
 export AWS_EC2_METADATA_DISABLED="true"
 
@@ -55,7 +58,7 @@ s3_cmd() {
 
 REPO="${WORK}/repo"
 mkdir -p \
-  "${REPO}/apt/pool/main/s/switchgear" \
+  "${REPO}/apt/pool/main/${POOL_PREFIX}/${PKG_SLUG}" \
   "${REPO}/apt/dists/stable/main/binary-amd64" \
   "${REPO}/apt/dists/stable/main/binary-arm64" \
   "${REPO}/rpm/packages" \
@@ -71,7 +74,7 @@ s3_cmd sync "${S3}/pacman/aarch64" "${REPO}/pacman/aarch64" --exclude "*" --incl
 # ---- Stage new packages ----
 for f in "${PKG_DIR}"/*.deb; do
   [ -f "$f" ] || continue
-  cp -f "$f" "${REPO}/apt/pool/main/s/switchgear/"
+  cp -f "$f" "${REPO}/apt/pool/main/${POOL_PREFIX}/${PKG_SLUG}/"
 done
 
 for f in "${PKG_DIR}"/*.rpm; do
@@ -121,11 +124,11 @@ for rpm_file in "${REPO}/rpm/packages/"*.rpm; do
   if ! rpm -K "$rpm_file" 2>/dev/null | grep -qi "pgp"; then
     if [ -n "${PKG_GPG_PASSPHRASE:-}" ]; then
       rpm --define "_gpg_name ${KEY_FPR}" \
-          --define "__gpg_sign_cmd %{__gpg} gpg --batch --yes --pinentry-mode loopback --passphrase-file ${WORK}/gpg-pass --no-armor --no-secmem-warning -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}" \
+          --define "__gpg_sign_cmd %{__gpg} --batch --yes --pinentry-mode loopback --passphrase-file ${WORK}/gpg-pass --no-armor -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}" \
           --addsign "$rpm_file"
     else
       rpm --define "_gpg_name ${KEY_FPR}" \
-          --define "__gpg_sign_cmd %{__gpg} gpg --batch --yes --pinentry-mode loopback --passphrase '' --no-armor --no-secmem-warning -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}" \
+          --define "__gpg_sign_cmd %{__gpg} --batch --yes --pinentry-mode loopback --passphrase '' --no-armor -u %{_gpg_name} -sbo %{__signature_filename} %{__plaintext_filename}" \
           --addsign "$rpm_file"
     fi
   fi
@@ -200,7 +203,7 @@ s3_cmd cp "${WORK}/gpg.asc" "${S3}/gpg.asc" \
   --cache-control "public, max-age=3600" --only-show-errors
 
 if [ -n "${INSTALL_SH_PATH:-}" ] && [ -f "${INSTALL_SH_PATH}" ]; then
-  s3_cmd cp "${INSTALL_SH_PATH}" "${S3}/switchgear/install.sh" \
+  s3_cmd cp "${INSTALL_SH_PATH}" "${S3}/${PKG_SLUG}/install.sh" \
     --content-type "text/x-shellscript; charset=utf-8" \
     --cache-control "public, max-age=300" --only-show-errors
 fi
