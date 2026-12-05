@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="532" viewBox="0 0 820 532" role="img" aria-label="switchgear CLI route explain, capacity oracle, and HA failover drill">
+  <defs>
+    <style>
+      .m { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; }
+      .b { font-weight: 700; }
+      .sm { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; }
+    </style>
+  </defs>
+  <rect x="0.5" y="0.5" width="819" height="531" rx="12" fill="#0b0e12" stroke="#252b35" stroke-width="1"/>
+  <path d="M 1 12 Q 1 1 12 1 L 808 1 Q 819 1 819 12 L 819 34 L 1 34 Z" fill="#13171e"/>
+  <line x1="1" y1="34" x2="819" y2="34" stroke="#252b35" stroke-width="1"/>
+  <circle cx="20" cy="17.5" r="5.5" fill="#ee6363" opacity="0.88"/>
+  <circle cx="38" cy="17.5" r="5.5" fill="#eab348" opacity="0.88"/>
+  <circle cx="56" cy="17.5" r="5.5" fill="#4fd18b" opacity="0.88"/>
+  <text x="410" y="21.5" text-anchor="middle" class="sm" fill="#8b949e">zsh · switchgear — route explain, capacity oracle &amp; HA failover drill</text>
+
+  <!-- Section 1: route explain -->
+  <text x="22" y="60" class="m" xml:space="preserve"><tspan fill="#d9844b" class="b">❯ </tspan><tspan fill="#e6e8eb" class="b">switchgear route explain</tspan><tspan fill="#8b949e"> --model claude-opus-5-5 --client work-laptop</tspan></text>
+  <text x="22" y="82" class="m" xml:space="preserve"><tspan fill="#e6e8eb" class="b">claude-opus-5-5</tspan><tspan fill="#8b949e"> → </tspan><tspan fill="#4fd18b" class="b">claude-team</tspan><tspan fill="#8b949e">  (drain-expiring)  as client key </tspan><tspan fill="#d9844b" class="b">work-laptop</tspan><tspan fill="#8b949e"> [tags: work]</tspan></text>
+  <text x="22" y="102" class="m" xml:space="preserve"><tspan fill="#8b949e">  drain-expiring: claude-team has most urgent unused quota (surplus </tspan><tspan fill="#4fd18b">+32.6%</tspan><tspan fill="#8b949e">, 86.4h to reset)</tspan></text>
+  <text x="22" y="124" class="m" xml:space="preserve"><tspan fill="#4fd18b" class="b">* claude-team   </tspan><tspan fill="#8b949e">score </tspan><tspan fill="#e6e8eb" class="b">1001.96</tspan><tspan fill="#8b949e">  84% 7d · 91% 5h · </tspan><tspan fill="#4fd18b">+32.6% surplus</tspan><tspan fill="#8b949e"> · Guard 98% · selected</tspan></text>
+  <text x="22" y="144" class="m" xml:space="preserve"><tspan fill="#5c6470">  claude-max    score    0.00  </tspan><tspan fill="#ee6363">excluded: not_in_key_scope</tspan><tspan fill="#5c6470"> (personal tag; fail-closed)</tspan></text>
+  <text x="22" y="164" class="m" xml:space="preserve"><tspan fill="#5c6470">  codex-work    score    0.00  excluded: wrong_provider</tspan></text>
+
+  <line x1="22" y1="184" x2="798" y2="184" stroke="#1f252f" stroke-width="1"/>
+
+  <!-- Section 2: capacity oracle -->
+  <text x="22" y="210" class="m" xml:space="preserve"><tspan fill="#d9844b" class="b">❯ </tspan><tspan fill="#e6e8eb" class="b">switchgear recommend</tspan><tspan fill="#8b949e"> --role reviewer --exclude-provider anthropic</tspan></text>
+  <text x="22" y="232" class="m" xml:space="preserve"><tspan fill="#8b949e">role </tspan><tspan fill="#e6e8eb" class="b">reviewer</tspan><tspan fill="#8b949e"> (distinct_provider_from = author) → </tspan><tspan fill="#d9844b" class="b">openai / gpt-6.2-sol</tspan><tspan fill="#8b949e">  via </tspan><tspan fill="#e6e8eb">codex-work</tspan></text>
+  <text x="22" y="254" class="m" xml:space="preserve"><tspan fill="#4fd18b" class="b">* openai        gpt-6.2-sol     </tspan><tspan fill="#e6e8eb" class="b">1001.82</tspan><tspan fill="#8b949e">  92% 7d left · </tspan><tspan fill="#4fd18b">+24.9% surplus</tspan><tspan fill="#8b949e"> · 4d 16h to reset</tspan></text>
+  <text x="22" y="274" class="m" xml:space="preserve"><tspan fill="#8b949e">  antigravity   gemini-4-neon   1001.35  91% left · read-only agy sensor (4h 12m reset)</tspan></text>
+  <text x="22" y="294" class="m" xml:space="preserve"><tspan fill="#8b949e">  gemini        gemini-4-neon    500.00  API key ready (pay-as-you-go fallback)</tspan></text>
+  <text x="22" y="314" class="m" xml:space="preserve"><tspan fill="#5c6470">  anthropic     claude-opus-5-5    0.00  excluded: caller excluded provider anthropic</tspan></text>
+
+  <line x1="22" y1="334" x2="798" y2="334" stroke="#1f252f" stroke-width="1"/>
+
+  <!-- Section 3: HA failover drill -->
+  <text x="22" y="360" class="m" xml:space="preserve"><tspan fill="#d9844b" class="b">❯ </tspan><tspan fill="#e6e8eb" class="b">switchgear peer drill</tspan></text>
+  <text x="22" y="382" class="m" xml:space="preserve"><tspan fill="#4fd18b" class="b">✓ </tspan><tspan fill="#e6e8eb">Step 1/3 · Flush encrypted state.enc to standby </tspan><tspan fill="#8b949e">(gen:seq 14:42 → 14:42, lag 14ms)</tspan></text>
+  <text x="22" y="402" class="m" xml:space="preserve"><tspan fill="#4fd18b" class="b">✓ </tspan><tspan fill="#e6e8eb">Step 2/3 · Step down </tspan><tspan fill="#d9844b" class="b">hub-east</tspan><tspan fill="#e6e8eb"> → promote </tspan><tspan fill="#4fd18b" class="b">hub-west</tspan><tspan fill="#8b949e"> (gen 15:1 fenced in 68ms)</tspan></text>
+  <text x="22" y="422" class="m" xml:space="preserve"><tspan fill="#4fd18b" class="b">✓ </tspan><tspan fill="#e6e8eb">Step 3/3 · Planned failback </tspan><tspan fill="#4fd18b" class="b">hub-west</tspan><tspan fill="#e6e8eb"> → </tspan><tspan fill="#d9844b" class="b">hub-east</tspan><tspan fill="#8b949e"> (gen 16:1 parity verified in 74ms)</tspan></text>
+
+  <rect x="22" y="442" width="776" height="36" rx="6" fill="#171c24" stroke="#252b35" stroke-width="1"/>
+  <text x="36" y="464" class="m" xml:space="preserve"><tspan fill="#4fd18b" class="b">DRILL PASSED  142 ms round-trip</tspan><tspan fill="#8b949e">  ·  0 dropped streams  ·  0 OAuth refresh races  ·  gen:seq 16:1</tspan></text>
+
+  <text x="22" y="508" class="sm" xml:space="preserve"><tspan fill="#8b949e">Every inspection command supports </tspan><tspan fill="#d9844b" class="b">--json</tspan><tspan fill="#8b949e"> · expose to agent orchestrators via </tspan><tspan fill="#d9844b" class="b">switchgear mcp</tspan></text>
+</svg>

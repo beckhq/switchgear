@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="410" viewBox="0 0 900 410" role="img" aria-label="Switchgear multi-node hub and edge HA fleet architecture">
+  <defs>
+    <style>
+      .t { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .m { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .b { font-weight: 700; }
+    </style>
+    <marker id="arr-c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#c25e22"/>
+    </marker>
+    <marker id="arr-e" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#15803d"/>
+    </marker>
+    <marker id="arr-w" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#b8c0cc"/>
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="899" height="409" rx="12" fill="#ffffff" stroke="#d8d3c8" stroke-width="1"/>
+
+  <!-- Column headers -->
+  <text x="115" y="28" text-anchor="middle" class="m b" font-size="10.5" letter-spacing="1.2" fill="#7b8490">1 · MACHINES &amp; AGENTS</text>
+  <text x="435" y="28" text-anchor="middle" class="m b" font-size="10.5" letter-spacing="1.2" fill="#7b8490">2 · PRIVATE HA HUB CLUSTER (TAILSCALE / LAN)</text>
+  <text x="772" y="28" text-anchor="middle" class="m b" font-size="10.5" letter-spacing="1.2" fill="#7b8490">3 · NATIVE UPSTREAMS</text>
+
+  <!-- Private network enclosure -->
+  <rect x="285" y="42" width="300" height="314" rx="10" fill="#f4f2ec" stroke="#d8d3c8" stroke-width="1" stroke-dasharray="4 4"/>
+  <text x="435" y="61" text-anchor="middle" class="m" font-size="10" fill="#525b66">same single binary · ChaCha20-Poly1305 vault</text>
+
+  <!-- Wires: Edges -> Primary Hub -->
+  <path d="M 225 98 C 260 98, 265 128, 312 128" fill="none" stroke="#15803d" stroke-width="2" marker-end="url(#arr-e)"/>
+  <path d="M 225 198 C 260 198, 265 142, 312 142" fill="none" stroke="#c25e22" stroke-width="2" marker-end="url(#arr-c)"/>
+  <path d="M 225 298 C 260 298, 265 156, 312 156" fill="none" stroke="#15803d" stroke-width="2" marker-end="url(#arr-e)"/>
+  <!-- Failover dashed wires to Standby -->
+  <path d="M 225 112 C 258 112, 265 268, 312 268" fill="none" stroke="#b8c0cc" stroke-width="1.2" stroke-dasharray="3 4"/>
+  <path d="M 225 212 C 258 212, 265 280, 312 280" fill="none" stroke="#b8c0cc" stroke-width="1.2" stroke-dasharray="3 4"/>
+  <path d="M 225 310 C 258 310, 265 292, 312 292" fill="none" stroke="#b8c0cc" stroke-width="1.2" stroke-dasharray="3 4"/>
+
+  <!-- Mirror replication link between Primary & Standby -->
+  <line x1="435" y1="186" x2="435" y2="236" stroke="#c25e22" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arr-c)"/>
+  <rect x="366" y="198" width="138" height="22" rx="4" fill="#f9f8f5" stroke="#d8d3c8" stroke-width="1"/>
+  <text x="435" y="213" text-anchor="middle" class="m" font-size="9.5" fill="#c25e22">AEAD sync · (gen, seq)</text>
+
+  <!-- Wires: Primary Hub -> Upstreams -->
+  <path d="M 558 118 C 605 118, 610 88, 654 88" fill="none" stroke="#15803d" stroke-width="2" marker-end="url(#arr-e)"/>
+  <path d="M 558 134 C 605 134, 610 156, 654 156" fill="none" stroke="#c25e22" stroke-width="2" marker-end="url(#arr-c)"/>
+  <path d="M 558 150 C 605 150, 610 224, 654 224" fill="none" stroke="#15803d" stroke-width="1.8" marker-end="url(#arr-e)"/>
+  <path d="M 558 164 C 605 164, 610 294, 654 294" fill="none" stroke="#b8c0cc" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-w)"/>
+
+  <!-- Edge Machine 1 -->
+  <rect x="20" y="56" width="205" height="82" rx="8" fill="#f9f8f5" stroke="#d8d3c8" stroke-width="1"/>
+  <circle cx="36" cy="76" r="4" fill="#15803d"/>
+  <text x="48" y="80" class="m b" font-size="12" fill="#191c21">studio-mac</text>
+  <rect x="174" y="66" width="38" height="17" rx="4" fill="#f2ede3" stroke="#d8d3c8"/>
+  <text x="193" y="78" text-anchor="middle" class="m" font-size="9.5" fill="#525b66">all</text>
+  <text x="34" y="99" class="t" font-size="10.5" fill="#525b66">Claude Code · Codex · T3 Code</text>
+  <text x="34" y="122" class="m" font-size="10" fill="#15803d">edge · http://127.0.0.1:8317</text>
+
+  <!-- Edge Machine 2 -->
+  <rect x="20" y="156" width="205" height="82" rx="8" fill="#f9f8f5" stroke="#d8d3c8" stroke-width="1"/>
+  <circle cx="36" cy="176" r="4" fill="#c25e22"/>
+  <text x="48" y="180" class="m b" font-size="12" fill="#191c21">work-laptop</text>
+  <rect x="164" y="166" width="48" height="17" rx="4" fill="#fdf3ec" stroke="#c25e22" stroke-opacity="0.5"/>
+  <text x="188" y="178" text-anchor="middle" class="m b" font-size="9.5" fill="#c25e22">work</text>
+  <text x="34" y="199" class="t" font-size="10.5" fill="#525b66">Fail-closed scoped key (503)</text>
+  <text x="34" y="222" class="m" font-size="10" fill="#c25e22">edge · http://127.0.0.1:8317</text>
+
+  <!-- Edge Machine 3 -->
+  <rect x="20" y="256" width="205" height="82" rx="8" fill="#f9f8f5" stroke="#d8d3c8" stroke-width="1"/>
+  <circle cx="36" cy="276" r="4" fill="#15803d"/>
+  <text x="48" y="280" class="m b" font-size="12" fill="#191c21">nightly-jobs</text>
+  <rect x="148" y="266" width="64" height="17" rx="4" fill="#f2ede3" stroke="#b45309" stroke-opacity="0.6"/>
+  <text x="180" y="278" text-anchor="middle" class="m b" font-size="9.5" fill="#b45309">BG 120/h</text>
+  <text x="34" y="299" class="t" font-size="10.5" fill="#525b66">Wake-reserve + MCP oracle</text>
+  <text x="34" y="322" class="m" font-size="10" fill="#15803d">edge · http://127.0.0.1:8317</text>
+
+  <!-- Primary Hub -->
+  <rect x="312" y="76" width="246" height="110" rx="9" fill="#fdf3ec" stroke="#c25e22" stroke-width="1.5"/>
+  <rect x="326" y="88" width="66" height="18" rx="4" fill="#c25e22"/>
+  <text x="359" y="100.5" text-anchor="middle" class="m b" font-size="9.5" fill="#ffffff">PRIMARY</text>
+  <text x="402" y="101" class="m b" font-size="13" fill="#191c21">hub-east</text>
+  <text x="544" y="101" text-anchor="end" class="m" font-size="10" fill="#c25e22">gen 14:42</text>
+  <text x="326" y="124" class="t" font-size="11" fill="#191c21">Quota-Pacing Scheduler · Overage Guard</text>
+  <text x="326" y="142" class="t" font-size="11" fill="#525b66">1h Cache Affinity · Breakers · Oracle</text>
+  <text x="326" y="160" class="t" font-size="11" fill="#525b66">Single-Writer Vault + Embedded Console</text>
+  <text x="326" y="177" class="m" font-size="9.5" fill="#15803d">● SSE /api/v1/stream · :8317</text>
+
+  <!-- Standby Hub -->
+  <rect x="312" y="236" width="246" height="104" rx="9" fill="#f9f8f5" stroke="#d8d3c8" stroke-width="1.2"/>
+  <rect x="326" y="248" width="66" height="18" rx="4" fill="#f2ede3" stroke="#d8d3c8"/>
+  <text x="359" y="260.5" text-anchor="middle" class="m b" font-size="9.5" fill="#525b66">STANDBY</text>
+  <text x="402" y="261" class="m b" font-size="13" fill="#191c21">hub-west</text>
+  <text x="544" y="261" text-anchor="end" class="m" font-size="10" fill="#15803d">lag 14ms</text>
+  <text x="326" y="284" class="t" font-size="11" fill="#191c21">Encrypted Replica + Read-Only UI</text>
+  <text x="326" y="302" class="t" font-size="11" fill="#525b66">Auto-promotes on Primary loss</text>
+  <text x="326" y="324" class="m" font-size="9.5" fill="#525b66">One-click Make Primary · Failover Drill</text>
+
+  <!-- Upstream 1: Anthropic -->
+  <rect x="654" y="56" width="226" height="58" rx="8" fill="#f9f8f5" stroke="#d8d3c8" stroke-width="1"/>
+  <circle cx="670" cy="76" r="4" fill="#15803d"/>
+  <text x="682" y="80" class="m b" font-size="11.5" fill="#191c21">Anthropic</text>
+  <text x="868" y="80" text-anchor="end" class="m" font-size="10" fill="#15803d">/v1/messages</text>
+  <text x="668" y="100" class="t" font-size="10.5" fill="#525b66">API keys · 5h/7d headers · Guard 98%</text>
+
+  <!-- Upstream 2: OpenAI / Codex -->
+  <rect x="654" y="126" width="226" height="58" rx="8" fill="#f9f8f5" stroke="#d8d3c8" stroke-width="1"/>
+  <circle cx="670" cy="146" r="4" fill="#c25e22"/>
+  <text x="682" y="150" class="m b" font-size="11.5" fill="#191c21">OpenAI / Codex</text>
+  <text x="868" y="150" text-anchor="end" class="m" font-size="10" fill="#c25e22">/v1/responses</text>
+  <text x="668" y="170" class="t" font-size="10.5" fill="#525b66">API keys &amp; Codex · x-codex quotas</text>
+
+  <!-- Upstream 3: Gemini, xAI, Gateways -->
+  <rect x="654" y="196" width="226" height="58" rx="8" fill="#f9f8f5" stroke="#d8d3c8" stroke-width="1"/>
+  <circle cx="670" cy="216" r="4" fill="#15803d"/>
+  <text x="682" y="220" class="m b" font-size="11.5" fill="#191c21">Gemini · xAI · Gateways</text>
+  <text x="668" y="240" class="t" font-size="10.5" fill="#525b66">OpenRouter · Vercel AI · TypeSafe Jev</text>
+
+  <!-- Upstream 4: Read-Only CLI Sensor -->
+  <rect x="654" y="266" width="226" height="68" rx="8" fill="#f2ede3" stroke="#d8d3c8" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="668" y="287" class="m b" font-size="11" fill="#191c21">Antigravity Sensor</text>
+  <text x="868" y="287" text-anchor="end" class="m" font-size="9.5" fill="#b45309">read-only</text>
+  <text x="668" y="305" class="m" font-size="9.2" fill="#525b66">agy -p "/usage" --output-format json</text>
+  <text x="668" y="322" class="t" font-size="10" fill="#7b8490">ToS-compliant · feeds Capacity Oracle</text>
+
+  <!-- Footer bar -->
+  <line x1="20" y1="370" x2="880" y2="370" stroke="#d8d3c8" stroke-width="1"/>
+  <text x="20" y="392" class="m" font-size="10.5" fill="#525b66">Every agent uses <tspan fill="#191c21" class="b">http://127.0.0.1:8317</tspan> — zero credential files on laptops, zero HAProxy, automatic pre-stream failover.</text>
+</svg>
