@@ -221,10 +221,61 @@ pub fn install_commands(platform: Platform, role: ServiceRole, file: &Path) -> V
     }
 }
 
+/// Maps a versioned Homebrew Cellar executable (`<prefix>/Cellar/<formula>/<ver>/bin/<name>`)
+/// back to its stable `<prefix>/opt/<formula>/bin/<name>` or `<prefix>/bin/<name>` symlink when
+/// that symlink points to the same binary, so `brew upgrade` never breaks installed LaunchAgents
+/// or systemd units when Homebrew cleans up the previous Cellar version.
+fn stable_service_exe(canonical: &Path) -> PathBuf {
+    let Some(bin_name) = canonical.file_name() else {
+        return canonical.to_path_buf();
+    };
+    let Some(bin_dir) = canonical.parent() else {
+        return canonical.to_path_buf();
+    };
+    if bin_dir.file_name().and_then(|s| s.to_str()) != Some("bin") {
+        return canonical.to_path_buf();
+    }
+    let Some(ver_dir) = bin_dir.parent() else {
+        return canonical.to_path_buf();
+    };
+    let Some(formula_dir) = ver_dir.parent() else {
+        return canonical.to_path_buf();
+    };
+    let Some(formula_name) = formula_dir.file_name() else {
+        return canonical.to_path_buf();
+    };
+    let Some(cellar_dir) = formula_dir.parent() else {
+        return canonical.to_path_buf();
+    };
+    if cellar_dir.file_name().and_then(|s| s.to_str()) != Some("Cellar") {
+        return canonical.to_path_buf();
+    }
+    let Some(prefix) = cellar_dir.parent() else {
+        return canonical.to_path_buf();
+    };
+
+    for candidate in [
+        prefix
+            .join("opt")
+            .join(formula_name)
+            .join("bin")
+            .join(bin_name),
+        prefix.join("bin").join(bin_name),
+    ] {
+        if candidate
+            .canonicalize()
+            .is_ok_and(|resolved| resolved == canonical)
+        {
+            return candidate;
+        }
+    }
+    canonical.to_path_buf()
+}
+
 pub fn install(role: ServiceRole, config: &Path, dry_run: bool) -> Result<()> {
     let platform = Platform::current()?;
     let exe = std::env::current_exe()?;
-    let exe = exe.canonicalize().unwrap_or(exe);
+    let exe = stable_service_exe(&exe.canonicalize().unwrap_or(exe));
     let config = config.canonicalize().map_err(|_| {
         CliError(format!(
             "config {} not found; run `switchgear init` first",
@@ -492,5 +543,34 @@ mod tests {
         let cmds = install_commands(Platform::MacOs, ServiceRole::Hub, &mac);
         assert_eq!(cmds[1][1], "bootstrap");
         assert_eq!(cmds[1][2], "user/$UID");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stable_service_exe_prefers_homebrew_opt_symlink_over_versioned_cellar() {
+        use std::os::unix::fs::symlink;
+        let prefix =
+            std::env::temp_dir().join(format!("switchgear-svc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        let cellar_bin = prefix.join("Cellar/switchgear/0.2.2/bin");
+        let opt_dir = prefix.join("opt");
+        std::fs::create_dir_all(&cellar_bin).unwrap();
+        std::fs::create_dir_all(&opt_dir).unwrap();
+        let real_exe = cellar_bin.join("switchgear");
+        std::fs::write(&real_exe, b"bin").unwrap();
+        symlink(
+            prefix.join("Cellar/switchgear/0.2.2"),
+            opt_dir.join("switchgear"),
+        )
+        .unwrap();
+
+        let canonical = real_exe.canonicalize().unwrap();
+        let resolved = stable_service_exe(&canonical);
+        let expected = prefix
+            .canonicalize()
+            .unwrap()
+            .join("opt/switchgear/bin/switchgear");
+        let _ = std::fs::remove_dir_all(&prefix);
+        assert_eq!(resolved, expected);
     }
 }
