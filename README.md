@@ -14,10 +14,16 @@
 > Built at [BeckHQ](https://github.com/beckhq) for engineers and teams running parallel coding agents (`Claude Code`, `Codex`, `Antigravity`, `T3 Code`, `Cursor`) across workstations, laptops, and overnight swarms — without gambling your accounts on sketchy token scrapers, silently torching 95%+ prompt caches, waking up to a drained quota window, triggering surprise overage bills, or losing an overnight run to a single-node proxy crash.
 
 ```bash
-# Install the single release binary (Homebrew on macOS/Linux, or build from source)
+# macOS & Linux (Homebrew)
 brew install beckhq/tap/switchgear
-# Or: cargo install --git https://github.com/beckhq/switchgear switchgear-cli
 
+# Linux / macOS zero-sudo installer (static musl binary on Linux, SHA-256 verified)
+curl -fsSL https://pkg.becklabs.dev/switchgear/install.sh | sh
+
+# Native Linux repos (auto-updates via pacman / apt / dnf): https://pkg.becklabs.dev
+```
+
+```bash
 # Option 1: Hand setup to your coding agent (recommended for solo or fleet)
 switchgear skill install
 
@@ -195,12 +201,71 @@ If you already run CLIProxy with a coding agent, you don't need to cut over blin
 
 ## Quickstart & Operator Recipes
 
-### 1. Install & Start Locally
+### 1. Install & Auto-Update (macOS & Linux)
+
+**macOS & Linux (Homebrew):**
+```bash
+brew install beckhq/tap/switchgear
+```
+
+**Universal zero-`sudo` installer (static Linux `musl` / macOS universal, SHA-256 verified):**
+```bash
+curl -fsSL https://pkg.becklabs.dev/switchgear/install.sh | sh
+```
+
+**Native signed Linux repositories (`https://pkg.becklabs.dev`) for automatic OS updates:**
+
+<details>
+<summary>Arch / Omarchy / CachyOS (<code>pacman</code> — auto-updates via <code>pacman -Syu</code>)</summary>
 
 ```bash
-# Build from source (Rust stable, zero Node.js required)
-cargo build --release -p switchgear-cli
+curl -fsSL https://pkg.becklabs.dev/gpg.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key FF881196B02FA696041C5887774A4CBDE856C3DD
+printf '\n[becklabs]\nServer = https://pkg.becklabs.dev/pacman/$arch\n' | sudo tee -a /etc/pacman.conf
+sudo pacman -Sy switchgear
+```
 
+</details>
+
+<details>
+<summary>Ubuntu / Debian / WSL2 (<code>apt</code> — auto-updates via <code>apt upgrade</code>)</summary>
+
+```bash
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://pkg.becklabs.dev/gpg.asc | sudo tee /etc/apt/keyrings/becklabs.asc >/dev/null
+cat <<'EOF' | sudo tee /etc/apt/sources.list.d/becklabs.sources
+Types: deb
+URIs: https://pkg.becklabs.dev/apt
+Suites: stable
+Components: main
+Signed-By: /etc/apt/keyrings/becklabs.asc
+EOF
+sudo apt-get update && sudo apt-get install -y switchgear
+```
+
+</details>
+
+<details>
+<summary>Fedora / RHEL / Rocky (<code>dnf</code> — auto-updates via <code>dnf upgrade</code>)</summary>
+
+```bash
+cat <<'EOF' | sudo tee /etc/yum.repos.d/becklabs.repo
+[becklabs]
+name=Beck Labs Repository
+baseurl=https://pkg.becklabs.dev/rpm
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://pkg.becklabs.dev/gpg.asc
+EOF
+sudo dnf install -y switchgear
+```
+
+</details>
+
+**Start locally:**
+
+```bash
 # Option A: Instant zero-key telemetry on loopback
 switchgear hub --passthrough
 

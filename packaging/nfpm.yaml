@@ -1,0 +1,27 @@
+name: switchgear
+arch: "${ARCH}"
+platform: linux
+version: "${VERSION}"
+release: "1"
+section: utils
+priority: optional
+maintainer: "Beck Labs <pkg@becklabs.dev>"
+description: |
+  Single-binary Rust LLM traffic router, quota-pacing scheduler, prompt-cache protector, and Active/Standby HA fleet console.
+vendor: "Beck Labs"
+homepage: "https://github.com/beckhq/switchgear"
+license: "MIT"
+
+contents:
+  - src: "${BIN_PATH}"
+    dst: /usr/bin/switchgear
+    file_info:
+      mode: 0755
+  - src: LICENSE
+    dst: /usr/share/doc/switchgear/LICENSE
+    file_info:
+      mode: 0644
+  - src: README.md
+    dst: /usr/share/doc/switchgear/README.md
+    file_info:
+      mode: 0644
