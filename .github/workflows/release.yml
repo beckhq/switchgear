@@ -163,12 +163,12 @@ jobs:
 
           export VERSION="${VER}"
           export ARCH="${{ matrix.nfpm_arch }}"
-          export BIN_PATH="dist/switchgear"
-          nfpm package --config packaging/nfpm.yaml --packager deb --target dist/
-          nfpm package --config packaging/nfpm.yaml --packager rpm --target dist/
-          nfpm package --config packaging/nfpm.yaml --packager archlinux --target dist/
+          envsubst < packaging/nfpm.yaml > dist/nfpm.yaml
+          nfpm package --config dist/nfpm.yaml --packager deb --target dist/
+          nfpm package --config dist/nfpm.yaml --packager rpm --target dist/
+          nfpm package --config dist/nfpm.yaml --packager archlinux --target dist/
 
-          rm -f dist/switchgear
+          rm -f dist/switchgear dist/nfpm.yaml
           ls -lh dist/
 
       - name: Upload Linux release archives & packages

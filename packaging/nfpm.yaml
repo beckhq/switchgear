@@ -13,7 +13,7 @@ homepage: "https://github.com/beckhq/switchgear"
 license: "MIT"
 
 contents:
-  - src: "${BIN_PATH}"
+  - src: dist/switchgear
     dst: /usr/bin/switchgear
     file_info:
       mode: 0755
