@@ -218,7 +218,6 @@ jobs:
           PKG_GPG_PASSPHRASE: ${{ secrets.PKG_GPG_PASSPHRASE }}
           PKG_DIR: dist
           INSTALL_SH_PATH: packaging/install.sh
-          INDEX_HTML_PATH: packaging/pkg-index.html
           SETUP_REPO_SH_PATH: packaging/setup-repo.sh
         run: |
           if [ -z "${AWS_ACCESS_KEY_ID}" ] || [ -z "${PKG_GPG_PRIVATE_KEY}" ]; then
