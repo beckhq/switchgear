@@ -2,7 +2,8 @@
 
 use crate::anthropic_oauth;
 use crate::http_util::{
-    CONTROL_BODY_CAP, check_failover_status, read_body_limited, require_success, transport_err,
+    CONTROL_BODY_CAP, check_failover_status, join_upstream_url, read_body_limited, require_success,
+    transport_err,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -195,7 +196,7 @@ impl AnthropicProvider {
         req: ProxyRequest,
         upstream_auth: &HeaderMap,
     ) -> Result<ProxyResponse, ProviderError> {
-        let url = self.upstream_url(&req.path_and_query)?;
+        let url = self.upstream_url(req.base_url.as_deref(), &req.path_and_query)?;
         let mut headers = forward_request_headers(&req.headers);
         if !headers.contains_key(&ANTHROPIC_VERSION) {
             if let Some(version) = upstream_auth.get(&ANTHROPIC_VERSION) {
@@ -289,28 +290,16 @@ impl AnthropicProvider {
     }
 
     /// `{base_url}{path_and_query}`, refusing anything that would leave the configured origin.
-    fn upstream_url(&self, path_and_query: &str) -> Result<reqwest::Url, ProviderError> {
-        let invalid = || {
-            ProviderError::Unsupported(format!(
-                "refusing to proxy non-relative path {path_and_query:?}"
-            ))
-        };
-        if !path_and_query.starts_with('/') || path_and_query.starts_with("//") {
-            return Err(invalid());
-        }
-        let base = reqwest::Url::parse(&self.config.base_url).map_err(|e| {
-            ProviderError::Unsupported(format!("invalid Anthropic base URL in config: {e}"))
-        })?;
-        let joined = format!(
-            "{}{}",
-            self.config.base_url.trim_end_matches('/'),
-            path_and_query
-        );
-        let url = reqwest::Url::parse(&joined).map_err(|_| invalid())?;
-        if url.origin() != base.origin() {
-            return Err(invalid());
-        }
-        Ok(url)
+    fn upstream_url(
+        &self,
+        base_url_override: Option<&str>,
+        path_and_query: &str,
+    ) -> Result<reqwest::Url, ProviderError> {
+        let base = base_url_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.config.base_url);
+        join_upstream_url(base, path_and_query, true)
     }
 
     fn control_headers(&self, creds: &AccountCredentials) -> Result<HeaderMap, ProviderError> {
@@ -381,7 +370,7 @@ impl ProviderAdapter for AnthropicProvider {
         creds: &AccountCredentials,
         req: ProxyRequest,
     ) -> Result<ProxyResponse, ProviderError> {
-        let url = self.upstream_url(&req.path_and_query)?;
+        let url = self.upstream_url(req.base_url.as_deref(), &req.path_and_query)?;
         let mut headers = forward_request_headers(&req.headers);
         if !headers.contains_key(&ANTHROPIC_VERSION) {
             headers.insert(
@@ -1091,10 +1080,17 @@ mod tests {
                 .unwrap();
         assert_eq!(
             provider
-                .upstream_url("/v1/messages?beta=true")
+                .upstream_url(None, "/v1/messages?beta=true")
                 .unwrap()
                 .as_str(),
             "http://127.0.0.1:9/pfx/v1/messages?beta=true"
+        );
+        assert_eq!(
+            provider
+                .upstream_url(Some("https://gateway.example/anthropic/v1"), "/v1/messages")
+                .unwrap()
+                .as_str(),
+            "https://gateway.example/anthropic/v1/messages"
         );
         for bad in [
             "v1/messages",
@@ -1102,7 +1098,7 @@ mod tests {
             "https://evil.example/v1",
         ] {
             assert!(matches!(
-                provider.upstream_url(bad),
+                provider.upstream_url(None, bad),
                 Err(ProviderError::Unsupported(_))
             ));
         }

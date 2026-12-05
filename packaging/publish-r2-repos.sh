@@ -362,11 +362,29 @@ mkdir -p \
   "${REPO}/pacman/x86_64" \
   "${REPO}/pacman/aarch64"
 
+sync_existing_prefix() {
+  local s3_prefix="$1"
+  local local_dir="$2"
+  shift 2
+  local listing
+  if ! listing="$(s3_cmd ls "${s3_prefix}/" 2>&1)"; then
+    # `aws s3 ls` exits 1 with empty output when a prefix has no objects yet;
+    # any error message indicates a real R2/auth/network failure and must abort.
+    if [ -n "$listing" ]; then
+      echo "error: failed listing ${s3_prefix}/: ${listing}" >&2
+      exit 1
+    fi
+    return 0
+  fi
+  [ -n "$listing" ] || return 0
+  s3_cmd sync "$s3_prefix" "$local_dir" "$@" --only-show-errors
+}
+
 echo "Syncing existing packages from ${S3}..."
-s3_cmd sync "${S3}/apt/pool" "${REPO}/apt/pool" --only-show-errors || true
-s3_cmd sync "${S3}/rpm/packages" "${REPO}/rpm/packages" --only-show-errors || true
-s3_cmd sync "${S3}/pacman/x86_64" "${REPO}/pacman/x86_64" --exclude "*" --include "*.pkg.tar.zst*" --only-show-errors || true
-s3_cmd sync "${S3}/pacman/aarch64" "${REPO}/pacman/aarch64" --exclude "*" --include "*.pkg.tar.zst*" --only-show-errors || true
+sync_existing_prefix "${S3}/apt/pool" "${REPO}/apt/pool"
+sync_existing_prefix "${S3}/rpm/packages" "${REPO}/rpm/packages"
+sync_existing_prefix "${S3}/pacman/x86_64" "${REPO}/pacman/x86_64" --exclude "*" --include "*.pkg.tar.zst*"
+sync_existing_prefix "${S3}/pacman/aarch64" "${REPO}/pacman/aarch64" --exclude "*" --include "*.pkg.tar.zst*"
 
 # ---- Stage new packages ----
 for f in "${PKG_DIR}"/*.deb; do

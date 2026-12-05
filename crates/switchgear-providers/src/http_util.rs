@@ -16,6 +16,9 @@ const ERROR_MESSAGE_CAP: usize = 300;
 pub(crate) const CONTROL_BODY_CAP: usize = 2 * 1024 * 1024;
 
 pub(crate) fn transport_err(err: reqwest::Error) -> ProviderError {
+    // Never include the request URL in transport error strings: URLs may contain
+    // query credentials (such as Gemini `?key=...`) that must never reach logs.
+    let err = err.without_url();
     let mut message = err.to_string();
     let mut source = err.source();
     while let Some(cause) = source {
@@ -431,5 +434,24 @@ mod tests {
             "bad token [REDACTED]"
         );
         assert_eq!(truncate_chars("héllo", 2), "hé…");
+    }
+
+    #[tokio::test]
+    async fn transport_err_strips_query_secrets_from_url() {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(250))
+            .build()
+            .unwrap();
+        let err = client
+            .get("http://127.0.0.1:1/v1beta/models?key=secret-gemini-api-key-12345")
+            .send()
+            .await
+            .unwrap_err();
+        let msg = transport_err(err).to_string();
+        assert!(
+            !msg.contains("secret-gemini-api-key-12345"),
+            "transport error leaked query secret: {msg}"
+        );
     }
 }

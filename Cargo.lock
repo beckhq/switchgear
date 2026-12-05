@@ -1644,7 +1644,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "switchgear-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "chrono",
  "clap",
@@ -1667,7 +1667,7 @@ dependencies = [
 
 [[package]]
 name = "switchgear-cluster"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "axum",
  "bytes",
@@ -1687,7 +1687,7 @@ dependencies = [
 
 [[package]]
 name = "switchgear-compat"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "axum",
  "chrono",
@@ -1701,7 +1701,7 @@ dependencies = [
 
 [[package]]
 name = "switchgear-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1717,7 +1717,7 @@ dependencies = [
 
 [[package]]
 name = "switchgear-providers"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-trait",
  "axum",
@@ -1741,7 +1741,7 @@ dependencies = [
 
 [[package]]
 name = "switchgear-scheduler"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "chrono",
  "serde",
@@ -1752,7 +1752,7 @@ dependencies = [
 
 [[package]]
 name = "switchgear-server"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "axum",
  "bytes",
@@ -1779,7 +1779,7 @@ dependencies = [
 
 [[package]]
 name = "switchgear-store"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",

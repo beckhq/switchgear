@@ -1060,3 +1060,80 @@ fn chatgpt_account_id_persists_replicates_and_loads_legacy_state_without_it() {
         AccountCredentials::ApiKey(_) => panic!("expected oauth"),
     }
 }
+
+#[test]
+fn deleted_accounts_replicate_as_tombstones_and_cannot_be_resurrected() {
+    let crypto = cluster_crypto();
+    let (ta, tb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let primary = open(ta.path(), "hub-primary");
+    let standby = open(tb.path(), "hub-standby");
+
+    let id = AccountId::new("acct-temp");
+    primary.bump_generation().unwrap();
+    primary.upsert_account(account("acct-temp")).unwrap();
+    primary
+        .update_credentials(&id, oauth(ACCESS_V1, REFRESH_V1))
+        .unwrap();
+
+    // 1. Replicate live account to standby.
+    let snap1 = primary
+        .export_replication_snapshot(&crypto, "hub-primary")
+        .unwrap();
+    standby.apply_replication_snapshot(&crypto, &snap1).unwrap();
+    assert!(standby.get_account(&id).is_some());
+    assert!(standby.get_credentials(&id).is_some());
+
+    // Capture a stale snapshot from standby BEFORE deletion.
+    let stale_standby_snap = standby
+        .export_replication_snapshot(&crypto, "hub-standby")
+        .unwrap();
+
+    // 2. Delete account on primary and replicate to standby.
+    assert!(primary.remove_account(&id).unwrap());
+    assert!(primary.get_account(&id).is_none());
+    assert!(primary.get_credentials(&id).is_none());
+
+    let del_snap = primary
+        .export_replication_snapshot(&crypto, "hub-primary")
+        .unwrap();
+    let outcome = standby
+        .apply_replication_snapshot(&crypto, &del_snap)
+        .unwrap();
+    assert_eq!(outcome.accounts_deleted, vec![id.clone()]);
+    assert!(standby.get_account(&id).is_none());
+    assert!(standby.get_credentials(&id).is_none());
+
+    // 3. Replaying standby's stale pre-deletion snapshot onto primary MUST NOT resurrect it
+    // and MUST report `sender_is_behind = true` so reconciliation pushes the tombstone back.
+    let replay = primary
+        .apply_replication_snapshot(&crypto, &stale_standby_snap)
+        .unwrap();
+    assert!(primary.get_account(&id).is_none());
+    assert!(primary.get_credentials(&id).is_none());
+    assert!(replay.rejected_stale.contains(&id));
+    assert!(replay.sender_is_behind);
+
+    // 4. Tombstones persist across reopen.
+    drop(primary);
+    let primary = open(ta.path(), "hub-primary");
+    primary
+        .apply_replication_snapshot(&crypto, &stale_standby_snap)
+        .unwrap();
+    assert!(primary.get_account(&id).is_none());
+
+    // 5. Re-creating the same account ID at a higher version cleanly supersedes the tombstone.
+    primary.upsert_account(account("acct-temp")).unwrap();
+    primary
+        .update_credentials(&id, oauth(ACCESS_V2, REFRESH_V2))
+        .unwrap();
+    let recreate_snap = primary
+        .export_replication_snapshot(&crypto, "hub-primary")
+        .unwrap();
+    let recreate_out = standby
+        .apply_replication_snapshot(&crypto, &recreate_snap)
+        .unwrap();
+    assert!(recreate_out.records_updated.contains(&id));
+    assert!(recreate_out.adopted.contains(&id));
+    assert!(standby.get_account(&id).is_some());
+    assert!(standby.get_credentials(&id).is_some());
+}

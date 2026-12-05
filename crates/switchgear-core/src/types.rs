@@ -366,6 +366,13 @@ impl QuotaSnapshot {
     }
 }
 
+/// Tolerance when comparing two `reset_at` timestamps for the same quota window.
+///
+/// Providers can report sub-second timestamps on OAuth usage polls and integer Unix
+/// timestamps with ±1–2s rounding jitter on HTTP rate-limit headers (e.g. `17:59:59Z`
+/// vs `18:00:00.970Z`). Genuine 5h/7d rollovers advance `reset_at` by hours or days.
+pub const WINDOW_RESET_JITTER_SECS: i64 = 300;
+
 fn merge_window(
     slot: &mut Option<WindowState>,
     incoming: WindowState,
@@ -377,10 +384,11 @@ fn merge_window(
             true
         }
         Some(existing) => {
-            // If the incoming window has a newer reset timestamp, a window rollover occurred:
-            // always accept the fresh window.
+            let jitter = chrono::Duration::seconds(WINDOW_RESET_JITTER_SECS);
+            // If the incoming window has a meaningfully newer reset timestamp (beyond
+            // provider clock/rounding jitter), a window rollover occurred: accept it fresh.
             let rolled_over = match (existing.reset_at, incoming.reset_at) {
-                (Some(old_r), Some(new_r)) => new_r > old_r,
+                (Some(old_r), Some(new_r)) => new_r - old_r > jitter,
                 _ => false,
             };
             let existing_expired = observed_at.is_some_and(|now| existing.has_reset(now));
@@ -391,13 +399,14 @@ fn merge_window(
                 }
                 return false;
             }
-            // Same window: reject an older reset timestamp; for same reset, never regress
-            // an exhausted status or lower utilization from a stale concurrent response.
+            // Reject an observation from a strictly older window (beyond jitter tolerance).
             if let (Some(old_r), Some(new_r)) = (existing.reset_at, incoming.reset_at)
-                && new_r < old_r
+                && old_r - new_r > jitter
             {
                 return false;
             }
+            // Same window: never regress an exhausted status or lower utilization from a
+            // stale concurrent response.
             let mut updated = existing.clone();
             if incoming.utilization > updated.utilization {
                 updated.utilization = incoming.utilization;
@@ -612,5 +621,75 @@ mod tests {
         };
         assert!(with_5h.merge_observation(partial));
         assert_eq!(with_5h.session_5h.as_ref().unwrap().window_secs, 18_000);
+    }
+
+    #[test]
+    fn merge_observation_tolerates_reset_timestamp_jitter_without_dropping_exhaustion() {
+        let t1 = Utc::now();
+        let t2 = t1 + chrono::Duration::seconds(30);
+        let t3 = t2 + chrono::Duration::seconds(30);
+        let t4 = t3 + chrono::Duration::seconds(30);
+        let base_reset = t1 + chrono::Duration::hours(22);
+
+        // Initial usage poll reports 86% with fractional-second reset timestamp.
+        let mut snap = QuotaSnapshot {
+            observed_at: Some(t1),
+            weekly_7d: Some(WindowState {
+                utilization: 0.86,
+                reset_at: Some(base_reset + chrono::Duration::milliseconds(970)),
+                status: WindowStatus::Allowed,
+                window_secs: 604_800,
+            }),
+            ..Default::default()
+        };
+
+        // Subsequent 429 header reports 100% / rejected with integer reset 1.97s earlier:
+        // must merge as the same window rather than being rejected as an older week.
+        let exhausted = QuotaSnapshot {
+            observed_at: Some(t2),
+            weekly_7d: Some(WindowState {
+                utilization: 1.0,
+                reset_at: Some(base_reset - chrono::Duration::seconds(1)),
+                status: WindowStatus::Rejected,
+                window_secs: 604_800,
+            }),
+            ..Default::default()
+        };
+        assert!(snap.merge_observation(exhausted));
+        let w = snap.weekly_7d.as_ref().unwrap();
+        assert_eq!(w.utilization, 1.0);
+        assert_eq!(w.status, WindowStatus::Rejected);
+
+        // Positive +2s jitter with lower utilization must NOT falsely trigger a window rollover.
+        let jitter_plus = QuotaSnapshot {
+            observed_at: Some(t3),
+            weekly_7d: Some(WindowState {
+                utilization: 0.88,
+                reset_at: Some(base_reset + chrono::Duration::seconds(3)),
+                status: WindowStatus::Allowed,
+                window_secs: 604_800,
+            }),
+            ..Default::default()
+        };
+        assert!(snap.merge_observation(jitter_plus));
+        let w = snap.weekly_7d.as_ref().unwrap();
+        assert_eq!(w.utilization, 1.0);
+        assert_eq!(w.status, WindowStatus::Rejected);
+
+        // Genuine rollover (+7 days) resets utilization and status cleanly.
+        let next_week = QuotaSnapshot {
+            observed_at: Some(t4),
+            weekly_7d: Some(WindowState {
+                utilization: 0.01,
+                reset_at: Some(base_reset + chrono::Duration::days(7)),
+                status: WindowStatus::Allowed,
+                window_secs: 604_800,
+            }),
+            ..Default::default()
+        };
+        assert!(snap.merge_observation(next_week));
+        let w = snap.weekly_7d.as_ref().unwrap();
+        assert_eq!(w.utilization, 0.01);
+        assert_eq!(w.status, WindowStatus::Allowed);
     }
 }

@@ -2195,11 +2195,13 @@ function accountRowHTML(a, now) {
   let secondaryParts = [];
   if (w7) {
     primaryRead =
-      sur == null
-        ? `<span style="color:var(--text-2)">${w7Pct}% left</span>`
-        : Math.abs(sur) <= 0.05
-          ? '<span style="color:var(--text-2)">on pace</span>'
-          : `<span class="${sur > 0 ? "ok" : "warn"}">${signed(sur)} ${sur > 0 ? "surplus" : "behind"}</span>`;
+      w7.rejected || w7Pct === 0
+        ? `<span class="${w7.rejected ? "bad" : "warn"}">exhausted</span>`
+        : sur == null
+          ? `<span style="color:var(--text-2)">${w7Pct}% left</span>`
+          : Math.abs(sur) <= 0.05
+            ? '<span style="color:var(--text-2)">on pace</span>'
+            : `<span class="${sur > 0 ? "ok" : "warn"}">${signed(sur)} ${sur > 0 ? "surplus" : "behind"}</span>`;
     if (w7.secsLeft != null) secondaryParts.push(`↻ ${duration(w7.secsLeft)}`);
   } else if (w5) {
     primaryRead = `<span style="color:var(--text-2)">5h ${w5Pct}% left</span>`;

@@ -229,7 +229,9 @@ fn extract_cli_from_user_agent(ua: &str) -> Option<(String, String)> {
 fn extract_query_param(query: &str, key: &str) -> Option<String> {
     let q = query.strip_prefix('?').unwrap_or(query);
     for pair in q.split('&') {
-        let (k, v) = pair.split_once('=')?;
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
         if k == key {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
@@ -340,6 +342,10 @@ mod tests {
         assert_eq!(
             extract_client_cli(Some("opencode/0.3.2"), None),
             Some(("opencode".into(), "0.3.2".into()))
+        );
+        assert_eq!(
+            extract_client_cli(None, Some("debug&client_version=0.174.0")),
+            Some(("codex".into(), "0.174.0".into()))
         );
         assert_eq!(
             extract_client_cli(None, Some("foo=bar&client_version=0.174.0")),

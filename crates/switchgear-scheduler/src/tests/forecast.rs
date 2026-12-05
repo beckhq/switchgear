@@ -203,3 +203,39 @@ fn forecast_filters_disabled_providers_and_treats_elapsed_reset_as_full() {
     assert_eq!(f.runway_hours, None);
     assert_eq!(f.status, RunwayStatus::Healthy);
 }
+
+#[test]
+fn sustained_high_frequency_traffic_and_reset_jitter_preserve_burn_rate() {
+    let start = t0();
+    let base_reset = start + hours(48.0);
+    let mut tracker = TelemetryTracker::new();
+
+    // Simulate 1 req/sec for 10 minutes (600 samples >> MAX_BURN_SAMPLES=96) burning 5%
+    // weekly quota, with ±2s reset_at jitter between polls and headers.
+    let total_secs = 600i64;
+    for sec in 0..=total_secs {
+        let ts = start + chrono::Duration::seconds(sec);
+        let util = 0.20 + 0.05 * (sec as f64 / total_secs as f64);
+        let jittered_reset = if sec % 2 == 0 {
+            base_reset - chrono::Duration::seconds(1)
+        } else {
+            base_reset + chrono::Duration::milliseconds(970)
+        };
+        tracker.record_quota_observation(&id("acct-busy"), &quota_weekly(util, jittered_reset), ts);
+    }
+
+    let now = start + chrono::Duration::seconds(total_secs);
+    // Stored account has fractional-second reset_at from OAuth poll.
+    let mut rec = account("acct-busy").weight(10.0).weekly(0.25, 48.0).build();
+    rec.quota.weekly_7d.as_mut().unwrap().reset_at =
+        Some(base_reset + chrono::Duration::milliseconds(970));
+
+    let f = compute_pool_forecast(&[rec], &tracker, Some(ProviderKind::Anthropic), now);
+    // 5 percentage points over 10 minutes = 30%/h.
+    assert!(
+        (f.pool_burn_pct_per_hour - 30.0).abs() < 1.0,
+        "expected ~30%/h burn rate under high-RPS traffic + jitter, got {}",
+        f.pool_burn_pct_per_hour
+    );
+    assert!(f.runway_hours.is_some());
+}

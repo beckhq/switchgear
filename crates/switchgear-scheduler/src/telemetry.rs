@@ -8,7 +8,7 @@ use switchgear_core::{
     AccountId, AccountRecord, AccountTelemetry, CalibratedCapacity, ClientActivity,
     ComponentVersionStatus, FleetComponentSummary, FleetVersionSummary, ObservedVersion,
     ParsedVersion, PeerStatus, QuotaSnapshot, TelemetrySnapshot, UsageMetrics, UsageTotals,
-    sanitize_version,
+    WINDOW_RESET_JITTER_SECS, sanitize_version,
 };
 
 /// EWMA smoothing factor for time-to-first-token latency (`ttft_ms_ewma`).
@@ -21,6 +21,9 @@ pub const MIN_CALIBRATION_DELTA: f64 = 0.01;
 const FLOAT_EPS: f64 = 1e-9;
 /// Maximum number of rolling weekly utilization burn samples kept per account.
 pub const MAX_BURN_SAMPLES: usize = 96;
+/// Coalescing bucket width (seconds) for rolling burn samples so sustained high-RPS traffic
+/// never evicts older baseline points within the forecast horizon (`96 * 5m = 8h+`).
+pub const BURN_SAMPLE_BUCKET_SECS: i64 = 300;
 /// Retention horizon for rolling weekly utilization burn samples, in hours.
 pub const BURN_SAMPLE_RETENTION_HOURS: i64 = 48;
 /// Number of hourly buckets emitted for rolling 24h telemetry micro-charts.
@@ -416,10 +419,11 @@ impl TelemetryTracker {
         let reset_at = weekly.reset_at;
 
         // 1. Update empirical capacity calibration state.
+        let jitter = Duration::seconds(WINDOW_RESET_JITTER_SECS);
         let cal = self.calibration.entry(account_id.clone()).or_default();
         let older_window = matches!(
             (cal.anchor_reset_at, reset_at),
-            (Some(prev_r), Some(new_r)) if new_r < prev_r
+            (Some(prev_r), Some(new_r)) if prev_r - new_r > jitter
         );
         if older_window {
             return;
@@ -434,7 +438,7 @@ impl TelemetryTracker {
             Some(prev_util) => {
                 let rolled_over = matches!(
                     (cal.anchor_reset_at, reset_at),
-                    (Some(prev_r), Some(new_r)) if new_r > prev_r
+                    (Some(prev_r), Some(new_r)) if new_r - prev_r > jitter
                 );
                 let util_dropped = util + FLOAT_EPS < prev_util;
                 if rolled_over || util_dropped {
@@ -469,6 +473,9 @@ impl TelemetryTracker {
         }
 
         // 2. Append bounded rolling burn sample (up to MAX_BURN_SAMPLES over last 48h).
+        // Coalesce repeated same-window samples within each 5-minute bucket (while keeping
+        // the earliest anchor) so sustained high-frequency traffic never evicts the baseline
+        // below MIN_BURN_SPAN_SECS.
         let samples = self.burn_samples.entry(account_id.clone()).or_default();
         if samples.back().is_some_and(|last| now < last.timestamp) {
             return;
@@ -478,9 +485,20 @@ impl TelemetryTracker {
             weekly_util: util,
             reset_at,
         };
-        if let Some(last) = samples.back_mut()
-            && last.timestamp == now
-        {
+        let same_reset = |a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>| match (a, b) {
+            (None, None) => true,
+            (Some(ra), Some(rb)) => (ra - rb).num_seconds().abs() <= WINDOW_RESET_JITTER_SECS,
+            _ => false,
+        };
+        let bucket_of = |ts: DateTime<Utc>| ts.timestamp().div_euclid(BURN_SAMPLE_BUCKET_SECS);
+        let coalesce_back = samples.back().is_some_and(|last| {
+            last.timestamp == now
+                || (samples.len() >= 2
+                    && bucket_of(last.timestamp) == bucket_of(now)
+                    && same_reset(last.reset_at, reset_at)
+                    && util + FLOAT_EPS >= last.weekly_util)
+        });
+        if coalesce_back && let Some(last) = samples.back_mut() {
             *last = sample;
         } else {
             samples.push_back(sample);

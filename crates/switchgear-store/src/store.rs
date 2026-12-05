@@ -119,6 +119,9 @@ pub struct ReconcileOutcome {
     /// Client-key names whose entry (key or revocation) was replaced by a strictly newer one.
     #[serde(default)]
     pub client_keys_updated: Vec<String>,
+    /// Accounts removed by a strictly newer deletion tombstone in the snapshot.
+    #[serde(default)]
+    pub accounts_deleted: Vec<AccountId>,
     /// After merging, this node still holds something the sender lacks: a higher
     /// cluster version, an account or credential it doesn't have or has at a lower
     /// version, or a fresher quota or cooldown observation.
@@ -137,6 +140,7 @@ impl ReconcileOutcome {
             || !self.records_updated.is_empty()
             || !self.observations_merged.is_empty()
             || !self.client_keys_updated.is_empty()
+            || !self.accounts_deleted.is_empty()
     }
 }
 
@@ -151,6 +155,9 @@ pub fn snapshot_aad(version: CredentialVersion, hub_id: &str) -> String {
 #[derive(Clone)]
 struct State {
     accounts: BTreeMap<AccountId, AccountRecord>,
+    /// Versioned tombstones for removed accounts so deletions replicate and stale peers
+    /// cannot resurrect deleted accounts or credentials during reconciliation.
+    deleted_accounts: BTreeMap<AccountId, CredentialVersion>,
     vault: Vault,
     keys: LocalKeys,
     /// Replicated client-key registry, versioned per name, tombstones included.
@@ -248,6 +255,7 @@ impl FileStore {
         };
         let LoadedState {
             accounts,
+            deleted_accounts,
             vault,
             client_keys,
             cluster,
@@ -262,6 +270,7 @@ impl FileStore {
             .values()
             .map(|(v, _)| *v)
             .chain(accounts.values().map(|r| r.version))
+            .chain(deleted_accounts.values().copied())
             .chain(client_keys.values().map(|k| k.version))
             .max()
             .unwrap_or_default();
@@ -279,6 +288,7 @@ impl FileStore {
             local,
             state: Mutex::new(State {
                 accounts,
+                deleted_accounts,
                 vault,
                 keys,
                 client_keys,
@@ -364,6 +374,7 @@ impl FileStore {
                     auth_type,
                 },
             };
+            s.deleted_accounts.remove(&record.config.id);
             s.accounts.insert(record.config.id.clone(), record.clone());
             Ok((record, Dirty::STATE))
         })
@@ -415,7 +426,8 @@ impl FileStore {
         })
     }
 
-    /// Removes an account and its credentials from the store. Bumps the cluster `seq`.
+    /// Removes an account and its credentials from the store, recording a versioned deletion
+    /// tombstone so the removal replicates and stale peers cannot resurrect it. Bumps `seq`.
     pub fn remove_account(&self, id: &AccountId) -> Result<bool, StoreError> {
         self.mutate(|s| {
             let existed = s.accounts.remove(id).is_some();
@@ -424,7 +436,9 @@ impl FileStore {
             if !existed && !had_creds {
                 return Ok((false, Dirty::NONE));
             }
-            s.cluster.version = s.cluster.version.next_seq();
+            let version = s.cluster.version.next_seq();
+            s.cluster.version = version;
+            s.deleted_accounts.insert(id.clone(), version);
             Ok((true, Dirty::STATE))
         })
     }
@@ -855,6 +869,7 @@ impl FileStore {
             version,
             observation_rev: state.observation_rev,
             accounts: state.accounts.values().cloned().collect(),
+            deleted_accounts: encode_deleted_accounts(&state.deleted_accounts),
             credentials: encode_credentials(&state.vault),
             client_keys: encode_client_keys(&state.client_keys),
         };
@@ -883,6 +898,7 @@ impl FileStore {
         let payload = open_snapshot(crypto, snapshot)?;
         let incoming_vault = decode_credentials(&payload.credentials);
         let incoming_keys = decode_client_keys(&payload.client_keys);
+        let incoming_deleted = decode_deleted_accounts(&payload.deleted_accounts);
         let incoming_records: BTreeMap<AccountId, AccountRecord> = payload
             .accounts
             .iter()
@@ -896,14 +912,52 @@ impl FileStore {
                 ..ReconcileOutcome::default()
             };
 
+            // Account deletion tombstones: strictly newer tombstone removes local record and
+            // credentials and blocks stale re-insertion below.
+            let mut tombstones_updated = false;
+            for (id, &del_ver) in &incoming_deleted {
+                let local_max = s
+                    .accounts
+                    .get(id)
+                    .map(|r| r.version)
+                    .into_iter()
+                    .chain(s.vault.get(id).map(|(v, _)| *v))
+                    .chain(s.deleted_accounts.get(id).copied())
+                    .max();
+                if local_max.is_none_or(|local| del_ver > local) {
+                    let removed_live =
+                        s.accounts.remove(id).is_some() | s.vault.remove(id).is_some();
+                    s.cooldown_set_at.remove(id);
+                    s.deleted_accounts.insert(id.clone(), del_ver);
+                    tombstones_updated = true;
+                    if removed_live {
+                        out.accounts_deleted.push(id.clone());
+                    }
+                } else if local_max.is_some_and(|local| del_ver < local)
+                    && !out.rejected_stale.contains(id)
+                {
+                    out.rejected_stale.push(id.clone());
+                }
+            }
+
             for (id, (version, creds)) in &incoming_vault {
+                if s.deleted_accounts
+                    .get(id)
+                    .is_some_and(|del_ver| *version <= *del_ver)
+                {
+                    if !out.rejected_stale.contains(id) {
+                        out.rejected_stale.push(id.clone());
+                    }
+                    continue;
+                }
                 match s.vault.get(id).map(|(v, _)| *v) {
                     Some(local) if *version <= local => {
-                        if *version < local {
+                        if *version < local && !out.rejected_stale.contains(id) {
                             out.rejected_stale.push(id.clone());
                         }
                     }
                     _ => {
+                        s.deleted_accounts.remove(id);
                         s.vault.insert(id.clone(), (*version, creds.clone()));
                         out.adopted.push(id.clone());
                     }
@@ -911,8 +965,18 @@ impl FileStore {
             }
 
             for (id, record) in &incoming_records {
+                if s.deleted_accounts
+                    .get(id)
+                    .is_some_and(|del_ver| record.version <= *del_ver)
+                {
+                    if !out.rejected_stale.contains(id) {
+                        out.rejected_stale.push(id.clone());
+                    }
+                    continue;
+                }
                 match s.accounts.get_mut(id) {
                     None => {
+                        s.deleted_accounts.remove(id);
                         s.accounts.insert(id.clone(), record.clone());
                         out.records_updated.push(id.clone());
                     }
@@ -960,6 +1024,7 @@ impl FileStore {
                 s,
                 &payload,
                 &incoming_records,
+                &incoming_deleted,
                 &incoming_vault,
                 &incoming_keys,
             );
@@ -969,7 +1034,10 @@ impl FileStore {
                 // Peers that replicate from us must see what we just merged in.
                 s.observation_rev = s.observation_rev.saturating_add(1);
             }
-            let dirty = if changed || out.local_version_after != out.local_version_before {
+            let dirty = if changed
+                || tombstones_updated
+                || out.local_version_after != out.local_version_before
+            {
                 Dirty::STATE
             } else {
                 Dirty::NONE
@@ -1010,6 +1078,7 @@ impl FileStore {
                 cluster: state.cluster.clone(),
                 observation_rev: state.observation_rev,
                 accounts: state.accounts.values().cloned().collect(),
+                deleted_accounts: encode_deleted_accounts(&state.deleted_accounts),
                 credentials: encode_credentials(&state.vault),
                 client_keys: encode_client_keys(&state.client_keys),
             };
@@ -1059,6 +1128,7 @@ fn sender_is_behind(
     s: &State,
     payload: &SnapshotPayload,
     incoming_records: &BTreeMap<AccountId, AccountRecord>,
+    incoming_deleted: &BTreeMap<AccountId, CredentialVersion>,
     incoming_vault: &Vault,
     incoming_keys: &ClientKeys,
 ) -> bool {
@@ -1071,6 +1141,14 @@ fn sender_is_behind(
             .is_none_or(|theirs| local.version > theirs.version)
     });
     if keys_ahead {
+        return true;
+    }
+    let deleted_ahead = s.deleted_accounts.iter().any(|(id, local_del)| {
+        incoming_deleted
+            .get(id)
+            .is_none_or(|their_del| local_del > their_del)
+    });
+    if deleted_ahead {
         return true;
     }
     let records_ahead = s.accounts.iter().any(|(id, local)| {
@@ -1125,6 +1203,24 @@ fn open_snapshot(
             "snapshot entry {id} is newer than the snapshot itself"
         )));
     }
+    if let Some((id, _)) = payload
+        .deleted_accounts
+        .iter()
+        .find(|(_, v)| **v > payload.version)
+    {
+        return Err(StoreError::InvalidInput(format!(
+            "snapshot deletion tombstone {id} is newer than the snapshot itself"
+        )));
+    }
+    if payload
+        .deleted_accounts
+        .keys()
+        .any(|id| id.trim().is_empty())
+    {
+        return Err(StoreError::InvalidInput(
+            "snapshot lists a deleted account without an id".into(),
+        ));
+    }
     if let Some((name, _)) = payload
         .client_keys
         .iter()
@@ -1161,6 +1257,7 @@ fn open_snapshot(
 #[derive(Default)]
 struct LoadedState {
     accounts: BTreeMap<AccountId, AccountRecord>,
+    deleted_accounts: BTreeMap<AccountId, CredentialVersion>,
     vault: Vault,
     client_keys: ClientKeys,
     cluster: Option<ClusterState>,
@@ -1186,6 +1283,7 @@ fn decode_state(local: &VaultCrypto, raw: &[u8]) -> Result<LoadedState, StoreErr
             .iter()
             .map(|r| (r.config.id.clone(), r.clone()))
             .collect(),
+        deleted_accounts: decode_deleted_accounts(&stored.deleted_accounts),
         cluster: Some(stored.cluster.clone()),
         observation_rev: stored.observation_rev,
     })
@@ -1373,6 +1471,9 @@ struct StoredState {
     cluster: ClusterState,
     observation_rev: u64,
     accounts: Vec<AccountRecord>,
+    /// Versioned account-deletion tombstones (absent in files written before v0.2.3).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    deleted_accounts: BTreeMap<String, CredentialVersion>,
     credentials: BTreeMap<String, StoredEntry>,
     /// Absent in files written before client keys joined `state.enc`.
     #[serde(default)]
@@ -1387,10 +1488,31 @@ struct SnapshotPayload {
     version: CredentialVersion,
     observation_rev: u64,
     accounts: Vec<AccountRecord>,
+    /// Versioned account-deletion tombstones (absent in snapshots from hubs before v0.2.3).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    deleted_accounts: BTreeMap<String, CredentialVersion>,
     credentials: BTreeMap<String, StoredEntry>,
     /// The versioned client-key registry, tombstones included.
     #[serde(default)]
     client_keys: BTreeMap<String, StoredClientKey>,
+}
+
+fn encode_deleted_accounts(
+    deleted: &BTreeMap<AccountId, CredentialVersion>,
+) -> BTreeMap<String, CredentialVersion> {
+    deleted
+        .iter()
+        .map(|(id, v)| (id.as_str().to_string(), *v))
+        .collect()
+}
+
+fn decode_deleted_accounts(
+    stored: &BTreeMap<String, CredentialVersion>,
+) -> BTreeMap<AccountId, CredentialVersion> {
+    stored
+        .iter()
+        .map(|(id, v)| (AccountId::new(id.as_str()), *v))
+        .collect()
 }
 
 fn encode_credentials(vault: &Vault) -> BTreeMap<String, StoredEntry> {

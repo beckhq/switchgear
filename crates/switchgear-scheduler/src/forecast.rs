@@ -4,6 +4,7 @@
 use chrono::{DateTime, Duration, Utc};
 use switchgear_core::{
     AccountForecast, AccountId, AccountRecord, PoolForecast, ProviderKind, RunwayStatus,
+    WINDOW_RESET_JITTER_SECS,
 };
 
 use crate::evaluate::effective_window;
@@ -220,7 +221,11 @@ fn account_burn_pct_per_hour(
 
     let matching: Vec<_> = samples
         .iter()
-        .filter(|s| s.timestamp >= cutoff && s.timestamp <= now && s.reset_at == current_reset)
+        .filter(|s| {
+            s.timestamp >= cutoff
+                && s.timestamp <= now
+                && same_reset_window(s.reset_at, current_reset)
+        })
         .collect();
 
     if matching.len() < 2 {
@@ -253,6 +258,14 @@ fn account_burn_pct_per_hour(
     }
     let delta_pct = ((last.weekly_util - first.weekly_util) * 100.0).max(0.0);
     delta_pct / span_hours
+}
+
+fn same_reset_window(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(ra), Some(rb)) => (ra - rb).num_seconds().abs() <= WINDOW_RESET_JITTER_SECS,
+        _ => false,
+    }
 }
 
 fn classify_runway(

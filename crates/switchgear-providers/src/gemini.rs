@@ -283,16 +283,18 @@ impl ProviderAdapter for GeminiProvider {
         req: ProxyRequest,
         upstream_auth: &HeaderMap,
     ) -> Result<ProxyResponse, ProviderError> {
-        let url = self.upstream_url(req.base_url.as_deref(), &req.path_and_query)?;
+        let mut url = self.upstream_url(req.base_url.as_deref(), &req.path_and_query)?;
+        let query_keys = strip_key_query_param(&mut url);
         let mut headers = forward_request_headers(&req.headers);
 
-        let mut has_auth = url
-            .query_pairs()
-            .any(|(k, v)| k.eq_ignore_ascii_case("key") && !v.trim().is_empty());
+        let mut has_auth = false;
         if let Some(key) = upstream_auth.get(&X_GOOG_API_KEY) {
             let mut sensitive = key.clone();
             sensitive.set_sensitive(true);
             headers.insert(X_GOOG_API_KEY, sensitive);
+            has_auth = true;
+        } else if let Some(query_key) = query_keys.iter().find(|k| !k.trim().is_empty()) {
+            apply_goog_api_key(&mut headers, query_key)?;
             has_auth = true;
         }
         if let Some(auth) = upstream_auth.get(header::AUTHORIZATION) {

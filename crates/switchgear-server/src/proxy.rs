@@ -494,6 +494,7 @@ async fn serve_passthrough(
                 request_id: resp.status.is_success().then_some(req_id),
                 account_id,
                 client_name: PASSTHROUGH_CLIENT_NAME.to_string(),
+                track_breaker: false,
                 scope_summary: PASSTHROUGH_ACCOUNT_ID.to_string(),
                 restricted: false,
                 model,
@@ -564,7 +565,13 @@ async fn serve_locally(
     body: Bytes,
 ) -> Response {
     let parsed: Option<Value> = serde_json::from_slice(&body).ok();
-    let initial_accounts = state.store.list_accounts();
+    let scope = caller.routing_scope().cloned();
+    let initial_accounts: Vec<AccountRecord> = state
+        .store
+        .list_accounts()
+        .into_iter()
+        .filter(|a| scope.as_ref().is_none_or(|s| s.allows(&a.config)))
+        .collect();
     let (provider, model, upstream_path_and_query) = match resolve_route_target(
         route,
         &headers,
@@ -582,7 +589,6 @@ async fn serve_locally(
     };
     // A scoped key routes only inside its scope (never falling back outside it) and keeps
     // its own affinity bindings, so its sessions never share a binding with other callers.
-    let scope = caller.routing_scope().cloned();
     let session_key = match caller.scoped_name() {
         Some(client_name) => session_key.map(|raw_key| format!("client:{client_name}:{raw_key}")),
         None => session_key,
@@ -608,6 +614,7 @@ async fn serve_locally(
         query,
     );
     let background = matches!(caller, auth::Caller::Client { scope, .. } if scope.background);
+    let track_breaker = matches!(caller, auth::Caller::Client { .. });
     let prev_bound = session_key
         .as_deref()
         .and_then(|sk| state.scheduler().bound_account(sk, Utc::now()));
@@ -716,6 +723,7 @@ async fn serve_locally(
                     request_id: resp.status.is_success().then_some(req_id),
                     account_id: id,
                     client_name,
+                    track_breaker,
                     scope_summary,
                     restricted,
                     model,
@@ -945,20 +953,45 @@ fn fallback_cooldown(state: &HubState, now: DateTime<Utc>) -> DateTime<Utc> {
     now + Duration::seconds(secs)
 }
 
+fn is_model_bucket_only_rejection(quota: Option<&QuotaSnapshot>) -> bool {
+    let Some(q) = quota else {
+        return false;
+    };
+    let account_wide_exhausted = q
+        .session_5h
+        .iter()
+        .chain(q.weekly_7d.iter())
+        .any(|w| w.status == WindowStatus::Rejected || w.utilization >= 1.0);
+    if account_wide_exhausted {
+        return false;
+    }
+    q.model_buckets
+        .values()
+        .any(|w| w.status == WindowStatus::Rejected || w.utilization >= 1.0)
+}
+
 fn handle_retryable(state: &HubState, id: &AccountId, err: ProviderError, now: DateTime<Utc>) {
     match err {
         ProviderError::RateLimited {
             retry_after_secs,
             quota,
         } => {
-            let until = cooldown_until(state, retry_after_secs, quota.as_deref(), now);
+            let model_only =
+                retry_after_secs.is_none() && is_model_bucket_only_rejection(quota.as_deref());
+            let until = (!model_only)
+                .then(|| cooldown_until(state, retry_after_secs, quota.as_deref(), now));
             if let Some(quota) = quota {
                 state.telemetry().record_quota_observation(id, &quota, now);
                 if let Err(e) = state.store.update_quota(id, *quota) {
                     tracing::warn!(account = %id, error = %e, "failed to record quota");
                 }
             }
-            record_failure(state, id, "rate limited by upstream (429)", Some(until));
+            let reason = if model_only {
+                "model-specific quota rate limited by upstream (429)"
+            } else {
+                "rate limited by upstream (429)"
+            };
+            record_failure(state, id, reason, until);
         }
         ProviderError::Overloaded { status } => {
             record_failure(state, id, &format!("upstream overloaded ({status})"), None);
@@ -974,8 +1007,9 @@ fn handle_retryable(state: &HubState, id: &AccountId, err: ProviderError, now: D
     }
 }
 
-/// `Retry-After` if given, else the earliest future reset of an exhausted window, else the
-/// configured fallback cooldown.
+/// `Retry-After` if given, else the earliest future reset of an exhausted account-wide window
+/// (`session_5h` or `weekly_7d`), else the configured fallback cooldown. Model-specific bucket
+/// limits are enforced per model by the scheduler rather than cooling down the whole account.
 pub(crate) fn cooldown_until(
     state: &HubState,
     retry_after_secs: Option<u64>,
@@ -992,7 +1026,6 @@ pub(crate) fn cooldown_until(
         q.session_5h
             .iter()
             .chain(q.weekly_7d.iter())
-            .chain(q.model_buckets.values())
             .filter(|w| w.status == WindowStatus::Rejected || w.utilization >= 1.0)
             .filter_map(|w| w.reset_at)
             .filter(|r| *r > now)
@@ -1008,6 +1041,7 @@ struct TelemetryContext {
     request_id: Option<String>,
     account_id: AccountId,
     client_name: String,
+    track_breaker: bool,
     scope_summary: String,
     restricted: bool,
     model: String,
@@ -1063,7 +1097,7 @@ impl SseTelemetryStream {
                 .saturating_add(event.usage.output_tokens)
                 .saturating_add(event.usage.cache_creation_input_tokens)
                 .saturating_add(event.usage.cache_read_input_tokens);
-            if ctx.client_name != "management" && ctx.client_name != PASSTHROUGH_CLIENT_NAME {
+            if ctx.track_breaker {
                 self.state
                     .breakers()
                     .record_tokens(&ctx.client_name, total_tokens, now);
@@ -1140,7 +1174,7 @@ impl JsonUsageTapStream {
                 .saturating_add(event.usage.output_tokens)
                 .saturating_add(event.usage.cache_creation_input_tokens)
                 .saturating_add(event.usage.cache_read_input_tokens);
-            if ctx.client_name != "management" && ctx.client_name != PASSTHROUGH_CLIENT_NAME {
+            if ctx.track_breaker {
                 self.state
                     .breakers()
                     .record_tokens(&ctx.client_name, total_tokens, now);
@@ -1715,5 +1749,43 @@ mod tests {
         assert!(ids.contains(&"gemini-2.5-pro"));
         // Disabled xAI provider is not included.
         assert!(!ids.contains(&"grok-4"));
+    }
+
+    #[test]
+    fn model_bucket_only_rejection_does_not_trigger_account_wide_cooldown() {
+        use std::collections::BTreeMap;
+        use switchgear_core::WindowState;
+
+        let now = Utc::now();
+        let mut q = QuotaSnapshot {
+            observed_at: Some(now),
+            session_5h: Some(WindowState {
+                utilization: 0.25,
+                reset_at: Some(now + Duration::hours(3)),
+                status: WindowStatus::Allowed,
+                window_secs: 18_000,
+            }),
+            weekly_7d: Some(WindowState {
+                utilization: 0.40,
+                reset_at: Some(now + Duration::days(4)),
+                status: WindowStatus::Allowed,
+                window_secs: 604_800,
+            }),
+            model_buckets: BTreeMap::from([(
+                "opus".into(),
+                WindowState {
+                    utilization: 1.0,
+                    reset_at: Some(now + Duration::days(3)),
+                    status: WindowStatus::Rejected,
+                    window_secs: 604_800,
+                },
+            )]),
+            ..Default::default()
+        };
+        assert!(is_model_bucket_only_rejection(Some(&q)));
+
+        // Once an account-wide window is exhausted, it is no longer model-bucket-only.
+        q.weekly_7d.as_mut().unwrap().status = WindowStatus::Rejected;
+        assert!(!is_model_bucket_only_rejection(Some(&q)));
     }
 }
