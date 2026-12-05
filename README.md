@@ -14,13 +14,14 @@
 > Built at [BeckHQ](https://github.com/beckhq) for engineers and teams running parallel coding agents (`Claude Code`, `Codex`, `Antigravity`, `T3 Code`, `Cursor`) across workstations, laptops, and overnight swarms — without gambling your accounts on sketchy token scrapers, silently torching 95%+ prompt caches, waking up to a drained quota window, triggering surprise overage bills, or losing an overnight run to a single-node proxy crash.
 
 ```bash
-# macOS & Linux (Homebrew)
+# macOS & Linux (Homebrew — auto-updates via `brew upgrade`)
 brew install beckhq/tap/switchgear
 
-# Linux / macOS zero-sudo installer (static musl binary on Linux, SHA-256 verified)
-curl -fsSL https://pkg.becklabs.dev/switchgear/install.sh | sh
+# Linux native packages (auto-detects pacman / apt / dnf — auto-updates with OS)
+curl -fsSL https://pkg.becklabs.dev/setup-repo.sh | sudo sh -s -- switchgear
 
-# Native Linux repos (auto-updates via pacman / apt / dnf): https://pkg.becklabs.dev
+# Or zero-sudo standalone binary (Linux static musl / macOS, installs to ~/.local/bin)
+curl -fsSL https://pkg.becklabs.dev/switchgear/install.sh | sh
 ```
 
 ```bash
@@ -208,12 +209,18 @@ If you already run CLIProxy with a coding agent, you don't need to cut over blin
 brew install beckhq/tap/switchgear
 ```
 
-**Universal zero-`sudo` installer (static Linux `musl` / macOS universal, SHA-256 verified):**
+**Linux native packages (`pacman`, `apt`, `dnf` — automatic OS updates via `https://pkg.becklabs.dev`):**
+```bash
+# One-liner: detects Arch/Omarchy (pacman), Ubuntu/Debian (apt), or Fedora/RHEL (dnf)
+curl -fsSL https://pkg.becklabs.dev/setup-repo.sh | sudo sh -s -- switchgear
+```
+
+**Zero-`sudo` standalone binary (static Linux `musl` / macOS universal, SHA-256 verified, installs to `~/.local/bin`):**
 ```bash
 curl -fsSL https://pkg.becklabs.dev/switchgear/install.sh | sh
 ```
 
-**Native signed Linux repositories (`https://pkg.becklabs.dev`) for automatic OS updates:**
+**Or configure your Linux repository manually:**
 
 <details>
 <summary>Arch / Omarchy / CachyOS (<code>pacman</code> — auto-updates via <code>pacman -Syu</code>)</summary>

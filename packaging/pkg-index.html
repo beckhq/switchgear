@@ -80,6 +80,12 @@
       </p>
 
       <section class="card">
+        <h2><span class="tag green">ONE-LINER</span> Auto-Detect Linux Distro (pacman / apt / dnf)</h2>
+        <p>Registers the signed Beck Labs repository and installs via your native package manager so OS updates keep tools current automatically.</p>
+        <pre>curl -fsSL https://pkg.becklabs.dev/setup-repo.sh | sudo sh -s -- switchgear</pre>
+      </section>
+
+      <section class="card">
         <h2><span class="tag">ARCH / OMARCHY</span> Pacman</h2>
         <p>Add the signed repository once; <code>sudo pacman -Syu</code> keeps packages updated automatically.</p>
         <pre>curl -fsSL https://pkg.becklabs.dev/gpg.asc | sudo pacman-key --add -

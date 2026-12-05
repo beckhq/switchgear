@@ -216,4 +216,10 @@ if [ -n "${INDEX_HTML_PATH:-}" ] && [ -f "${INDEX_HTML_PATH}" ]; then
     --cache-control "public, max-age=300" --only-show-errors
 fi
 
+if [ -n "${SETUP_REPO_SH_PATH:-}" ] && [ -f "${SETUP_REPO_SH_PATH}" ]; then
+  s3_cmd cp "${SETUP_REPO_SH_PATH}" "${S3}/setup-repo.sh" \
+    --content-type "text/x-shellscript; charset=utf-8" \
+    --cache-control "public, max-age=300" --only-show-errors
+fi
+
 echo "Published APT, RPM, and Pacman repositories cleanly to ${S3}."
