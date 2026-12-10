@@ -2422,6 +2422,41 @@ async function refreshSensors() {
   }
 }
 
+function sensorBucketLabel(name) {
+  const raw = String(name || "").trim();
+  if (!raw) return "bucket";
+  return raw
+    .replace(/^Claude and GPT models\b/i, "Claude/GPT")
+    .replace(/^Gemini Models\b/i, "Gemini")
+    .replace(/\bModels\b/gi, "")
+    .replace(/\bWeekly\b/gi, "7d")
+    .replace(/\s*·\s*/g, " · ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function sensorBucketWindowSecs(name) {
+  const s = String(name || "").toLowerCase();
+  if (s.includes("weekly") || /\b7d\b/.test(s)) return 7 * 86400;
+  if (/\b5h\b/.test(s) || s.includes("five hour")) return 5 * 3600;
+  return null;
+}
+
+function formatResetClock(ms) {
+  if (!Number.isFinite(ms)) return "";
+  try {
+    return new Date(ms).toLocaleString(undefined, {
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  } catch {
+    return new Date(ms).toISOString();
+  }
+}
+
 function renderSensors() {
   const box = $("sensors-strip");
   if (!box) return;
@@ -2460,12 +2495,51 @@ function renderSensors() {
         .slice(0, 4)
         .map((b) => {
           const rem = b?.remaining_pct != null ? clamp(Math.round(Number(b.remaining_pct)), 0, 100) : 0;
-          const resetTip = b?.reset_at
-            ? `Resets in ${duration((Date.parse(b.reset_at) - now) / 1000)}`
-            : b?.reset_hint || "";
-          return `<div class="mini" data-tip="${esc(b.name)}${resetTip ? ` · ${esc(resetTip)}` : ""}">
-            <div class="ml"><span>${esc(b.name)}</span><b>${rem}%</b></div>
-            <div class="burn-track"><div class="burn-fill" style="width:${rem}%"></div></div>
+          const shortName = sensorBucketLabel(b?.name);
+          const resetMs = b?.reset_at ? Date.parse(b.reset_at) : NaN;
+          const secsLeft = Number.isFinite(resetMs) ? (resetMs - now) / 1000 : null;
+          const winSecs = sensorBucketWindowSecs(b?.name);
+          const isWeekly = winSecs === 7 * 86400;
+
+          let resetInline = '<span class="idle">↻ idle</span>';
+          let resetTip = "";
+          if (secsLeft != null) {
+            if (secsLeft > 0) {
+              const dur = duration(secsLeft);
+              resetInline = `<span>↻ ${esc(dur)}</span>`;
+              resetTip = `Resets ${formatResetClock(resetMs)} (in ${dur})`;
+            } else {
+              resetInline = '<span class="idle">↻ due</span>';
+              resetTip = "Window reset due";
+            }
+          } else if (b?.reset_hint) {
+            resetInline = `<span>↻ ${esc(truncate(b.reset_hint, 18))}</span>`;
+            resetTip = `Resets ${b.reset_hint}`;
+          }
+
+          let paceTickHTML = "";
+          let paceDeltaHTML = "";
+          let paceTip = "";
+          if (isWeekly && secsLeft != null && secsLeft > 0 && winSecs) {
+            const linearPct = clamp((secsLeft / winSecs) * 100, 0, 100);
+            const delta = Math.round(rem - linearPct);
+            paceTickHTML = `<div class="pace mini-pace" style="left:${linearPct.toFixed(1)}%"></div>`;
+            if (delta >= 5) {
+              paceDeltaHTML = `<span class="ok">+${delta}%</span>`;
+              paceTip = ` · +${delta}% ahead of pace`;
+            } else if (delta <= -8) {
+              paceDeltaHTML = `<span class="warn">${delta}%</span>`;
+              paceTip = ` · ${delta}% behind pace`;
+            } else {
+              paceDeltaHTML = '<span class="idle">on pace</span>';
+              paceTip = " · on pace";
+            }
+          }
+
+          return `<div class="mini" data-tip="${esc(b.name)}${resetTip ? ` · ${esc(resetTip)}` : ""}${esc(paceTip)}">
+            <div class="ml"><span>${esc(shortName)}</span><b>${rem}%</b></div>
+            <div class="burn-track"><div class="burn-fill" style="width:${rem}%"></div>${paceTickHTML}</div>
+            <div class="ms">${resetInline}${paceDeltaHTML}</div>
           </div>`;
         })
         .join("")}</div>`

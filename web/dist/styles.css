@@ -1800,7 +1800,7 @@ button:disabled:active {
   border-radius: 8px;
   padding: 12px 14px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) auto;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.55fr) auto;
   gap: 14px;
   align-items: center;
   background: repeating-linear-gradient(135deg, transparent 0 7px, rgba(255, 255, 255, 0.012) 7px 8px);
@@ -1840,8 +1840,8 @@ button:disabled:active {
 
 .minis {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
-  gap: 10px 14px;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 12px 16px;
 }
 
 .mini .ml {
@@ -1872,6 +1872,26 @@ button:disabled:active {
 
 .mini .burn-fill {
   background: linear-gradient(90deg, rgba(143, 152, 166, 0.45), #a9b1bd);
+}
+
+.mini .pace.mini-pace {
+  top: -3px;
+  height: 10px;
+}
+
+.mini .ms {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.mini .ms .idle {
+  color: var(--faint);
 }
 
 .spin {
