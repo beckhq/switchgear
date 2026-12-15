@@ -659,7 +659,7 @@ mod tests {
         );
         assert_eq!(
             responses[5]["result"]["structuredContent"]["recommended"]["model"],
-            "gpt-6.2-sol"
+            "gpt-6.3-astra"
         );
 
         // 7. Invalid arguments -> MCP isError: true

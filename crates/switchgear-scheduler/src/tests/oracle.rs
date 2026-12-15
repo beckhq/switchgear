@@ -88,7 +88,7 @@ fn strict_role_matrix_never_downgrades_to_unlisted_model() {
         },
         t0(),
     );
-    // Author requires claude-opus-5-5, gpt-6.2-sol, or antigravity gemini-4-neon.
+    // Author requires claude-opus-5-5, gpt-6.3-astra, or antigravity gemini-4-neon.
     // None are eligible -> must return None (never silently pick claude-haiku-4-5!).
     assert_eq!(rec.recommended, None);
     assert_eq!(rec.candidates.len(), 3);

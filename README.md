@@ -331,7 +331,7 @@ Declare strict per-role model candidates in `~/.config/switchgear/config.toml` (
 name = "author"
 candidates = [
   { provider = "anthropic",   model = "claude-opus-5-5" },
-  { provider = "openai",      model = "gpt-6.2-sol" },
+  { provider = "openai",      model = "gpt-6.3-astra" },
   { provider = "antigravity", model = "gemini-4-neon" },
 ]
 
@@ -339,7 +339,7 @@ candidates = [
 name = "reviewer"
 distinct_provider_from = "author"
 candidates = [
-  { provider = "openai",      model = "gpt-6.2-sol" },
+  { provider = "openai",      model = "gpt-6.3-astra" },
   { provider = "anthropic",   model = "claude-opus-5-5" },
   { provider = "antigravity", model = "gemini-4-neon" },
 ]

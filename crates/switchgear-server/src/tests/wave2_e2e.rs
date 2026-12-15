@@ -580,7 +580,7 @@ async fn recommend_enforces_strict_role_matrix_diversity_sensors_and_key_scopes(
     assert_eq!(agy_cand["eligible"], true);
     assert_eq!(agy_cand["weekly_remaining_pct"], 92.0);
 
-    // Excluding both anthropic and antigravity selects openai/gpt-6.2-sol on openai-personal.
+    // Excluding both anthropic and antigravity selects openai/gpt-6.3-astra on openai-personal.
     let rev_openai = call(
         &app,
         send_json(
@@ -597,7 +597,7 @@ async fn recommend_enforces_strict_role_matrix_diversity_sensors_and_key_scopes(
     assert_eq!(rev_openai.status, StatusCode::OK);
     let rev_openai_json = rev_openai.json();
     assert_eq!(rev_openai_json["recommended"]["provider"], "openai");
-    assert_eq!(rev_openai_json["recommended"]["model"], "gpt-6.2-sol");
+    assert_eq!(rev_openai_json["recommended"]["model"], "gpt-6.3-astra");
     assert_eq!(
         rev_openai_json["recommended"]["account_id"],
         "openai-personal"

@@ -82,7 +82,7 @@ pub fn default_oracle_roles() -> Vec<RoleMatrixEntry> {
                 },
                 RoleCandidate {
                     provider: "openai".to_string(),
-                    model: "gpt-6.2-sol".to_string(),
+                    model: "gpt-6.3-astra".to_string(),
                 },
                 RoleCandidate {
                     provider: "antigravity".to_string(),
@@ -96,7 +96,7 @@ pub fn default_oracle_roles() -> Vec<RoleMatrixEntry> {
             candidates: vec![
                 RoleCandidate {
                     provider: "openai".to_string(),
-                    model: "gpt-6.2-sol".to_string(),
+                    model: "gpt-6.3-astra".to_string(),
                 },
                 RoleCandidate {
                     provider: "anthropic".to_string(),

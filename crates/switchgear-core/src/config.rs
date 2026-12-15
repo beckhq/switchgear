@@ -528,7 +528,7 @@ candidates = [
 name = "reviewer"
 distinct_provider_from = "author"
 candidates = [
-  { provider = "openai", model = "gpt-6.2-sol" },
+  { provider = "openai", model = "gpt-6.3-astra" },
 ]
 "#;
         let parsed: SwitchgearConfig = toml::from_str(raw).expect("parse reserve + oracle");
