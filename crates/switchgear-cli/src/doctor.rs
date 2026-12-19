@@ -2,6 +2,7 @@
 
 use crate::client::{Api, healthz, local_hub, open_existing_store};
 use crate::daemon::EDGE_KEY_FILE;
+use crate::service::{ServiceRole, survives_reboot};
 use crate::util::{Result, load_config, local_url, state_dir};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -428,6 +429,18 @@ pub async fn run_with(config_path: &Path, probe_tailscale: bool) -> Value {
                     }
                 ),
             )),
+        }
+        let role = if config.cluster.role == ClusterRole::Edge {
+            ServiceRole::Edge
+        } else {
+            ServiceRole::Hub
+        };
+        if let Ok(Some((ok, detail))) = survives_reboot(role) {
+            checks.push(check(
+                "service",
+                if ok { Level::Ok } else { Level::Warn },
+                detail,
+            ));
         }
         if config.cluster.role == ClusterRole::Edge {
             for hub in &config.edge.hubs {

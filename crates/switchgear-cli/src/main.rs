@@ -450,6 +450,11 @@ enum ServiceAction {
         role: Option<service::ServiceRole>,
         #[arg(long)]
         dry_run: bool,
+        /// macOS: start at boot, before anyone logs in (for headless accounts). Writes a
+        /// LaunchDaemon that runs as you and prints the sudo commands that install it.
+        /// On Linux, `loginctl enable-linger $USER` does this for the user unit.
+        #[arg(long)]
+        boot: bool,
     },
     Stop {
         #[arg(long, value_enum)]
@@ -761,9 +766,11 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Commands::Service { action, cfg } => {
             let path = config_path(cfg.config.as_deref())?;
             match action {
-                ServiceAction::Install { role, dry_run } => {
-                    service::install(service_role(role, &path), &path, dry_run)?
-                }
+                ServiceAction::Install {
+                    role,
+                    dry_run,
+                    boot,
+                } => service::install(service_role(role, &path), &path, dry_run, boot)?,
                 ServiceAction::Stop { role, dry_run } => {
                     service::stop(service_role(role, &path), dry_run)?
                 }

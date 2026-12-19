@@ -281,6 +281,8 @@ switchgear init --role hub
 switchgear accounts add-key anthropic --label claude-work --capacity 6.5 --tag work
 switchgear accounts add-key openai    --label codex-work  --capacity 10.0 --tag work
 switchgear service install --role hub   # LaunchAgent (macOS) or systemd --user (Linux); zero sudo
+# Headless Mac account (no GUI login)? Add --boot: it writes a LaunchDaemon that runs as you
+# and prints the two sudo commands that start it at every boot
 
 # Inspect health, fuel gauge, cache savings, and exact routing math
 switchgear doctor --json
@@ -462,7 +464,7 @@ That led to deliberate engineering boundaries we will not cross:
 | `switchgear mcp` | Run the read-only 3-tool MCP JSON-RPC 2.0 server over stdio |
 | `switchgear keys mint \| list \| pause \| unpause \| limits \| revoke` | Manage scoped client keys, background flags, and hourly circuit breakers |
 | `switchgear peer init \| export-psk \| status \| promote \| failback \| drill` | Operate Primary/Standby HA replication, planned transfers, and failover drills |
-| `switchgear service install \| stop \| status` | Install per-user background daemon (`LaunchAgent` / `systemd --user`); never requires `sudo` |
+| `switchgear service install \| stop \| status` | Install per-user background daemon (`LaunchAgent` / `systemd --user`); never runs `sudo`. On macOS the agent starts at GUI login; `install --boot` writes a LaunchDaemon for headless accounts and prints the `sudo` commands that install it |
 | `switchgear doctor [--json]` | Full preflight audit: config, `0600`/`0700` permissions, daemon, Tailscale, accounts, overage guard |
 | `switchgear skill install` | Install the bundled [`skills/switchgear/SKILL.md`](./skills/switchgear/SKILL.md) for coding agents |
 

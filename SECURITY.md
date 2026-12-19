@@ -14,6 +14,7 @@ Switchgear holds sensitive upstream provider credentials, client access keys, an
    - Scoped client keys (`--allow-tags`, `--allow-accounts`) are enforced server-side before overrides and session affinity, failing closed with `503`.
 6. **Zero-`sudo` Services & Private Exposure:**
    - `switchgear service install` installs strictly unprivileged per-user services (`LaunchAgent` on macOS, `systemd --user` on Linux).
+   - `switchgear service install --boot` (macOS, for accounts with no GUI login) never runs `sudo` itself: it writes a LaunchDaemon plist that runs as the invoking user (`UserName`, never root) and prints the `sudo install` / `sudo launchctl bootstrap` commands for the user to review and run.
    - Transparent Pass-Through Mode (`switchgear hub --passthrough`) is strictly loopback-restricted (`127.0.0.1` / `::1`).
    - For multi-machine deployments, bind Switchgear locally to `127.0.0.1:8317` and expose privately over Tailscale Serve (`tailscale serve`) or a private VPN/LAN. **Never** expose a hub to the public internet (e.g., via `tailscale funnel`).
 7. **Zero-CDN Embedded Console:** The web console (`web/dist/`) is embedded inside the Rust binary with self-hosted fonts, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and zero third-party scripts or CDNs.

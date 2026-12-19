@@ -64,11 +64,12 @@ Pick the simplest tier that fits the user's machines:
    ```
    - Leave `allow_overage = false` (default) so capped accounts fail over cleanly at `overage_guard_threshold` (`0.98`) instead of spilling into paid overage.
    - To enable the read-only Antigravity CLI sensor (`agy -p "/usage"`), add `[sensors.antigravity]` with `enabled = true` to `config.toml`, then verify with `switchgear sensors --refresh --json`.
-3. **Install and start the background service** (zero `sudo`: macOS `Background` `LaunchAgent` or Linux `systemd --user` with linger):
+3. **Install and start the background service** (zero `sudo`: macOS `LaunchAgent` or Linux `systemd --user` with linger):
    ```bash
    switchgear service install --role hub
    switchgear status --json
    ```
+   - On macOS the agent starts at GUI login. An account with no GUI login (a headless server user) gets a `Background` agent that macOS does **not** start again after a reboot: `install` warns, and `doctor`'s `service` check flags it. Use `switchgear service install --role hub --boot`, which writes a LaunchDaemon that runs as the user and prints the `sudo` commands for the human to run; never run them yourself without asking.
 4. **Expose privately on Tailscale** (Tier 2 & Tier 3 only):
    ```bash
    tailscale serve --bg --https=8317 http://127.0.0.1:8317
